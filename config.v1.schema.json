@@ -28,7 +28,18 @@
         "cloud_id": {"type": "string", "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$", "not": {"const": "00000000-0000-0000-0000-000000000000"}},
         "space_id": {"$ref": "#/$defs/id"},
         "space_key": {"type": "string", "minLength": 1, "maxLength": 255},
-        "parent_id": {"anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]},
+        "nodes": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "Atlassian": {"$ref": "#/$defs/id"},
+            "Development/General": {"$ref": "#/$defs/id"},
+            "Development/DC Apps": {"$ref": "#/$defs/id"},
+            "Development/Forge Apps": {"$ref": "#/$defs/id"},
+            "Kherep": {"$ref": "#/$defs/id"},
+            "Operations": {"$ref": "#/$defs/id"}
+          }
+        },
         "reader_account_id": {"$ref": "#/$defs/account"},
         "publisher_account_id": {"anyOf": [{"$ref": "#/$defs/account"}, {"type": "null"}]}
       }
@@ -52,12 +63,19 @@
       "then": {"required": ["ranker"], "properties": {"ranker": {"$ref": "#/$defs/model"}}}
     },
     {
+      "if": {"properties": {"search_backend": {"const": "model"}, "features": {"properties": {"auto_write": {"const": true}}}}},
+      "then": {"required": ["ranker"], "properties": {"ranker": {"$ref": "#/$defs/model"}}}
+    },
+    {
       "if": {"properties": {"features": {"properties": {"auto_write": {"const": true}}}}},
       "then": {
         "required": ["writer"],
         "properties": {
           "writer": {"$ref": "#/$defs/model"},
-          "target": {"required": ["publisher_account_id"], "properties": {"publisher_account_id": {"$ref": "#/$defs/account"}}}
+          "target": {
+            "required": ["publisher_account_id", "nodes"],
+            "properties": {"publisher_account_id": {"$ref": "#/$defs/account"}, "nodes": {"minProperties": 1}}
+          }
         }
       }
     }

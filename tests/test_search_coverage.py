@@ -170,7 +170,7 @@ class BoundSearchTests(unittest.TestCase):
         self.assertFalse(any(path.endswith('/labels') for path, _ in fixture.calls))
 
     def test_invalid_label_collection_invalidates_selected_hits(self):
-        label = {'name': 'evidence-measured', 'prefix': 'global'}
+        label = {'name': 'evidence-confirmed', 'prefix': 'global'}
         for rows in ([label] * 51, [dict(label, prefix=None)]):
             with self.subTest(count=len(rows)):
                 fixture = Fixture({PAGES: {'results': [page(1)]}, '/api/v2/pages/1/labels': {'results': rows}})

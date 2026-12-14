@@ -14,7 +14,7 @@ CLOUD = 'ba01b007-16ad-40c2-8962-345678901234'
 ROOT = f'https://api.atlassian.com/ex/confluence/{CLOUD}/wiki'
 READER = ('r@example.invalid', 'read-fixture')
 PUBLISHER = ('p@example.invalid', 'publish-fixture')
-TARGET = VerifiedTarget(SITE, CLOUD, '123', 'OBS', None, 'reader-fixture', None)
+TARGET = VerifiedTarget(SITE, CLOUD, '123', 'OBS', {}, 'reader-fixture', None)
 SPACE = {'id': '123', 'key': 'OBS', 'name': 'Observations', 'status': 'current'}
 LIST_ALL = ROOT + '/api/v2/spaces?status=current&limit=100'
 LIST_ONE = ROOT + '/api/v2/spaces?keys=OBS&status=current&limit=100'
@@ -109,8 +109,8 @@ class VerificationCoverage(unittest.TestCase):
         for overrides, message in (
             ({'site': None}, 'site URL is required'),
             ({'publisher': (PUBLISHER[0], READER[1])}, 'separate API tokens'),
-            ({'parent_id': True}, 'Invalid space or page ID'),
-            ({'parent_id': '0001'}, 'Invalid space or page ID'),
+            ({'nodes': {'Operations': True}}, 'Invalid space or page ID'),
+            ({'nodes': {'Operations': '0001'}}, 'Invalid space or page ID'),
         ):
             with self.subTest(overrides=overrides), self.assertRaisesRegex(SetupError, message):
                 self.check(**overrides)
@@ -211,12 +211,17 @@ class VerificationCoverage(unittest.TestCase):
             self.check()
         self.transport.assert_called_with(url, READER)
 
-    def test_publisher_without_parent_needs_only_space_level_checks(self):
-        self.assertEqual(self.check(publisher=PUBLISHER), replace(TARGET, publisher_account_id='publisher-fixture'))
+    def test_publisher_checks_space_permission_and_every_mapped_node(self):
+        self.responses[ROOT + '/api/v2/pages/456'] = {'id': '456', 'spaceId': '123', 'status': 'current'}
+        nodes = {'Operations': '456', 'Kherep': '456'}
+        self.assertEqual(self.check(publisher=PUBLISHER, nodes=nodes),
+                         replace(TARGET, nodes={'Kherep': '456', 'Operations': '456'},
+                                 publisher_account_id='publisher-fixture'))
         self.assertEqual([call.args[0].removeprefix(ROOT) for call in self.transport.call_args_list
                           if call.args[1] == PUBLISHER], [
             '/rest/api/user/current', '/api/v2/spaces/123',
             '/api/v2/spaces/123/pages?limit=1&status=current', '/api/v2/spaces/123/operations',
+            '/api/v2/pages/456', '/api/v2/pages/456',
         ])
 
 
@@ -234,9 +239,12 @@ class WizardCoverage(unittest.TestCase):
     def test_policy_errors_abort_before_verification_or_persistence(self):
         for answers, message in (
             ([SITE, 'id'], 'Choose key or name'),
-            ([SITE, '', 'OBS', '', 'wrong', '', '', '', ''], 'Choose model or twg as the search backend'),
-            ([SITE, '', 'OBS', '', '', 'ENABLE RECALL', '', '', ''], 'Model recall requires an explicit ranker'),
-            ([SITE, '', 'OBS', '', '', '', '', '', 'ENABLE AUTO-WRITE'], 'Auto-Write requires an explicit writer model'),
+            ([SITE, '', 'OBS', 'wrong', '', '', '', ''], 'Choose model or twg as the search backend'),
+            ([SITE, '', 'OBS', '', 'ENABLE RECALL', '', '', ''], 'Model search requires an explicit ranker'),
+            ([SITE, '', 'OBS', 'twg', '', '', '', 'ENABLE AUTO-WRITE', *[''] * 6],
+             'Auto-Write requires an explicit writer model and at least one mapped space node'),
+            ([SITE, '', 'OBS', 'twg', '', '', 'writer', 'writing', 'ENABLE AUTO-WRITE', *[''] * 6],
+             'Auto-Write requires an explicit writer model and at least one mapped space node'),
         ):
             with self.subTest(message=message):
                 self.assertFalse(self.setup_with(answers))
@@ -253,17 +261,16 @@ class WizardCoverage(unittest.TestCase):
         self.persist.assert_not_called()
 
     def test_model_recall_requests_cql_probe_and_saves_explicit_ranker(self):
-        self.verify.return_value = replace(TARGET, parent_id='456')
-        self.assertTrue(self.setup_with([SITE, ' NAME ', 'Observations', ' 456 ', ' MODEL ', 'ENABLE RECALL',
+        self.assertTrue(self.setup_with([SITE, ' NAME ', 'Observations', ' MODEL ', 'ENABLE RECALL',
                                          'openai', 'fixture-ranker', '', '', 'APPLY']))
-        self.verify.assert_called_once_with(site=SITE, selector='Observations', by_name=True, parent_id='456',
+        self.verify.assert_called_once_with(site=SITE, selector='Observations', by_name=True, nodes={},
                                             reader=READER, publisher=None, probe_cql=True)
         self.persist.assert_called_once_with(ConfigV1(self.verify.return_value, 'model', FeatureFlags(recall=True),
                                                       ModelTarget('openai', 'fixture-ranker')))
 
     def test_profile_io_failure_is_reported_without_exception_details(self):
         self.persist.side_effect = OSError('private profile path')
-        self.assertFalse(self.setup_with([SITE, '', 'OBS', '', '', '', '', '', '', 'APPLY']))
+        self.assertFalse(self.setup_with([SITE, '', 'OBS', '', '', '', '', '', 'APPLY']))
         self.persist.assert_called_once_with(ConfigV1(TARGET))
         self.assertEqual(self.reports[-1], 'Setup aborted: profile I/O failed')
         self.assertNotIn('private profile path', '\n'.join(self.reports))
@@ -279,7 +286,8 @@ class ContractCoverage(unittest.TestCase):
         for fields, message in (
             ({'site': SITE + '/wiki'}, 'Non-canonical target binding'),
             ({'space_id': 123}, 'Non-canonical target binding'),
-            ({'parent_id': 456}, 'Non-canonical parent binding'),
+            ({'nodes': {'Operations': 456}}, 'Non-canonical node binding'),
+            ({'nodes': {'Elsewhere': '456'}}, 'Kherep node names'),
             ({'space_key': 'OBS\n'}, 'Invalid space key'),
             ({'publisher_account_id': 'bad account'}, 'Invalid Atlassian account ID'),
         ):

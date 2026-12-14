@@ -6,7 +6,7 @@ import json
 from math import log1p
 import re
 
-from .onboarding import SetupError, numeric_id, obj, records
+from .onboarding import SetupError, cql_string, numeric_id, obj, records
 from .search import SearchFailure, finish, remaining, strict_json
 
 PAGE_SIZE, PAGE_BATCHES, TITLE_CAP = 100, 20, 40
@@ -98,9 +98,9 @@ def _cql(reader, query):
     terms = [term for term in distinct if len(term) <= 64]
     if not terms:
         raise SearchFailure('invalid_search_request')
-    escaped_key = reader.target.space_key.replace('\\', '\\\\').replace('"', '\\"')
-    filters = ' OR '.join(f'text ~ "\\"{term}\\""' for term in terms[:12])
-    return f'type = page AND space = "{escaped_key}" AND ({filters})', len(terms) > 12 or len(terms) != len(distinct)
+    filters = ' OR '.join('text ~ ' + cql_string(f'"{term}"') for term in terms[:12])
+    cql = f'type = page AND space = {cql_string(reader.target.space_key)} AND ({filters})'
+    return cql, len(terms) > 12 or len(terms) != len(distinct)
 
 
 def _add_excerpts(reader, rows, inventory, found):

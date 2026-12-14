@@ -1,16 +1,20 @@
 """Exercise the native plugin entry point without installing or contacting Hermes."""
 from collections import namedtuple
+from contextlib import closing
 from dataclasses import replace
 from importlib import import_module, util
 from pathlib import Path
+import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from central_brain.contracts import SearchState
+from test_observation_runtime import searching
 from test_publisher import FakeConfluence
-from test_writer import BRIEF, CFG, TARGET, model
+from test_writer import BRIEF, CFG, FOUND, TARGET, model
 
 
 PLUGIN = '_central_brain_provider_fixture'
@@ -70,7 +74,7 @@ class ProviderTests(unittest.TestCase):
         self.build_search = self.patch_plugin('build_search_adapter', side_effect=AssertionError('unexpected search'))
         self.transport = self.patch_plugin('request_json', side_effect=AssertionError('unexpected publication'))
         self.verify = self.patch_plugin('verify', side_effect=AssertionError('unexpected target verification'))
-        self.complete = model({'findings': [{'quote': BRIEF}]})
+        self.complete = model(FOUND)
 
     def patch_plugin(self, name, **kwargs):
         return self.enterContext(patch.object(self.plugin, name, **kwargs))
@@ -229,7 +233,7 @@ class ProviderTests(unittest.TestCase):
             (self.other_home, self.memory()),
             (self.home, self.memory(provider='other-provider')),
             (self.home, self.memory(replace(CFG, features=replace(CFG.features, auto_write=False)))),
-            (self.home, self.memory(replace(CFG, target=replace(TARGET, parent_id='31')))),
+            (self.home, self.memory(replace(CFG, target=replace(TARGET, nodes={'Operations': '31'})))),
             (self.home, self.memory(replace(CFG, writer=replace(CFG.writer, model='different')))),
             (self.home, {'memory': {'provider': self.plugin.NAME, self.plugin.NAME: {}}}),
             (self.home, {'memory': []}),
@@ -244,10 +248,16 @@ class ProviderTests(unittest.TestCase):
         self.secret_scope.assert_not_called()
         self.transport.assert_not_called()
 
-    def test_writer_publishes_and_replays_one_observation(self):
+    def writer_search(self, search=None):
+        self.build_search.side_effect = None
+        self.build_search.return_value = search or searching()
+        return self.build_search.return_value
+
+    def test_writer_searches_publishes_and_dedupes_one_observation(self):
         provider = self.initialized()
         api = FakeConfluence()
         self.transport.side_effect = api
+        search = self.writer_search()
         self.run_captured_turn(provider)
         self.run_captured_turn(provider)
         self.assertEqual(list(api.pages), ['90'])
@@ -256,10 +266,14 @@ class ProviderTests(unittest.TestCase):
                          ['/api/v2/pages', '/rest/api/content/90/label'])
         self.assertTrue(all(auth == PUBLISHER for _, path, auth, _ in api.calls if path != '/_edge/tenant_info'))
         self.assertEqual(self.complete.call_count, 2)
+        self.assertEqual(search.search.call_count, 2)
+        self.build_search.assert_called_with(provider.config, self.home, READER, with_evidence=True,
+                                             twg_profile=self.plugin.twg_login_profile(provider.scope))
 
     def test_writer_rechecks_opt_in_after_reads_before_post(self):
         provider = self.initialized()
         api = FakeConfluence()
+        self.writer_search()
 
         def transport(method, url, auth, payload, timeout):
             result = api(method, url, auth, payload, timeout)
@@ -270,11 +284,49 @@ class ProviderTests(unittest.TestCase):
         self.transport.side_effect = transport
         with self.assertLogs(self.plugin.logger, 'WARNING') as log:
             self.run_captured_turn(provider)
-        self.assertEqual(log.records[0].getMessage(), 'Central Brain observation: publication_reconciliation_required')
+        self.assertEqual(log.records[0].getMessage(), 'Central Brain observation: auto_write_disabled_or_reconfigured')
         self.assertEqual([path for _, path, *_ in api.calls[-2:]],
-                         ['/api/v2/spaces/20/operations', '/api/v2/pages'])
+                         ['/api/v2/pages', '/api/v2/spaces/20/operations'])
         self.assertTrue(all(method == 'GET' for method, *_ in api.calls))
         self.assertEqual(api.pages, {})
+
+    def test_failed_search_or_reader_secret_writes_nothing(self):
+        provider = self.initialized()
+        self.writer_search(searching(state=SearchState.UNAVAILABLE))
+        with self.assertLogs(self.plugin.logger, 'WARNING') as log:
+            self.run_captured_turn(provider)
+            self.secrets.pop('CENTRAL_BRAIN_READER_TOKEN')
+            self.run_captured_turn(provider)
+        self.assertEqual([record.getMessage() for record in log.records], [
+            'Central Brain observation: related_search_unavailable',
+            'Central Brain observation: Set CENTRAL_BRAIN_READER_EMAIL and CENTRAL_BRAIN_READER_TOKEN in this '
+            'profile first',
+        ])
+        self.complete.assert_not_called()
+        self.transport.assert_not_called()
+
+    def test_wrong_page_is_quarantined_and_deletion_request_recorded(self):
+        provider = self.initialized()
+        api = FakeConfluence()
+        api.readback_change = 'body'
+        self.transport.side_effect = api
+        self.writer_search()
+        with self.assertLogs(self.plugin.logger, 'WARNING') as log:
+            self.run_captured_turn(provider)
+        self.assertEqual(log.records[0].getMessage(), 'Central Brain observation: body_readback_mismatch; page 90 '
+                                                      'quarantine verified; deletion requested')
+        self.assertIn('status-pending-deletion', api.pages['90']['labels'])
+        with closing(sqlite3.connect(self.home / 'central-brain-publications.sqlite3')) as db:
+            self.assertEqual(db.execute('SELECT * FROM deletion_request').fetchall(),
+                             [('90', 'body_readback_mismatch', 'verified')])
+
+    def test_unrecorded_deletion_request_is_still_reported(self):
+        error = self.plugin.QuarantineError('label_readback_mismatch', '90', False)
+        with patch.object(self.plugin.Journal, 'request_deletion', side_effect=self.contracts.SetupError('locked')), \
+                self.assertLogs(self.plugin.logger, 'WARNING') as log:
+            self.plugin._request_deletion(error)
+        self.assertEqual(log.records[0].getMessage(),
+                         'Central Brain observation: deletion_request_unrecorded page 90')
 
     def test_unexpected_writer_error_releases_slot_and_redacts_details(self):
         provider = self.initialized()
@@ -290,7 +342,7 @@ class ProviderTests(unittest.TestCase):
         active = provider.get_status_config(CFG.to_dict())
         self.assertEqual(active, {
             'site': TARGET.site, 'cloud_id': TARGET.cloud_id, 'space_id': TARGET.space_id,
-            'space_key': TARGET.space_key, 'parent_id': TARGET.parent_id, 'recall_opt_in': True,
+            'space_key': TARGET.space_key, 'nodes': {'Operations': '30'}, 'recall_opt_in': True,
             'auto_write_opt_in': True, 'writer': 'writing', 'writer_provider': 'writer',
             'adapter_status': 'model auto-recall',
         })
@@ -305,10 +357,10 @@ class ProviderTests(unittest.TestCase):
         self.secret_scope.assert_not_called()
 
     def run_setup(self, *, before_apply=None, home=None):
-        target = replace(TARGET, parent_id=None, publisher_account_id=None)
+        target = replace(TARGET, nodes={}, publisher_account_id=None)
         self.verify.side_effect = None
         self.verify.return_value = target
-        answers = iter([target.site, '', target.space_key, '', '', '', '', '', '', 'APPLY'])
+        answers = iter([target.site, '', target.space_key, '', '', '', '', '', 'APPLY'])
 
         def ask(prompt):
             if before_apply and prompt.startswith('Type APPLY'):
@@ -352,7 +404,7 @@ class ProviderTests(unittest.TestCase):
                                'provider': self.plugin.NAME},
                 })
                 self.verify.assert_called_with(self.plugin.get_json, site=target.site, selector=target.space_key,
-                                               by_name=False, parent_id=None, reader=READER, publisher=None,
+                                               by_name=False, nodes={}, reader=READER, publisher=None,
                                                probe_cql=False)
 
     def test_register_uses_host_llm_or_plugin_context_fallback(self):

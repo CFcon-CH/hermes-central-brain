@@ -29,12 +29,12 @@ class Onboarding(unittest.TestCase):
 
     def check(self, **overrides):
         return verify(self.transport, **({'site': SITE, 'selector': 'OBS', 'by_name': False,
-            'reader': ('reader@example.invalid', 'synthetic-read'), 'parent_id': '456'} | overrides))
+            'reader': ('reader@example.invalid', 'synthetic-read'), 'nodes': {'Operations': '456'}} | overrides))
 
     def test_setup_binds_ids_without_sending_auth_to_site(self):
         result = self.check()
-        self.assertEqual((result.cloud_id, result.space_id, result.parent_id, result.reader_account_id),
-                         (CLOUD, '123', '456', 'fake-user'))
+        self.assertEqual((result.cloud_id, result.space_id, result.nodes, result.reader_account_id),
+                         (CLOUD, '123', {'Operations': '456'}, 'fake-user'))
         self.transport.assert_any_call(SITE + '/_edge/tenant_info', None)
         self.assertTrue(all(call.args[0].startswith(ROOT) for call in self.transport.call_args_list if call.args[1]))
         self.assertIsNone(result.publisher_account_id)
@@ -58,10 +58,17 @@ class Onboarding(unittest.TestCase):
         with self.assertRaisesRegex(SetupError, 'space binding'):
             self.check()
 
-    def test_parent_must_be_current_in_same_space(self):
+    def test_node_must_be_current_page_in_same_space(self):
         self.responses[ROOT + '/api/v2/pages/456']['spaceId'] = '321'
-        with self.assertRaisesRegex(SetupError, 'parent'):
+        with self.assertRaisesRegex(SetupError, 'current page in the selected space'):
             self.check()
+
+    def test_nodes_use_kherep_names_and_publisher_needs_one(self):
+        for nodes, message in (({'Development': '456'}, 'Kherep node names'), ([], 'Kherep node names'),
+                               ({}, 'at least one mapped space node')):
+            with self.subTest(nodes=nodes), self.assertRaisesRegex(SetupError, message):
+                self.check(nodes=nodes, publisher=('publisher@example.invalid', 'synthetic-write'))
+        self.transport.assert_not_called()
 
     def test_publisher_separately_probed_without_mutation(self):
         result = self.check(publisher=('publisher@example.invalid', 'synthetic-write'))

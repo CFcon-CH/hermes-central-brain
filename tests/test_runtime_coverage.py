@@ -14,12 +14,13 @@ from urllib.parse import urlsplit
 from central_brain.contracts import FeatureFlags, RecallState, SearchResult, SearchState
 from central_brain.observation_publisher import ObservationPublisher, RequestFailure, request_json
 from central_brain.observation_runtime import Journal, capture, run_observation
-from central_brain.observation_writer import ObservationError, ObservationWriter, labels, marked_brief
+from central_brain.observation_writer import ObservationError, ObservationWriter, marked_brief, valid_finding
 from central_brain.recall import MAX_INPUT_CHARS, MAX_QUERY_CHARS, TurnRecall
 from test_observation_runtime import CAPTURE, REPLY
+from test_observation_runtime import searching
 from test_publisher import FINDING, KEY, FakeConfluence
 from test_recall import QUERY, SCOPE as RECALL_SCOPE, Search
-from test_writer import BRIEF, CFG, SCOPE, TARGET, TURN, deadline, model
+from test_writer import BRIEF, CFG, RELATED, SCOPE, SHA, TARGET, TURN, deadline, model
 
 
 URL = 'https://fixture.atlassian.net/wiki/api/v2/pages'
@@ -75,6 +76,11 @@ class PublisherTransportTests(unittest.TestCase):
                 request_json('GET', URL, None, None, 2)
         parse.assert_not_called()
 
+    def test_no_content_answer_is_an_empty_object(self):
+        response = self.response(b'')
+        response.status = 204
+        self.assertEqual(request_json('DELETE', URL, AUTH, None, 2), {})
+
     def test_malformed_response_reports_invalid_json(self):
         self.response(b'{')
         with self.assertRaisesRegex(RequestFailure, '^confluence_invalid_json$') as raised:
@@ -109,18 +115,33 @@ class PublisherSafetyTests(unittest.TestCase):
             ({'auth': (5, 'fixture-pub')}, 'publisher_credentials_invalid'),
             ({'key': 'A' * 64}, 'invalid_idempotency_key'),
             ({'key': None}, 'invalid_idempotency_key'),
-            ({'finding': replace(FINDING, title='Free-form title')}, 'invalid_finding'),
             ({'finding': replace(FINDING, observation='Contact person@example.invalid about the parser.')},
              'invalid_finding'),
-            ({'finding': replace(FINDING, candidate_page_ids=('41', '41'))}, 'invalid_finding'),
-            ({'finding': replace(FINDING, evidence_labels=('evidence-measured',))}, 'invalid_finding'),
+            ({'finding': replace(FINDING, related_page_ids=('41', '41'))}, 'invalid_finding'),
+            ({'finding': replace(FINDING, evidence='measured')}, 'invalid_finding'),
+            ({'finding': replace(FINDING, node='Kherep')}, 'invalid_finding'),
         ):
             with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ObservationError, f'^{code}$'):
                 self.publish(api, **kwargs)
         api.assert_not_called()
 
+    def test_finding_validation_closes_every_metadata_field(self):
+        nodes = TARGET.nodes
+        self.assertTrue(valid_finding(FINDING, nodes))
+        bound = f'fixture-repo@{SHA}'
+        self.assertTrue(valid_finding(replace(FINDING, evidence='confirmed', revisions=(bound,)), nodes))
+        for changes in ({'evidence': 'confirmed'}, {'evidence': 'refuted'},
+                        {'evidence': 'confirmed', 'revisions': (bound + ' (no exact binding: dirty tree)',)},
+                        {'revisions': [bound]}, {'revisions': (bound, bound)}, {'revisions': ('fixture-repo@abc',)},
+                        {'revisions': (5,)}, {'node': None}, {'session_id': 'Upper-Case'}, {'session_id': None},
+                        {'turn_id': 'turn-1'}, {'observed_at': '2026-01-02 03:04:05'}, {'observed_at': None},
+                        {'writer': ''}, {'writer': 'x' * 401}, {'writer': 'line\nbreak'}, {'writer': None}):
+            with self.subTest(changes=changes):
+                self.assertFalse(valid_finding(replace(FINDING, **changes), nodes))
+        self.assertFalse(valid_finding(object(), nodes))
+
     def test_incomplete_or_ambiguous_lookup_never_creates(self):
-        title = f'{FINDING.title} [{KEY}]'
+        title = 'The parser accepts an empty list without a fallback'
         match = {'id': '90', 'spaceId': TARGET.space_id, 'title': title}
         for lookup, code in (
             ({'results': [], '_pagination_header': True}, 'incomplete_readback'),
@@ -128,6 +149,7 @@ class PublisherSafetyTests(unittest.TestCase):
             ({'results': [match, dict(match, id='91')]}, 'publication_lookup_mismatch'),
             ({'results': [dict(match, title='Different title')]}, 'publication_lookup_mismatch'),
             ({'results': [dict(match, spaceId='99')]}, 'publication_lookup_mismatch'),
+            ({'results': 'invalid'}, 'confluence_binding_or_readback_invalid'),
         ):
             with self.subTest(lookup=lookup):
                 api = FakeConfluence()
@@ -140,6 +162,19 @@ class PublisherSafetyTests(unittest.TestCase):
                 with self.assertRaisesRegex(ObservationError, f'^{code}$'):
                     self.publish(transport)
                 self.assertFalse(any(method == 'POST' for method, *_ in api.calls))
+
+    def test_duplicate_requires_readable_current_page_in_space(self):
+        api = FakeConfluence()
+        self.publish(api)
+        for change, code in (({'status': 'archived'}, 'page_readback_mismatch'),
+                             ({'body': {}}, 'confluence_binding_or_readback_invalid'),
+                             ({'body': {'atlas_doc_format': {'value': None}}}, 'body_readback_mismatch')):
+            with self.subTest(change=change):
+                original = dict(api.pages['90'])
+                api.pages['90'].update(change)
+                with self.assertRaisesRegex(ObservationError, f'^{code}$'):
+                    self.publish(api)
+                api.pages['90'] = original
 
     def test_receipt_is_withheld_when_final_tenant_binding_changes(self):
         api = FakeConfluence()
@@ -160,34 +195,29 @@ class PublisherSafetyTests(unittest.TestCase):
         self.assertEqual([path for method, path, *_ in api.calls if method == 'POST'],
                          ['/api/v2/pages', '/rest/api/content/90/label'])
 
-    def test_reservation_loser_can_verify_concurrent_winner_without_writes(self):
+    def test_malformed_create_answer_is_unknown(self):
         api = FakeConfluence()
-        winner = self.publish(api)
-        committed = api.pages.pop(winner.page_id)
-        api.calls.clear()
-
-        def reserve(key, _cutoff):
-            self.assertEqual(key, KEY)
-            api.pages[winner.page_id] = committed
-            return False
-
-        self.assertEqual(self.publish(api, reserve=reserve), winner)
-        self.assertFalse(any(method == 'POST' for method, *_ in api.calls))
-
-    def test_failed_create_with_no_visible_page_is_not_retried(self):
-        api = FakeConfluence()
-        create = Mock(side_effect=RequestFailure('confluence_http_409', 409))
 
         def transport(method, url, auth, payload, timeout):
-            if method == 'POST' and urlsplit(url).path.endswith('/api/v2/pages'):
-                return create(method, url, auth, payload, timeout)
-            return api(method, url, auth, payload, timeout)
+            result = api(method, url, auth, payload, timeout)
+            return {'id': 'not-a-number'} if method == 'POST' else result
 
-        with self.assertRaisesRegex(ObservationError, '^publication_reconciliation_required$'):
+        with self.assertRaisesRegex(ObservationError, '^publication_unknown$'):
             self.publish(transport)
-        create.assert_called_once()
-        self.assertFalse(any(method == 'POST' for method, *_ in api.calls))
-        self.assertEqual([(method, path) for method, path, *_ in api.calls].count(('GET', '/api/v2/pages')), 2)
+
+    def test_unexpected_readback_shape_is_quarantined(self):
+        from central_brain.observation_publisher import QuarantineError
+        api = FakeConfluence()
+
+        def transport(method, url, auth, payload, timeout):
+            result = api(method, url, auth, payload, timeout)
+            if method == 'GET' and urlsplit(url).path.endswith('/pages/90'):
+                return dict(result, body={'atlas_doc_format': {'value': '{'}})
+            return result
+
+        with self.assertRaises(QuarantineError) as raised:
+            self.publish(transport)
+        self.assertEqual((raised.exception.code, raised.exception.verified), ('page_readback_invalid', True))
 
 
 class ObservationAdmissionTests(unittest.TestCase):
@@ -197,15 +227,16 @@ class ObservationAdmissionTests(unittest.TestCase):
                 self.assertIsNone(capture('primary', 'Central Brain capture: ' + nonce, REPLY, None))
         self.assertEqual(capture('primary', CAPTURE + '\r\nOther text', REPLY, {}), (CAPTURE.split()[-1], BRIEF))
 
-    def test_initial_consent_or_config_failure_stops_before_model(self):
+    def test_initial_consent_or_config_failure_stops_before_search_or_model(self):
         for config, current in ((replace(CFG, features=FeatureFlags()), True), (CFG, False)):
             with self.subTest(current=current):
-                complete, factory = Mock(), Mock()
+                complete, factory, search = Mock(), Mock(), searching()
                 with self.assertRaisesRegex(ObservationError, '^auto_write_disabled_or_reconfigured$'):
-                    run_observation(config, SCOPE, TURN, complete, factory,
+                    run_observation(config, SCOPE, TURN, complete, factory, search=search,
                                     is_current=lambda: current, deadline=deadline())
                 complete.assert_not_called()
                 factory.assert_not_called()
+                search.search.assert_not_called()
 
     def test_invalid_journal_database_fails_closed_without_replacing_data(self):
         with TemporaryDirectory() as tmp:
@@ -225,8 +256,19 @@ class WriterSafetyTests(unittest.TestCase):
             ObservationWriter(CFG, replace(SCOPE, space_id='99'), complete)
         for config, evidence, cutoff, code in (
             (CFG, replace(TURN, measured=1), deadline(), 'invalid_evidence'),
-            (CFG, replace(TURN, candidate_page_ids=('41', '41')), deadline(), 'invalid_evidence'),
+            (CFG, replace(TURN, related_pages=(RELATED, RELATED)), deadline(), 'invalid_evidence'),
+            (CFG, replace(TURN, related_pages=[RELATED]), deadline(), 'invalid_evidence'),
+            (CFG, replace(TURN, related_pages=(replace(RELATED, title='Line\nbreak'),)), deadline(), 'invalid_evidence'),
+            (CFG, replace(TURN, related_pages=(replace(RELATED, scope=replace(SCOPE, space_id='9')),)), deadline(),
+             'invalid_evidence'),
+            (CFG, replace(TURN, related_pages=('41',)), deadline(), 'invalid_evidence'),
+            (CFG, replace(TURN, captured_at='yesterday'), deadline(), 'invalid_evidence'),
+            (CFG, replace(TURN, captured_at=None), deadline(), 'invalid_evidence'),
+            (CFG, replace(TURN, session_id='Session With Spaces'), deadline(), 'session_label_unavailable'),
+            (CFG, replace(TURN, session_id=None), deadline(), 'session_label_unavailable'),
             (replace(CFG, writer=None, features=FeatureFlags()), TURN, deadline(), 'writer_not_configured'),
+            (replace(CFG, search_backend='twg', features=FeatureFlags(), target=replace(TARGET, nodes={})), TURN,
+             deadline(), 'writer_not_configured'),
             (CFG, TURN, 0, 'deadline_exceeded'),
             (CFG, TURN, float('inf'), 'deadline_exceeded'),
         ):
@@ -237,10 +279,6 @@ class WriterSafetyTests(unittest.TestCase):
     def test_rejects_nontext_and_oversized_assistant_replies(self):
         self.assertIsNone(marked_brief(None))
         self.assertIsNone(marked_brief(REPLY + '\n' + 'x' * 32_769))
-
-    def test_provenance_labels_are_from_closed_vocabulary(self):
-        with self.assertRaisesRegex(ObservationError, '^invalid_provenance$'):
-            labels('invented')
 
     def test_provider_failure_surfaces_only_stable_error_code(self):
         complete = Mock(side_effect=RuntimeError('private model detail'))

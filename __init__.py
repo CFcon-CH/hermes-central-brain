@@ -1,6 +1,7 @@
 """Native Hermes entry point for the Central Brain memory provider."""
 import logging
 import time
+from datetime import datetime, timezone
 from threading import BoundedSemaphore
 from functools import partial
 from pathlib import Path
@@ -11,9 +12,8 @@ from hermes_cli.config import load_config, save_config
 from hermes_constants import get_hermes_home
 
 from .central_brain.contracts import ConfigV1, Scope, TurnEvidence
-from .central_brain.observation_publisher import ObservationPublisher, request_json
+from .central_brain.observation_publisher import NotSent, ObservationPublisher, QuarantineError, request_json
 from .central_brain.observation_runtime import Journal, capture, run_observation
-from .central_brain.observation_writer import ObservationError
 from .central_brain.onboarding import SetupError, get_json, verify
 from .central_brain.recall import TurnRecall, twg_login_profile
 from .central_brain.search import build_search_adapter
@@ -60,15 +60,9 @@ class CentralBrain(MemoryProvider):
         self.scope = scope
         self.config = config
         self._agent_context = kwargs.get('agent_context')
-
-        def build():
-            if home != get_hermes_home().resolve():
-                raise SetupError('Active profile mismatch')
-            auth = read_credentials(build_profile_secret_scope(home).get, READER)
-            return build_search_adapter(config, home, auth, with_evidence=True, twg_profile=twg_login_profile(scope))
-
-        self._recall = TurnRecall(scope, session_id, build, enabled=config.features.recall,
-                                 primary=kwargs.get('agent_context', 'primary') == 'primary', site=config.target.site)
+        self._recall = TurnRecall(scope, session_id, partial(_search_adapter, config, home, scope),
+                                  enabled=config.features.recall,
+                                  primary=kwargs.get('agent_context', 'primary') == 'primary', site=config.target.site)
 
     def sync_turn(self, user_content, assistant_content, *, session_id='', turn_author=None):
         # Do not request the optional Hermes `messages` argument or hold a transcript in a closure.
@@ -91,39 +85,11 @@ class CentralBrain(MemoryProvider):
 
     def _run_writer(self, config, scope, session_id, turn_id, brief):
         try:
-            deadline = time.monotonic() + 30
-            home = get_hermes_home().resolve()
-
-            def is_current():
-                try:
-                    memory = load_config().get('memory', {})
-                    if (Scope.bind(get_hermes_home(), config.target) != scope
-                            or memory.get('provider') != NAME):
-                        return False
-                    latest = ConfigV1.from_dict(memory.get(NAME))
-                    return (latest.features.auto_write is True and latest.target == config.target
-                            and latest.writer == config.writer)
-                except (SetupError, AttributeError):
-                    return False
-
-            def guarded_request(method, url, auth, payload, timeout):
-                if method == 'POST' and not is_current():
-                    raise ObservationError('auto_write_disabled_or_reconfigured')
-                return request_json(method, url, auth, payload, timeout)
-
-            def make_publisher():
-                secrets = build_profile_secret_scope(home)
-                publisher = tuple(secrets.get(name) for name in PUBLISHER)
-                return ObservationPublisher(config, scope, publisher, secrets.get(READER[1]), guarded_request,
-                                            reserve=journal.reserve)
-
-            if not is_current():
-                return
-            journal = Journal(home)
-            evidence = TurnEvidence(scope, journal.instance_id(deadline), session_id, turn_id, brief)
-            run_observation(config, scope, evidence, self._writer_complete, make_publisher,
-                            is_current=is_current, deadline=deadline)
-        except ObservationError as error:
+            _observe(config, scope, session_id, turn_id, brief, self._writer_complete)
+        except QuarantineError as error:
+            logger.warning('Central Brain observation: %s', error)
+            _request_deletion(error)
+        except SetupError as error:  # Stable codes and sanitized setup messages only.
             logger.warning('Central Brain observation: %s', error)
         except Exception:
             logger.warning('Central Brain observation: writer_unavailable')
@@ -177,7 +143,7 @@ class CentralBrain(MemoryProvider):
             return {'configuration': 'missing or invalid; run the setup wizard'}
         status = {
             'site': cfg.target.site, 'cloud_id': cfg.target.cloud_id, 'space_id': cfg.target.space_id,
-            'space_key': cfg.target.space_key, 'parent_id': cfg.target.parent_id,
+            'space_key': cfg.target.space_key, 'nodes': dict(cfg.target.nodes),
             'recall_opt_in': cfg.features.recall, 'auto_write_opt_in': cfg.features.auto_write,
             'writer': cfg.writer.model if cfg.writer else None,
             'writer_provider': cfg.writer.provider if cfg.writer else None,
@@ -207,6 +173,61 @@ class CentralBrain(MemoryProvider):
 
         run_setup(ask=input, report=print, read_secret=secrets.get,
                   verify_target=partial(verify, get_json), persist=persist)
+
+
+def _search_adapter(config, home, scope):
+    """The pinned search binding for recall and for the search before writing."""
+    if home != get_hermes_home().resolve():
+        raise SetupError('Active profile mismatch')
+    auth = read_credentials(build_profile_secret_scope(home).get, READER)
+    return build_search_adapter(config, home, auth, with_evidence=True, twg_profile=twg_login_profile(scope))
+
+
+def _is_current(config, scope):
+    try:
+        memory = load_config().get('memory', {})
+        if Scope.bind(get_hermes_home(), config.target) != scope or memory.get('provider') != NAME:
+            return False
+        return ConfigV1.from_dict(memory.get(NAME)) == config
+    except (SetupError, AttributeError):
+        return False
+
+
+def _utc_now():
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def _observe(config, scope, session_id, turn_id, brief, complete):
+    deadline = time.monotonic() + 30
+    home = get_hermes_home().resolve()
+    is_current = partial(_is_current, config, scope)
+
+    def guarded_request(method, url, auth, payload, timeout):
+        if method != 'GET' and not is_current():
+            raise NotSent('auto_write_disabled_or_reconfigured')
+        return request_json(method, url, auth, payload, timeout)
+
+    def make_publisher():
+        secrets = build_profile_secret_scope(home)
+        publisher = tuple(secrets.get(name) for name in PUBLISHER)
+        return ObservationPublisher(config, scope, publisher, secrets.get(READER[1]), guarded_request,
+                                    reserve=journal.reserve)
+
+    if not is_current():
+        return None
+    journal = Journal(home)
+    evidence = TurnEvidence(scope, journal.instance_id(deadline), session_id, turn_id, brief, _utc_now())
+    return run_observation(config, scope, evidence, complete, make_publisher,
+                           search=_search_adapter(config, home, scope), is_current=is_current, deadline=deadline)
+
+
+def _request_deletion(error):
+    # Only an operator authorizes deletion; record the request durably beside the create journal.
+    try:
+        Journal(get_hermes_home().resolve()).request_deletion(error.page_id, error.code, error.verified,
+                                                              time.monotonic() + 5)
+    except SetupError:
+        logger.warning('Central Brain observation: deletion_request_unrecorded page %s', error.page_id)
 
 
 def register(ctx):

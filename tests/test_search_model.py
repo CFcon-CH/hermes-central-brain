@@ -10,7 +10,7 @@ from central_brain.contracts import ConfigV1, ModelTarget, Scope, SearchState
 from central_brain.onboarding import VerifiedTarget
 
 TARGET = VerifiedTarget('https://brain.atlassian.net', 'a0000000-0000-4000-8000-000000000001',
-                        '42', 'BRAIN', None, 'reader', None)
+                        '42', 'BRAIN', {}, 'reader', None)
 RANKER = ModelTarget('rank-provider', 'rank-model')
 AUTH = ('reader@example.invalid', 'test-only')
 PAGES = '/api/v2/spaces/42/pages'
@@ -90,21 +90,29 @@ class ModelTests(unittest.TestCase):
 
     def test_labels_are_read_only_for_selected_locators_and_never_inferred(self):
         readback = '/api/v2/pages/1/labels'
-        measured = {'name': 'evidence-measured', 'prefix': 'global'}
-        relayed = {'name': 'evidence-relayed', 'prefix': 'global'}
-        for payload, expected in (
-            ({'results': [measured]}, 'evidence-measured'),
-            ({'results': [relayed]}, 'evidence-relayed'),
-            ({'results': [measured, relayed]}, None),
-            ({'results': [dict(measured, prefix='personal')]}, None),
-            ({'results': [measured], '_links': {'next': readback + '?cursor=opaque'}}, None),
-        ):
+        confirmed = {'name': 'evidence-confirmed', 'prefix': 'global'}
+        assumed = {'name': 'evidence-assumed', 'prefix': 'global'}
+        cases = [({'results': [{'name': f'evidence-{value}', 'prefix': 'global'}]}, f'evidence-{value}')
+                 for value in ('confirmed', 'assumed', 'refuted', 'superseded')]
+        cases += [
+            ({'results': [{'name': 'evidence-relayed', 'prefix': 'global'}]}, None),
+            ({'results': [confirmed, assumed]}, None),
+            ({'results': [dict(confirmed, prefix='personal')]}, None),
+            ({'results': [confirmed], '_links': {'next': readback + '?cursor=opaque'}}, None),
+        ]
+        for payload, expected in cases:
             with self.subTest(payload=payload):
                 fixture = Fixture({PAGES: {'results': [page(1), page(2)]}, readback: payload})
                 result = self.run_search(fixture, with_evidence=True)
                 self.assertEqual(result.state, SearchState.HITS)
                 self.assertEqual(result.hits[0].evidence_label, expected)
                 self.assertEqual([path for path, _ in fixture.calls if path.endswith('/labels')], [readback])
+
+    def test_quarantined_pages_are_never_recalled_or_linked(self):
+        pending = {'results': [{'name': 'evidence-assumed', 'prefix': 'global'},
+                               {'name': 'status-pending-deletion', 'prefix': 'global'}]}
+        fixture = Fixture({PAGES: {'results': [page(1), page(2)]}, '/api/v2/pages/1/labels': pending})
+        self.assertEqual(self.run_search(fixture, with_evidence=True).state, SearchState.VERIFIED_EMPTY)
 
     def test_label_readback_denial_is_unavailable_not_verified_empty(self):
         fixture = Fixture({PAGES: {'results': [page(1)]}, '/api/v2/pages/1/labels':
