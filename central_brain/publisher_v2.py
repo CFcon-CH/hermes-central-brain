@@ -9,11 +9,12 @@ from .contracts import PublicationReceipt, Scope
 from .observation_writer import ObservationError, observation_labels, observation_title, remaining, valid_finding
 from .onboarding import SetupError, cql_string, numeric_id, obj
 from .setup_v2 import Destination
-from .transport import ConnectorError
+from .transport import ConnectionNeedsAttention, ConnectorError
 
 OUTDATED = 'outdated'
 MARKER = 'Central Brain observation v2'
 STATES = ('assumed', 'confirmed', 'reconfirmed', OUTDATED)
+RECONFIRMATION = 'Evidence confirmed after the outdated label was observed.'
 
 
 def runtime_label():
@@ -47,6 +48,7 @@ def content_lines(finding, state, page_id=None):
             'Origin: relayed from a Hermes reply, extracted by ' + finding.writer,
             f'Source: Hermes session {finding.session_id}, turn {finding.turn_id}',
             'Timestamp: ' + finding.observed_at,
+            *((RECONFIRMATION,) if state == 'reconfirmed' else ()),
             *('Revision: ' + value for value in finding.revisions), *links)
 
 
@@ -68,7 +70,7 @@ class Publisher:
             raise ObservationError('invalid_replacement_target')
         try:
             return _Publication(self, finding, idempotency_key, deadline).run()
-        except ObservationError:
+        except (ObservationError, ConnectionNeedsAttention):
             raise
         except (ConnectorError, SetupError, TypeError, KeyError, RecursionError):
             raise ObservationError('publication_unconfirmed') from None
@@ -132,8 +134,10 @@ class _Publication:
         if previous[2] == 'Evidence state: outdated' and self.state == 'assumed':
             raise ObservationError('reconfirmation_requires_current_evidence')
         self.title = page['title']  # Preserve the stable title, page ID, and existing links to the page.
-        if previous[:3] == lines[:3]:
+        if previous[:3] == lines[:3] and (self.state != 'reconfirmed' or RECONFIRMATION in previous[6:]):
             return True
+        if self.state == 'reconfirmed' and ('global', OUTDATED) not in destination.labels(page_id):
+            raise ObservationError('reconfirmation_requires_outdated_label')
         if self.finding.replace_page_id is None and previous[1] != lines[1]:
             raise ObservationError('title_conflict')
         version = obj(page.get('version')).get('number')
@@ -142,6 +146,8 @@ class _Publication:
         try:
             self.write('UPDATE_PAGE', id=page_id, title=self.title, spaceId=self.target.space_id,
                        body=storage(lines), version={'number': version + 1})
+        except ConnectionNeedsAttention:
+            raise
         except ConnectorError:
             # Re-read without retrying the write. Never overwrite a concurrent different update.
             if managed_content(destination.page(page_id)) != lines:

@@ -1,5 +1,6 @@
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from time import monotonic
 from unittest.mock import Mock, patch
 import json
@@ -130,25 +131,51 @@ class RecallTests(unittest.TestCase):
         self.assertEqual(self.recall.last.context, '')
 
     def test_wall_clock_budget_covers_a_stuck_adapter_factory(self):
-        from threading import Event
-        started, release, finished = Event(), Event(), Event()
+        from threading import Event, Thread
+        started, release = Event(), Event()
+        workers = []
+
         def stuck():
             started.set()
+            if not release.wait(5):
+                raise AssertionError('test did not release the factory')
+            return self.search
+
+        def thread(**kwargs):
+            worker = Thread(**kwargs)
+            workers.append(worker)
+            return worker
+
+        def elapsed(*, timeout):
+            self.assertEqual(timeout, 4)
+            self.assertTrue(started.wait(5))
+            raise TimeoutError
+
+        self.recall = TurnRecall(SCOPE, 'same-session', stuck, enabled=True, primary=True, timeout=4)
+        # Reproduce a wait expiring before Windows' monotonic clock advances to the deadline.
+        with (patch('central_brain.recall.Thread', side_effect=thread),
+              patch('central_brain.recall.monotonic', return_value=100),
+              patch('central_brain.recall.Future.result', side_effect=elapsed)):
             try:
-                release.wait(2)
-                return self.search
+                self.assertEqual(self.turn(QUERY).reason, 'timeout')
+                self.assertEqual(self.turn(QUERY).reason, 'search_busy')
             finally:
-                finished.set()
-        self.recall = TurnRecall(SCOPE, 'same-session', stuck, enabled=True, primary=True, timeout=0.06)
-        begin = monotonic()
-        try:
+                release.set()
+                for worker in workers:
+                    worker.join(5)
+                    self.assertFalse(worker.is_alive())
+        self.assertFalse(self.search.calls)
+
+    def test_expired_after_factory_does_not_start_search(self):
+        clock = Mock(return_value=100)
+
+        def build():
+            clock.return_value = 104
+            return self.search
+
+        self.recall = TurnRecall(SCOPE, 'same-session', build, enabled=True, primary=True, timeout=4)
+        with patch('central_brain.recall.monotonic', clock):
             self.assertEqual(self.turn(QUERY).reason, 'timeout')
-            self.assertTrue(started.is_set())
-            self.assertLess(monotonic() - begin, 0.6)
-            self.assertEqual(self.turn(QUERY).reason, 'search_busy')
-        finally:
-            release.set()
-            self.assertTrue(finished.wait(2))
         self.assertFalse(self.search.calls)
 
     def test_reentrant_hooks_do_not_invalidate_outer_turn_or_start_nested_search(self):
@@ -262,5 +289,5 @@ class RecallTests(unittest.TestCase):
 
     def test_expired_worker_does_not_construct_search_adapter(self):
         with patch('central_brain.recall.monotonic', return_value=10):
-            self.assertEqual(self.recall._search(QUERY, 10).reason, 'timeout')
+            self.assertEqual(self.recall._search(QUERY, 10, Event()).reason, 'timeout')
         self.assertEqual(self.builds, 0)

@@ -144,7 +144,7 @@ export function Settings({ ctx }) {
 
   useEffect(() => {
     live.current = true;
-    refresh();
+    void refresh();
     return () => { live.current = false; };
   }, []);
   useEffect(() => { heading.current?.focus(); }, [state, saved]);

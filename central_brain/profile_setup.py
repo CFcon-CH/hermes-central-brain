@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from .contracts import ConfigV2
 from .onboarding import SetupError
-from .transport import Confluence, ConnectionError
+from .transport import Confluence, ConnectionNeedsAttention
 
 NAME = 'central-brain'
 GENERATION = 'central_brain_setup_generation'
@@ -20,18 +20,21 @@ def active_client():
                                                connectors_available=connectors_available))
         rows = [row for row in result['connectors'] if row.get('connector') == 'confluence']
         if not rows or len(rows) == 1 and rows[0].get('connected') is False:
-            raise ConnectionError('connection_missing')
+            raise ConnectionNeedsAttention('connection_missing')
         row, = rows
         if row.get('connected') is not True or row.get('enabled') is not True:
             raise ValueError
-        active = [item for item in row.get('accounts', ()) if item.get('active') is True]
+        accounts = row['accounts']
+        if not isinstance(accounts, list):
+            raise ValueError
+        active = [item for item in accounts if item.get('active') is True]
         if len(active) > 1:
             raise ValueError
         return Confluence(alias=active[0].get('alias') if active else None)
-    except ConnectionError:
+    except ConnectionNeedsAttention:
         raise
     except Exception:
-        raise ConnectionError('connection_status_unavailable') from None
+        raise ConnectionNeedsAttention('connection_status_unavailable') from None
 
 
 def memory_config():

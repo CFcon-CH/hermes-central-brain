@@ -2,11 +2,11 @@
 
 from .contracts import Candidate, EVIDENCE_LABELS
 from .onboarding import SetupError, numeric_id
-from .publisher_v2 import MARKER, OUTDATED, managed_content
+from .publisher_v2 import MARKER, OUTDATED, RECONFIRMATION, managed_content
 from .search import BoundSearch, SearchFailure, remaining
 from .search_model import ModelSearch, snippet, text_filter
 from .setup_v2 import Destination
-from .transport import ConnectionError
+from .transport import ConnectionNeedsAttention
 
 POOL_LIMIT = 6
 
@@ -15,7 +15,7 @@ def current_evidence(page, labels):
     content = managed_content(page)
     if content is not None:
         state = content[2].removeprefix('Evidence state: ')
-        if state == OUTDATED or OUTDATED in labels and state not in ('confirmed', 'reconfirmed'):
+        if state == OUTDATED or OUTDATED in labels and not (state == 'reconfirmed' and RECONFIRMATION in content[6:]):
             return False, None
         return True, 'evidence-' + ('assumed' if state == 'reconfirmed' else state)
     # Hide previously quarantined v1 notes; never perform quarantine or deletion.
@@ -40,7 +40,7 @@ class ConnectorSearch(BoundSearch):
             remaining(deadline)
             rows, more = destination.search(condition, limit=POOL_LIMIT)
             candidates = self._candidates(destination, rows, deadline)
-        except ConnectionError:
+        except ConnectionNeedsAttention:
             raise SearchFailure('connection_needs_attention') from None
         remaining(deadline)
         return self.ranker.rank_candidates(query, limit, deadline, candidates, query_cut or more)

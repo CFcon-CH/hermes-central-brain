@@ -2,7 +2,7 @@ import unittest
 
 from central_brain import contracts, onboarding
 from central_brain.setup_v2 import Destination, check, discover_spaces, draft_config, listing
-from central_brain.transport import Binding, Confluence, ConnectionError
+from central_brain.transport import Binding, Confluence, ConnectionNeedsAttention
 from test_connector import reply, user, SITE
 
 
@@ -74,7 +74,7 @@ class SetupV2Tests(unittest.TestCase):
 
     def test_read_only_check_rejects_changed_expected_binding(self):
         client = Confluence(lambda *args: user('changed'), alias='example')
-        with self.assertRaisesRegex(ConnectionError, 'connection_binding_mismatch'):
+        with self.assertRaisesRegex(ConnectionNeedsAttention, 'connection_binding_mismatch'):
             check(client, {}, expected=Binding('example', 'account-1', SITE))
 
     def test_space_discovery_follows_only_valid_cursors_and_sorts(self):
@@ -98,7 +98,7 @@ class SetupV2Tests(unittest.TestCase):
     def test_space_discovery_does_not_accept_changed_identity_or_duplicate_space(self):
         client = Confluence(lambda name, *_: user() if name.endswith('GET_CURRENT_USER') else
                             reply({'results': [self.space, self.space], '_links': {'base': SITE}}), alias='example')
-        with self.assertRaisesRegex(ConnectionError, 'connection_binding_mismatch'):
+        with self.assertRaisesRegex(ConnectionNeedsAttention, 'connection_binding_mismatch'):
             discover_spaces(client, Binding('example', 'changed', SITE))
         with self.assertRaisesRegex(onboarding.SetupError, 'Inconsistent space listing'):
             discover_spaces(client, client.identity())

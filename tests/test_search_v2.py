@@ -43,13 +43,26 @@ class SearchV2Tests(unittest.TestCase):
 
     def test_reconfirmed_page_is_visible_without_removing_outdated_label(self):
         fixture = self.fixture()
-        fixture.labels.add('outdated')
-        storage = fixture.known['body']['storage']
-        storage['value'] = storage['value'].replace('Evidence state: assumed', 'Evidence state: confirmed')
+        fixture.publish(replace(fixture.finding, outdated=True))
+        fixture.publish(replace(fixture.finding, reconfirmed=True))
+        self.assertIn('outdated', fixture.labels)
         result = self.query(fixture)
         self.assertEqual([hit.page_id for hit in result.hits], ['12'])
-        self.assertEqual(result.hits[0].evidence_label, 'evidence-confirmed')
+        self.assertEqual(result.hits[0].evidence_label, 'evidence-assumed')
         self.assertEqual(len(self.calls), 1)
+        fixture.publish(replace(fixture.finding, outdated=True))
+        self.assertEqual(self.query(fixture).state.value, 'verified_empty')
+        self.assertEqual(len(self.calls), 1)
+
+    def test_outdated_label_hides_confirmations_without_proof_of_order(self):
+        for state in ('assumed', 'confirmed', 'reconfirmed'):
+            with self.subTest(state=state):
+                fixture = self.fixture()
+                storage = fixture.known['body']['storage']
+                storage['value'] = storage['value'].replace('Evidence state: assumed', f'Evidence state: {state}')
+                fixture.labels.add('outdated')
+                self.assertEqual(self.query(fixture).state.value, 'verified_empty')
+                self.assertEqual(self.calls, [])
 
     def test_ordinary_page_excerpt_is_sanitized_and_legacy_hidden_page_is_not_ranked(self):
         fixture = self.fixture()

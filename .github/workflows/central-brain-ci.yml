@@ -2,7 +2,7 @@ name: Central Brain CI
 
 on:
   push:
-    branches: [main, feat/onboarding-v2]
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:

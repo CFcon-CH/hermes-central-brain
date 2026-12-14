@@ -37,7 +37,7 @@ def protected(request: Request, response: Response):
         return ('interactive', session.provider, session.issuer, session.org_id, session.user_id)
     # A native/loopback admission is same-owner. The random draft capability
     # further separates windows under that owner. Hosted IPC carries admission only.
-    return ('owner',)
+    return ('owner', None, None, None, None)
 
 
 Owner = Annotated[tuple, Depends(protected)]
@@ -90,7 +90,7 @@ def status(owner: Owner):
         client = profile.active_client()
         binding = client.identity()
         revision = profile.revision()
-    except transport.ConnectionError as error:
+    except transport.ConnectionNeedsAttention as error:
         state = 'disconnected' if str(error) == 'connection_missing' else 'unavailable'
         return {'connection': state, 'nodes': contracts.NODES, 'writing_paused': paused}
     except (OSError, transport.ConnectorError):
@@ -109,7 +109,7 @@ def spaces(draft: str, owner: Owner):
     try:
         _, client, binding = _draft(draft, owner)
         return {'ok': True, 'spaces': setup.discover_spaces(client, binding)}
-    except transport.ConnectionError:
+    except transport.ConnectionNeedsAttention:
         return _error('connection', 'Connection changed. Refresh in the Connection step.')
     except ValueError:
         return _error('space', 'Could not list all current spaces. Refresh or retry.')
@@ -140,7 +140,7 @@ def verify(payload: dict, owner: Owner):
         summary = config.to_dict()
         del summary['target']['binding']
         return {'ok': True, 'verification': checked.id, 'summary': summary, 'stages': progress}
-    except transport.ConnectionError:
+    except transport.ConnectionNeedsAttention:
         failure = _error('connection', 'Connection needs attention. Refresh and check again.')
     except (OSError, ValueError):
         stage = next((name for name, outcome in progress.items() if outcome == 'failed'), None)
