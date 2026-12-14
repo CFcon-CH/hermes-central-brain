@@ -134,6 +134,7 @@ class TurnRecall:
 
     @property
     def last(self):
+        # Provider receipt, not proof of injection: the host can stop waiting before we finish.
         with self._lock:
             return self._turn.result if self._turn is not None else None
 

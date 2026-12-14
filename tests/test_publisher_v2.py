@@ -269,6 +269,66 @@ class PublisherV2Tests(unittest.TestCase):
         self.dispatch = withdrawn_again
         with self.assertRaisesRegex(ObservationError, 'publication_labels_unconfirmed'):
             self.publish(replace(self.finding, reconfirmed=True))
+        self.dispatch = dispatch
+        self.calls.clear()
+        with self.assertRaisesRegex(ObservationError, 'publication_labels_unconfirmed'):
+            self.publish(replace(self.finding, reconfirmed=True))
+        self.assertFalse({'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & {op for op, _ in self.calls})
+        self.assertNotIn('cb-state-4-confirmed', self.labels)
+
+    def test_ordinary_confirmation_does_not_overtake_withdrawal_during_body_write(self):
+        self.publish()
+        dispatch = self.dispatch
+
+        def withdrawn(name, args, request_id):
+            result = dispatch(name, args, request_id)
+            if name.endswith('UPDATE_PAGE'):
+                self.labels.add('cb-state-2-outdated')
+            return result
+
+        self.dispatch = withdrawn
+        self.calls.clear()
+        with self.assertRaisesRegex(ObservationError, 'publication_labels_unconfirmed'):
+            self.publish(replace(self.finding, evidence='confirmed', revisions=('demo@' + 'a' * 40,)))
+        self.assertNotIn('ADD_CONTENT_LABEL', [op for op, _ in self.calls])
+
+    def test_exhausted_number_blocks_new_transition_before_body_write(self):
+        self.publish()
+        self.labels.add('cb-state-999999999-assumed')
+        self.assertTrue(self.publish().duplicate)
+        self.calls.clear()
+        with self.assertRaisesRegex(ObservationError, 'publication_state_sequence_unavailable'):
+            self.publish(replace(self.finding, outdated=True))
+        self.assertFalse({'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & {op for op, _ in self.calls})
+
+    def test_unbound_legacy_reconfirmation_does_not_repair_missing_label(self):
+        self.publish()
+        self.publish(replace(self.finding, outdated=True))
+        assert self.known is not None
+        body = self.known['body']['storage']
+        body['value'] = body['value'].replace('Evidence state: outdated', 'Evidence state: reconfirmed')
+        self.calls.clear()
+        with self.assertRaisesRegex(ObservationError, 'publication_labels_unconfirmed'):
+            self.publish(replace(self.finding, reconfirmed=True))
+        self.assertFalse({'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & {op for op, _ in self.calls})
+
+    def test_reconfirmation_conflict_with_matching_commit_does_not_allocate_again(self):
+        self.publish()
+        self.publish(replace(self.finding, outdated=True))
+        dispatch = self.dispatch
+        attempts = []
+
+        def already_committed(name, args, request_id):
+            result = dispatch(name, args, request_id)
+            if name.endswith('ADD_CONTENT_LABEL'):
+                attempts.append(args['labels'])
+                return '{"error":{"code":"LABEL_ALREADY_EXISTS"}}'
+            return result
+
+        self.dispatch = already_committed
+        self.publish(replace(self.finding, reconfirmed=True))
+        self.assertEqual(len(attempts), 1)
+        self.assertIn('cb-state-3-confirmed', self.labels)
         self.assertNotIn('cb-state-4-confirmed', self.labels)
 
     def test_vendor_create_failure_is_reported_as_unconfirmed(self):

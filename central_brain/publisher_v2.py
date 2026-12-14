@@ -14,8 +14,11 @@ from .transport import ConnectionNeedsAttention, ConnectorError, LabelConflict
 OUTDATED = 'outdated'
 MARKER = 'Central Brain observation v2'
 STATES = ('assumed', 'confirmed', 'reconfirmed', OUTDATED)
-RECONFIRMATION = 'Evidence confirmed after the outdated label was observed.'
-_STATE_LABEL = re.compile(r'cb-state-([1-9][0-9]*)-(assumed|confirmed|outdated)')
+STATE_PREFIX = 'cb-state-'
+MAX_STATE_NUMBER = 999_999_999
+RECONFIRMATION = 'Reconfirmed withdrawal sequence: '
+_STATE_LABEL = re.compile(STATE_PREFIX + r'([1-9][0-9]{0,8})-(assumed|confirmed|outdated)')
+_WITHDRAWAL = re.compile(RECONFIRMATION + r'(0|[1-9][0-9]{0,8})')
 
 
 def latest_state(labels):
@@ -23,13 +26,16 @@ def latest_state(labels):
     number = 0
     states = {OUTDATED} if OUTDATED in labels else set()
     for label in labels:
+        if not label.startswith(STATE_PREFIX):
+            continue
         match = _STATE_LABEL.fullmatch(label)
-        if match:
-            index = int(match[1])
-            if index > number:
-                number, states = index, set()
-            if index == number:
-                states.add(match[2])
+        if match is None:
+            return MAX_STATE_NUMBER + 1, None  # Reserved namespace with an unprovable sequence.
+        index = int(match[1])
+        if index > number:
+            number, states = index, set()
+        if index == number:
+            states.add(match[2])
     return number, next(iter(states)) if len(states) == 1 else None
 
 
@@ -72,7 +78,6 @@ def content_lines(finding, state, page_id=None):
             'Origin: relayed from a Hermes reply, extracted by ' + finding.writer,
             f'Source: Hermes session {finding.session_id}, turn {finding.turn_id}',
             'Timestamp: ' + finding.observed_at,
-            *((RECONFIRMATION,) if state == 'reconfirmed' else ()),
             *('Revision: ' + value for value in finding.revisions), *links)
 
 
@@ -140,12 +145,11 @@ class _Publication:
             page_id = numeric_id(self.write('CREATE_PAGE', title=self.title, spaceId=self.target.space_id,
                                             parentId=self.parent, body={'storage': storage(lines)}).get('id'))
         else:
-            duplicate = self._update(destination, page_id, lines)
+            duplicate, lines = self._update(destination, page_id, lines)
         page = destination.page(page_id)
         if numeric_id(page.get('parentId')) != self.parent or page.get('title') != self.title:
             raise ObservationError('publication_readback_mismatch')
-        actual = managed_content(page)
-        if actual is None or (actual[:3] != lines[:3] if duplicate else actual != lines):
+        if managed_content(page) != lines:
             raise ObservationError('publication_readback_mismatch')
         self._add_labels(destination, page_id, page)
         return PublicationReceipt(self.owner.scope, page_id,
@@ -157,15 +161,26 @@ class _Publication:
         if previous is None or numeric_id(page.get('parentId')) != self.parent:
             raise ObservationError('not_a_managed_fact_in_mapped_parent')
         number, state = latest_state(global_labels(destination.labels(page_id)))
-        self.observed_state_number = number
+        self._check_sequence(number, advance=state != numbered_state(self.state))
         withdrawn = state == OUTDATED or previous[2] == 'Evidence state: outdated' or (number > 0 and state is None)
         if withdrawn and self.state not in (OUTDATED, 'reconfirmed'):
             raise ObservationError('reconfirmation_requires_current_evidence')
         self.title = page['title']  # Preserve the stable title, page ID, and existing links to the page.
-        if previous[:3] == lines[:3] and (self.state != 'reconfirmed' or RECONFIRMATION in previous[6:]):
-            return True
-        if self.state == 'reconfirmed' and state != OUTDATED:
-            raise ObservationError('reconfirmation_requires_outdated_label')
+        duplicate = previous[:3] == lines[:3]
+        if self.state == 'reconfirmed':
+            if duplicate:
+                marker = _WITHDRAWAL.fullmatch(''.join(previous[6:7]))
+                if marker is None:
+                    raise ObservationError('publication_labels_unconfirmed')
+                self.observed_state_number = int(marker[1])
+                self._check_reconfirmation(number, state)
+            else:
+                if state != OUTDATED:
+                    raise ObservationError('reconfirmation_requires_outdated_label')
+                self.observed_state_number = number
+                lines = (*lines[:6], RECONFIRMATION + str(number), *lines[6:])
+        if duplicate:
+            return True, previous
         if self.finding.replace_page_id is None and previous[1] != lines[1]:
             raise ObservationError('title_conflict')
         version = obj(page.get('version')).get('number')
@@ -180,7 +195,17 @@ class _Publication:
             # Re-read without retrying the write. Never overwrite a concurrent different update.
             if managed_content(destination.page(page_id)) != lines:
                 raise ObservationError('update_reconciliation_required') from None
-        return False
+        return False, lines
+
+    @staticmethod
+    def _check_sequence(number, *, advance):
+        if number + advance > MAX_STATE_NUMBER:
+            raise ObservationError('publication_state_sequence_unavailable')
+
+    def _check_reconfirmation(self, number, state):
+        observed = self.observed_state_number
+        if (number, state) not in ((observed, OUTDATED), (observed + 1, 'confirmed')):
+            raise ObservationError('publication_labels_unconfirmed')
 
     def _add_labels(self, destination, page_id, page):
         desired = set(observation_labels(self.finding)) | {runtime_label()}
@@ -194,9 +219,12 @@ class _Publication:
             if collided is not None and number < collided:
                 raise ObservationError('publication_label_conflict')
             hidden = current == OUTDATED or (number > 0 and current is None)
-            if hidden and state != OUTDATED and (self.state != 'reconfirmed' or number > self.observed_state_number):
+            if self.state == 'reconfirmed':
+                self._check_reconfirmation(number, current)
+            elif hidden and state != OUTDATED:
                 raise ObservationError('publication_labels_unconfirmed')
-            advance = collided is not None or number == 0 or current != state
+            advance = number == 0 or current != state or (collided is not None and self.state != 'reconfirmed')
+            self._check_sequence(number, advance=advance)
             expected = number + advance
             missing = desired - names
             if advance:
