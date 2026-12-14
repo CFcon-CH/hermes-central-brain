@@ -10,7 +10,7 @@ from central_brain.onboarding import Client, SetupError, get_json, verify
 CLOUD = 'ba01b007-16ad-40c2-8962-345678901234'
 SITE = 'https://sample.atlassian.net'
 ROOT = f'https://api.atlassian.com/ex/confluence/{CLOUD}/wiki'
-SPACE = {'id': '123', 'key': 'OBS', 'name': 'Observations', 'status': 'current'}
+SPACE = {'id': '123', 'key': 'OBS', 'name': 'Observations', 'status': 'current', 'homepageId': '400'}
 
 
 class Onboarding(unittest.TestCase):
@@ -22,7 +22,7 @@ class Onboarding(unittest.TestCase):
             ROOT + '/api/v2/spaces?status=current&limit=100': {'results': [SPACE]},
             ROOT + '/api/v2/spaces/123': SPACE,
             ROOT + '/api/v2/spaces/123/pages?limit=1&status=current': {'results': []},
-            ROOT + '/api/v2/pages/456': {'id': '456', 'spaceId': '123', 'status': 'current'},
+            ROOT + '/api/v2/pages/456': {'id': '456', 'spaceId': '123', 'status': 'current', 'title': 'Operations'},
             ROOT + '/api/v2/spaces/123/operations': {'operations': [{'operation': 'create', 'targetType': 'page'}]},
         }
         self.transport = Mock(side_effect=lambda url, auth: self.responses[url])

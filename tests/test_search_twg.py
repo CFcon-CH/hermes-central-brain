@@ -18,7 +18,7 @@ def payload(items=(), **info):
     return {'items': list(items), 'resultInfo': {'partial': False, **info}}
 
 
-def hit(i, *, host='brain.atlassian.net', **fields):
+def hit(i, *, host='fixture.atlassian.net', **fields):
     return {'type': 'page', 'id': f'ari:cloud:confluence:{TARGET.cloud_id}:page/{i}',
             'url': f'https://{host}/wiki/spaces/BRAIN/pages/{i}/Title', 'title': 'unverified title',
             'snippet': 'unverified snippet', **fields}

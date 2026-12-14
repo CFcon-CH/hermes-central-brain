@@ -190,11 +190,30 @@ def verify_space(client: Client, space_id: str, key: str) -> dict:
     return space
 
 
-def verify_parent(client: Client, space_id: str, parent_id: str) -> None:
+def verify_parent(client: Client, space_id: str, parent_id: str) -> dict:
     page = client.get('/api/v2/pages/' + numeric_id(parent_id))
     if (numeric_id(page.get('id')) != parent_id or numeric_id(page.get('spaceId')) != space_id or
             page.get('status') != 'current'):
         raise SetupError('Target page is not a current page in the selected space')
+    return page
+
+
+def verify_node(client: Client, space: dict, name: str, page_id: str) -> None:
+    """A mapped node is a current page, never the space home page, whose title path spells its node name.
+
+    Titles compare trimmed and case-insensitively, one segment per ancestor, as Kherep resolves its nodes.
+    """
+    space_id = numeric_id(space.get('id'))
+    if page_id == numeric_id(space.get('homepageId')):
+        raise SetupError('A space node must not be the space home page')
+    segments = name.split('/')
+    for depth, segment in enumerate(reversed(segments), 1):
+        page = verify_parent(client, space_id, page_id)
+        title = page.get('title')
+        if not isinstance(title, str) or title.strip().casefold() != segment.casefold():
+            raise SetupError('Space node title does not match its node name')
+        if depth < len(segments):
+            page_id = numeric_id(page.get('parentId'))
 
 
 def verify_page_access(client: Client, space_id: str) -> None:
@@ -237,7 +256,7 @@ def _check_credential_pair(reader: Credentials, publisher: Credentials | None, n
         raise SetupError('Auto-Write requires at least one mapped space node; pages are never root-level')
 
 
-def _bind_space(client: Client, site: str, selector: str, by_name: bool) -> tuple[str, str]:
+def _bind_space(client: Client, site: str, selector: str, by_name: bool) -> dict:
     choice = select_space(client, site, selector, by_name)
     space_id, key = numeric_id(choice.get('id')), choice.get('key')
     if not isinstance(key, str) or not key or len(key) > 255 or not key.isprintable():
@@ -246,18 +265,18 @@ def _bind_space(client: Client, site: str, selector: str, by_name: bool) -> tupl
     if by_name and space.get('name') != choice.get('name'):
         raise SetupError('Confluence space binding mismatch; name changed during setup')
     verify_page_access(client, space_id)
-    return space_id, key
+    return space
 
 
 def _verify_publisher(client: Client, space_id: str, key: str, nodes: dict[str, str]) -> str:
     account = current_user(client)
-    verify_space(client, space_id, key)
+    space = verify_space(client, space_id, key)
     verify_page_access(client, space_id)
     operations = records(client.get('/api/v2/spaces/' + space_id + '/operations'), 'operations')
     if not any(op.get('operation') == 'create' and op.get('targetType') == 'page' for op in operations):
         raise SetupError('Publisher lacks permission to create pages in this space')
-    for node_id in nodes.values():
-        verify_parent(client, space_id, node_id)
+    for name, node_id in nodes.items():
+        verify_node(client, space, name, node_id)
     return account
 
 
@@ -270,11 +289,12 @@ def verify(transport: GetJSON, *, site: str, selector: str, by_name: bool,
     cloud_id = cloud_uuid(obj(transport(site + '/_edge/tenant_info', None)).get('cloudId'))
     client = Client(transport, cloud_id, reader)
     reader_id = current_user(client)
-    space_id, key = _bind_space(client, site, selector, by_name)
+    space = _bind_space(client, site, selector, by_name)
+    space_id, key = numeric_id(space.get('id')), space['key']
     if probe_cql:
         records(client.get('/rest/api/search', cql=f'type = page AND space = {cql_string(key)}', limit=1))
-    for node_id in nodes.values():
-        verify_parent(client, space_id, node_id)
+    for name, node_id in nodes.items():
+        verify_node(client, space, name, node_id)
     publisher_id = None
     if publisher is not None:
         publisher_id = _verify_publisher(Client(transport, cloud_id, publisher), space_id, key, nodes)

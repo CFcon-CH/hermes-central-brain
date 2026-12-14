@@ -28,6 +28,8 @@ class FakeConfluence:
         self.lost_create_response = False
         self.can_create = True
         self.extra_label = 'foreign'
+        self.homepage = '10'
+        self.node_title = 'Operations'
 
     def page_view(self, pid):
         page = self.pages[pid].copy()
@@ -66,12 +68,12 @@ class FakeConfluence:
         if path.endswith('/user/current'):
             return {'type': 'known', 'accountId': self.account}
         if path.endswith('/spaces/20'):
-            return {'id': self.space_id, 'key': 'TEST', 'status': 'current'}
+            return {'id': self.space_id, 'key': 'TEST', 'status': 'current', 'homepageId': self.homepage}
         if path.endswith('/spaces/20/operations'):
             return {'operations': [{'operation': 'create', 'targetType': 'page'}] if self.can_create else []}
         if path in ('/api/v2/pages/30', '/api/v2/pages/41'):
             return {'id': path.rsplit('/', 1)[-1], 'spaceId': self.parent_space if path.endswith('30') else self.reference_space,
-                    'status': 'current'}
+                    'status': 'current', 'title': self.node_title}
         if path == '/api/v2/pages':
             return {'results': [{k: v for k, v in page.items() if k != 'labels'}
                                 for page in self.pages.values() if page['title'] == query['title'][0]]}
@@ -96,13 +98,27 @@ class PublisherTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {'KHEREP_PROFILE': 'win'}))
 
     def publish(self, config=CFG, scope=SCOPE, finding=FINDING, publisher=PUBLISHER, reader_token='fixture-reader',
-                key=KEY, reserve=None):
+                key=KEY, reserve=None, until=None):
         from central_brain.observation_publisher import ObservationPublisher
         return ObservationPublisher(config, SCOPE, publisher, reader_token, self.api, reserve=reserve).publish(
-            scope, finding, idempotency_key=key, deadline=deadline())
+            scope, finding, idempotency_key=key, deadline=deadline() if until is None else until)
 
-    def posts(self):
-        return [path for method, path, *_ in self.api.calls if method == 'POST']
+    def clocked(self, advance):
+        """Run the publisher on a fake clock; ``advance(method, path)`` returns seconds a request takes."""
+        clock, api = [1000.0], self.api
+
+        def transport(method, url, auth, payload, timeout):
+            self.timeouts.append((method, urlsplit(url).path.split('/wiki')[-1], timeout))
+            response = api(method, url, auth, payload, timeout)
+            clock[0] += advance(method, urlsplit(url).path.split('/wiki')[-1])
+            return response
+
+        self.api, self.timeouts = transport, []
+        self.enterContext(patch('time.monotonic', lambda: clock[0]))
+        return clock, api
+
+    def posts(self, api=None):
+        return [path for method, path, *_ in (api or self.api).calls if method == 'POST']
 
     def test_new_page_is_filed_under_node_with_kherep_labels_and_body(self):
         receipt = self.publish()
@@ -149,9 +165,10 @@ class PublisherTests(unittest.TestCase):
 
     def test_target_identity_and_node_mismatch_never_create(self):
         from central_brain.observation_writer import ObservationError
-        for field in ('cloud_id', 'account', 'space_id', 'parent_space', 'reference_space'):
+        for field, value in (('cloud_id', '99'), ('account', '99'), ('space_id', '99'), ('parent_space', '99'),
+                             ('reference_space', '99'), ('homepage', '30'), ('node_title', 'Kherep')):
             self.api = FakeConfluence()
-            setattr(self.api, field, '99')
+            setattr(self.api, field, value)
             with self.subTest(field=field), self.assertRaises(ObservationError):
                 self.publish()
             self.assertEqual(self.posts(), [])
@@ -236,6 +253,50 @@ class PublisherTests(unittest.TestCase):
                 self.publish()
             create.assert_called_once_with()
 
+    def test_answered_create_is_never_discarded_when_the_deadline_passes(self):
+        from central_brain.observation_publisher import POST_CREATE_RESERVE
+        # The create answers after the caller's deadline; this used to end as publication_unknown with an
+        # unlabelled page. The page now gets its labels within the reserved labelling budget.
+        clock, api = self.clocked(lambda method, path: 60.0 if path == '/api/v2/pages' and method == 'POST' else 0.0)
+        receipt = self.publish(until=clock[0] + 30)
+        self.assertEqual((receipt.page_id, receipt.duplicate), ('90', False))
+        self.assertEqual(api.pages['90']['labels'], LABELS)
+        self.assertIn(('POST', '/api/v2/pages', 30 - POST_CREATE_RESERVE), self.timeouts)
+
+    def test_create_is_refused_unless_labelling_and_quarantine_budgets_remain(self):
+        from central_brain.observation_publisher import POST_CREATE_RESERVE
+        from central_brain.observation_writer import ObservationError
+        clock, api = self.clocked(lambda method, path: 0.0)
+        reserve = Mock(return_value=True)
+        with self.assertRaisesRegex(ObservationError, '^publication_budget_exhausted$'):
+            self.publish(reserve=reserve, until=clock[0] + POST_CREATE_RESERVE)
+        reserve.assert_not_called()
+
+        def slow_reserve(key, until):
+            clock[0] += 10  # The journal used the time that was left for the create.
+            return True
+
+        with self.assertRaisesRegex(ObservationError, '^publication_budget_exhausted$'):
+            self.publish(reserve=slow_reserve, until=clock[0] + POST_CREATE_RESERVE + 5)
+        self.assertEqual(api.pages, {})
+        self.assertEqual(self.posts(api), [])
+
+    def test_quarantine_has_its_own_budget_after_labelling_runs_out(self):
+        from central_brain.observation_publisher import LABEL_BUDGET, QuarantineError
+        label_posts = []
+
+        def advance(method, path):
+            if method == 'POST' and path.endswith('/label'):
+                label_posts.append(path)
+                return LABEL_BUDGET + 1 if len(label_posts) == 1 else 0.0  # Labelling outlives its budget.
+            return 0.0
+
+        clock, api = self.clocked(advance)
+        with self.assertRaises(QuarantineError) as raised:
+            self.publish(until=clock[0] + 60)
+        self.assertEqual((raised.exception.code, raised.exception.verified), ('deadline_exceeded', True))
+        self.assertIn('status-pending-deletion', api.pages['90']['labels'])
+
     def test_guard_refusal_before_sending_keeps_its_code(self):
         from central_brain.observation_publisher import NotSent
         api = self.api
@@ -276,7 +337,8 @@ class PublisherTests(unittest.TestCase):
         bound = replace(FINDING, revisions=(f'fixture-repo@{SHA}',), related_page_ids=())
         self.assertEqual(paragraph_texts(document(TARGET.site, bound)), [
             'Finding: ' + BRIEF,
-            'Origin: relayed from a Hermes assistant reply; evidence status assigned by writer model writer/writing',
+            'Origin: relayed from a Hermes assistant reply, extracted by writer model writer/writing; '
+            'evidence status assigned by the Central Brain plugin',
             f'Source: Hermes session {SESSION}, turn {TURN_ID}',
             f'Timestamp: {STAMP}',
             f'Revision: fixture-repo@{SHA}',

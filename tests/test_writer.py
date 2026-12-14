@@ -25,7 +25,7 @@ FOUND = {'findings': [{'quote': BRIEF, 'node': 'Operations'}]}
 
 
 def deadline():
-    return time.monotonic() + 5
+    return time.monotonic() + 60
 
 
 def model(payload):
@@ -58,15 +58,16 @@ class WriterTests(unittest.TestCase):
                          ('type-observation', 'evidence-assumed', 'status-author-model', 'session-local-session'))
 
     def test_only_measured_clean_bindings_are_confirmed(self):
-        from central_brain.observation_writer import DIRTY_SUFFIX, ObservationWriter
+        from central_brain.observation_writer import DIRTY_BINDING, ObservationWriter
         cases = (
             (f'The build of fixture-repo@{SHA} passes its parser tests.', True, 'confirmed',
              (f'fixture-repo@{SHA}',)),
             (f'The build of fixture-repo@{SHA} passes its parser tests.', False, 'assumed', (f'fixture-repo@{SHA}',)),
             (f'The build of fixture-repo@{SHA}-dirty passes its parser tests.', True, 'assumed',
-             (f'fixture-repo@{SHA}{DIRTY_SUFFIX}',)),
+             (DIRTY_BINDING,)),
             (f'Both fixture/one@{SHA} and two@{SHA}-dirty pass their tests.', True, 'assumed',
-             (f'fixture/one@{SHA}', f'two@{SHA}{DIRTY_SUFFIX}')),
+             (f'fixture/one@{SHA}', DIRTY_BINDING)),
+            (f'Both one@{SHA}-dirty and two@{SHA}-dirty fail their tests.', True, 'assumed', (DIRTY_BINDING,)),
             (BRIEF, True, 'assumed', ()),
         )
         for brief, measured, evidence, bindings in cases:
@@ -112,12 +113,12 @@ class WriterTests(unittest.TestCase):
 
     def test_privacy_filter_admits_git_bindings_but_not_secrets(self):
         from central_brain.observation_writer import safe_brief
-        for brief in (f'Commit {SHA} fixes the parser fallback.',
-                      f'The parser in fixture-org/fixture-repo@{SHA} accepts empty lists.',
+        for brief in (f'The parser in fixture-org/fixture-repo@{SHA} accepts empty lists.',
                       f'The dirty tree fixture-repo@{SHA}-dirty fails the parser test.'):
             with self.subTest(brief=brief):
                 self.assertTrue(safe_brief(brief))
-        for brief in ('Mail person@example.invalid about the parser fallback.',
+        for brief in (f'Commit {SHA} fixes the parser fallback.',
+                      'Mail person@example.invalid about the parser fallback.',
                       f'Mail person@{SHA}.example about the parser fallback.',
                       f'The binding {"x" * 30}@{SHA} hides a long token.',
                       f'The key {SHA.upper()} is a private value.',

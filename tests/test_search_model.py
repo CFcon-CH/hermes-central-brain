@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 from central_brain.contracts import ConfigV1, ModelTarget, Scope, SearchState
 from central_brain.onboarding import VerifiedTarget
 
-TARGET = VerifiedTarget('https://brain.atlassian.net', 'a0000000-0000-4000-8000-000000000001',
+TARGET = VerifiedTarget('https://fixture.atlassian.net', 'a0000000-0000-4000-8000-000000000001',
                         '42', 'BRAIN', {}, 'reader', None)
 RANKER = ModelTarget('rank-provider', 'rank-model')
 AUTH = ('reader@example.invalid', 'test-only')
@@ -36,7 +36,7 @@ class Fixture:
         params = parse_qs(parsed.query)
         self.calls.append((path, params))
         if path == '/_edge/tenant_info':
-            assert parsed.netloc == 'brain.atlassian.net' and auth is None
+            assert parsed.netloc == 'fixture.atlassian.net' and auth is None
             return {'cloudId': TARGET.cloud_id}
         assert parsed.netloc == 'api.atlassian.com' and '/ex/confluence/' + TARGET.cloud_id in parsed.path
         assert auth == AUTH and timeout > 0
