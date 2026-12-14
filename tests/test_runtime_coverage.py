@@ -14,7 +14,8 @@ from urllib.parse import urlsplit
 from central_brain.contracts import FeatureFlags, RecallState, SearchResult, SearchState
 from central_brain.observation_publisher import ObservationPublisher, RequestFailure, request_json
 from central_brain.observation_runtime import Journal, capture, run_observation
-from central_brain.observation_writer import ObservationError, ObservationWriter, marked_brief, valid_finding
+from central_brain.observation_writer import (DIRTY_BINDING, ObservationError, ObservationWriter, marked_brief,
+                                              valid_finding)
 from central_brain.recall import MAX_INPUT_CHARS, MAX_QUERY_CHARS, TurnRecall
 from test_observation_runtime import CAPTURE, REPLY
 from test_observation_runtime import searching
@@ -130,8 +131,10 @@ class PublisherSafetyTests(unittest.TestCase):
         self.assertTrue(valid_finding(FINDING, nodes))
         bound = f'fixture-repo@{SHA}'
         self.assertTrue(valid_finding(replace(FINDING, evidence='confirmed', revisions=(bound,)), nodes))
+        self.assertTrue(valid_finding(replace(FINDING, revisions=(bound, DIRTY_BINDING)), nodes))
         for changes in ({'evidence': 'confirmed'}, {'evidence': 'refuted'},
-                        {'evidence': 'confirmed', 'revisions': (bound + ' (no exact binding: dirty tree)',)},
+                        {'evidence': 'confirmed', 'revisions': (DIRTY_BINDING,)},
+                        {'revisions': (bound + ' (no exact binding: dirty tree)',)},
                         {'revisions': [bound]}, {'revisions': (bound, bound)}, {'revisions': ('fixture-repo@abc',)},
                         {'revisions': (5,)}, {'node': None}, {'session_id': 'Upper-Case'}, {'session_id': None},
                         {'turn_id': 'turn-1'}, {'observed_at': '2026-01-02 03:04:05'}, {'observed_at': None},

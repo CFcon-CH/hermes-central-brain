@@ -11,7 +11,7 @@ import unittest
 from urllib.parse import parse_qs, urlsplit
 
 from central_brain.contracts import ModelTarget, RecallState, Scope, TurnEvidence
-from central_brain.observation_publisher import ObservationPublisher
+from central_brain.observation_publisher import POST_CREATE_RESERVE, ObservationPublisher
 from central_brain.observation_runtime import Journal, run_observation
 from central_brain.recall import TurnRecall, twg_login_profile
 from central_brain.search import build_search_adapter
@@ -88,7 +88,8 @@ class Gateway:
             self.config, self.scope, evidence, self.complete,
             lambda: ObservationPublisher(self.config, self.scope, self.publisher, self.reader[1],
                                          self.space.transport, reserve=self.journal.reserve),
-            search=searching(), is_current=lambda: True, deadline=self.space.start + 15)
+            search=searching(), is_current=lambda: True,
+            deadline=self.space.start + 15 + POST_CREATE_RESERVE)
 
     def rank(self, target, messages, deadline):
         assert self.index == 0 and target == CFG.ranker

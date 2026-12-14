@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -14,11 +15,17 @@ from .contracts import QUARANTINE_LABEL, ConfigV1, Finding, PublicationReceipt, 
 from .observation_writer import (ObservationError, observation_labels, observation_title, remaining,
                                  valid_finding)
 from .onboarding import (Client, SetupError, check_credentials, current_user, numeric_id, obj, records,
-                         verify_parent, verify_space)
+                         verify_node, verify_parent, verify_space)
 from .transport import ResponseTooLarge, exchange
 
 
 CONFIRMED_LABEL = 'evidence-confirmed'
+# Fixed budgets after a create, each started when its phase starts: labelling with readback, then quarantine.
+# A create is refused unless the caller's deadline still holds both, so a new page is never left unlabelled
+# because search or the writer model used the time.
+LABEL_BUDGET = 12.0
+QUARANTINE_BUDGET = 12.0
+POST_CREATE_RESERVE = LABEL_BUDGET + QUARANTINE_BUDGET
 _READBACK_ERRORS = (SetupError, KeyError, TypeError, ValueError, RecursionError)
 
 
@@ -84,7 +91,8 @@ def _paragraph(text, **attrs):
 def document(site: str, finding: Finding) -> dict:
     """Kherep body template: one Finding, Origin, Source and Timestamp paragraph, then bindings and links."""
     lines = [f'Finding: {finding.observation}',
-             f'Origin: relayed from a Hermes assistant reply; evidence status assigned by writer model {finding.writer}',
+             f'Origin: relayed from a Hermes assistant reply, extracted by writer model {finding.writer}; '
+             'evidence status assigned by the Central Brain plugin',
              f'Source: Hermes session {finding.session_id}, turn {finding.turn_id}',
              f'Timestamp: {finding.observed_at}']
     lines += [f'Revision: {value}' for value in finding.revisions]
@@ -181,13 +189,16 @@ class _Publication:
         operations = records(self.client.get(f'/api/v2/spaces/{self.target.space_id}/operations'), 'operations')
         if not any(op.get('operation') == 'create' and op.get('targetType') == 'page' for op in operations):
             raise ObservationError('publisher_create_forbidden')
+        self._create_timeout()
         if self.owner.reserve is not None and not self.owner.reserve(self.key, self.deadline):
             # An earlier attempt may have reached Confluence; its outcome stays unknown and is never retried.
             raise ObservationError('publication_reconciliation_required')
         pid = self._create()
+        self.deadline = time.monotonic() + LABEL_BUDGET
         try:
             self._label_and_verify(pid)
         except _READBACK_ERRORS as error:
+            self.deadline = time.monotonic() + QUARANTINE_BUDGET
             self._quarantine(pid, str(error) if isinstance(error, ObservationError) else 'page_readback_invalid')
         return self._receipt(pid)
 
@@ -199,9 +210,10 @@ class _Publication:
         self._check_tenant()
         if current_user(self.client) != self.target.publisher_account_id:
             raise ObservationError('publisher_identity_mismatch')
-        verify_space(self.client, self.target.space_id, self.target.space_key)
-        # The mapped node is the parent; a page is never created at the space root.
-        for pid in (self.parent, *self.finding.related_page_ids):
+        space = verify_space(self.client, self.target.space_id, self.target.space_key)
+        # The mapped node is the parent; a page is never created at the space root or under its home page.
+        verify_node(self.client, space, self.finding.node, self.parent)
+        for pid in self.finding.related_page_ids:
             verify_parent(self.client, self.target.space_id, pid)
 
     def _lookup(self) -> str | None:
@@ -233,12 +245,21 @@ class _Publication:
             raise ObservationError('title_conflict')  # An unlabelled page is a draft, not knowledge.
         return self._receipt(pid, duplicate=True)
 
+    def _create_timeout(self) -> float:
+        """Time left for the create itself once labelling and quarantine are reserved; refuse if none."""
+        seconds = remaining(self.deadline) - POST_CREATE_RESERVE
+        if seconds <= 0:
+            raise ObservationError('publication_budget_exhausted')
+        return seconds
+
     def _create(self) -> str:
         create = {'spaceId': self.target.space_id, 'status': 'current', 'title': self.title, 'parentId': self.parent,
                   'body': {'representation': 'atlas_doc_format', 'value': json.dumps(self.body, ensure_ascii=False)}}
+        timeout = self._create_timeout()
         try:
-            return numeric_id(obj(self.call('POST', self.client.root + '/api/v2/pages', create,
-                                            self.owner.auth)).get('id'))
+            # Never discard an answered create because the deadline passed: the page exists and gets labelled.
+            return numeric_id(obj(self.owner.transport('POST', self.client.root + '/api/v2/pages', self.owner.auth,
+                                                       create, timeout)).get('id'))
         except NotSent:
             raise
         except RequestFailure as error:

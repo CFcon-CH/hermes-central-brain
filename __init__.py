@@ -12,7 +12,8 @@ from hermes_cli.config import load_config, save_config
 from hermes_constants import get_hermes_home
 
 from .central_brain.contracts import ConfigV1, Scope, TurnEvidence
-from .central_brain.observation_publisher import NotSent, ObservationPublisher, QuarantineError, request_json
+from .central_brain.observation_publisher import (POST_CREATE_RESERVE, NotSent, ObservationPublisher, QuarantineError,
+                                                  request_json)
 from .central_brain.observation_runtime import Journal, capture, run_observation
 from .central_brain.onboarding import SetupError, get_json, verify
 from .central_brain.recall import TurnRecall, twg_login_profile
@@ -201,7 +202,8 @@ def _utc_now():
 
 
 def _observe(config, scope, session_id, turn_id, brief, complete, ranker_complete):
-    deadline = time.monotonic() + 30
+    # 30 s for search, the writer model and the create; labelling and quarantine have their own reserve.
+    deadline = time.monotonic() + 30 + POST_CREATE_RESERVE
     home = get_hermes_home().resolve()
     is_current = partial(_is_current, config, scope)
 

@@ -15,7 +15,7 @@ ROOT = f'https://api.atlassian.com/ex/confluence/{CLOUD}/wiki'
 READER = ('r@example.invalid', 'read-fixture')
 PUBLISHER = ('p@example.invalid', 'publish-fixture')
 TARGET = VerifiedTarget(SITE, CLOUD, '123', 'OBS', {}, 'reader-fixture', None)
-SPACE = {'id': '123', 'key': 'OBS', 'name': 'Observations', 'status': 'current'}
+SPACE = {'id': '123', 'key': 'OBS', 'name': 'Observations', 'status': 'current', 'homepageId': '400'}
 LIST_ALL = ROOT + '/api/v2/spaces?status=current&limit=100'
 LIST_ONE = ROOT + '/api/v2/spaces?keys=OBS&status=current&limit=100'
 
@@ -211,18 +211,41 @@ class VerificationCoverage(unittest.TestCase):
             self.check()
         self.transport.assert_called_with(url, READER)
 
+    def node_pages(self):
+        for pid, title, parent in (('456', ' operations ', '400'), ('457', 'General', '458'),
+                                   ('458', 'Development', '400')):
+            self.responses[ROOT + '/api/v2/pages/' + pid] = {'id': pid, 'spaceId': '123', 'status': 'current',
+                                                             'title': title, 'parentId': parent}
+        return {'Operations': '456', 'Development/General': '457'}
+
     def test_publisher_checks_space_permission_and_every_mapped_node(self):
-        self.responses[ROOT + '/api/v2/pages/456'] = {'id': '456', 'spaceId': '123', 'status': 'current'}
-        nodes = {'Operations': '456', 'Kherep': '456'}
+        nodes = self.node_pages()
         self.assertEqual(self.check(publisher=PUBLISHER, nodes=nodes),
-                         replace(TARGET, nodes={'Kherep': '456', 'Operations': '456'},
+                         replace(TARGET, nodes={'Development/General': '457', 'Operations': '456'},
                                  publisher_account_id='publisher-fixture'))
         self.assertEqual([call.args[0].removeprefix(ROOT) for call in self.transport.call_args_list
                           if call.args[1] == PUBLISHER], [
             '/rest/api/user/current', '/api/v2/spaces/123',
             '/api/v2/spaces/123/pages?limit=1&status=current', '/api/v2/spaces/123/operations',
-            '/api/v2/pages/456', '/api/v2/pages/456',
+            '/api/v2/pages/457', '/api/v2/pages/458', '/api/v2/pages/456',
         ])
+
+    def test_node_is_never_the_home_page_and_its_title_path_spells_its_name(self):
+        space_url = ROOT + '/api/v2/spaces/123'
+        for path, changes, mapping, message in (
+            (space_url, {}, {'Operations': '400'}, 'must not be the space home page'),
+            (space_url, {'homepageId': None}, None, 'Invalid space or page ID'),
+            ('457', {'title': 'Generic'}, None, 'title does not match its node name'),
+            ('457', {'title': None}, None, 'title does not match its node name'),
+            ('458', {'title': 'Operations'}, None, 'title does not match its node name'),
+            ('457', {'parentId': None}, None, 'Invalid space or page ID'),
+            (space_url, {}, {'Kherep': '456'}, 'title does not match its node name'),
+        ):
+            self.responses[space_url] = dict(SPACE)
+            nodes = self.node_pages()
+            self.responses[path if path == space_url else ROOT + '/api/v2/pages/' + path].update(changes)
+            with self.subTest(message=message, changes=changes), self.assertRaisesRegex(SetupError, message):
+                self.check(nodes=mapping or nodes)
 
 
 class WizardCoverage(unittest.TestCase):

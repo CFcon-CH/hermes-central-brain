@@ -17,13 +17,14 @@ MAX_TITLE = 120
 MARKER = 'Central Brain observation: '
 WRITER_PURPOSE = 'central-brain.observation-writer'
 # A Git revision binding is `<name>@<40 hex>`, optionally `-dirty`; see OBSERVATION-WRITER.md.
+# A bare SHA is not a binding and stays subject to the privacy filter.
 _NAME = r'[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*'
 REVISION_TOKEN = re.compile(rf'(?<![\w./@-])({_NAME})@([0-9a-f]{{40}})(-dirty)?(?![\w.@-])')
 BOUND_REVISION = re.compile(rf'{_NAME}@[0-9a-f]{{40}}')
-DIRTY_SUFFIX = ' (no exact binding: dirty tree)'
-_BARE_SHA = re.compile(r'(?<![\w@])[0-9a-f]{40}(?![\w@])')
-# Fail closed on recognizable private material; not a general DLP classifier. Git SHAs and
-# `<name>@<sha>` bindings are masked first; each repository name segment is still checked.
+# Kherep's fixed line for a dirty tree: the raw `<name>@<sha>` of uncommitted work is never written.
+DIRTY_BINDING = 'no exact binding: dirty tree'
+# Fail closed on recognizable private material; not a general DLP classifier. Only `<name>@<sha>`
+# bindings are masked first; each repository name segment is still checked.
 PRIVATE = re.compile(
     r'https?://|www\.|@|[a-z]:\\|(?:^|\s)/\w|[<>`]|'
     r'\b(?:pass(?:word|wd)|secret|token|api[-_ ]?key|authorization|bearer|private[-_ ]?key|redacted)\b|'
@@ -51,7 +52,7 @@ def safe_brief(text: str) -> bool:
     normalized = unicodedata.normalize('NFKC', text)
     masked = REVISION_TOKEN.sub(lambda match: ' ' + match[1].replace('/', ' ') + ' ', normalized)
     return (text == text.strip() and text.isprintable() and normalized.isprintable()
-            and not PRIVATE.search(_BARE_SHA.sub(' ', masked)))
+            and not PRIVATE.search(masked))
 
 
 def marked_brief(reply: str) -> str | None:
@@ -68,9 +69,8 @@ def candidate_ids(value: object) -> bool:
 
 
 def revisions(brief: str) -> tuple[str, ...]:
-    """Validated Revision paragraph values for every `<name>@<sha>` token in the brief."""
-    values = (f'{name}@{sha}' + (DIRTY_SUFFIX if dirty else '')
-              for name, sha, dirty in REVISION_TOKEN.findall(brief))
+    """Revision paragraph values: each clean `<name>@<sha>`, and the fixed line for any dirty tree."""
+    values = (DIRTY_BINDING if dirty else f'{name}@{sha}' for name, sha, dirty in REVISION_TOKEN.findall(brief))
     return tuple(dict.fromkeys(values))
 
 
@@ -100,7 +100,7 @@ def observation_labels(finding: Finding) -> tuple[str, ...]:
 def _valid_revisions(values: object, evidence: str) -> bool:
     if type(values) is not tuple or len(set(values)) != len(values):
         return False
-    if any(not isinstance(value, str) or not BOUND_REVISION.fullmatch(value.removesuffix(DIRTY_SUFFIX))
+    if any(value != DIRTY_BINDING and (not isinstance(value, str) or not BOUND_REVISION.fullmatch(value))
            for value in values):
         return False
     return evidence == evidence_value(evidence == 'confirmed', values)

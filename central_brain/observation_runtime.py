@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .contracts import SearchState
+from .observation_publisher import POST_CREATE_RESERVE
 from .observation_writer import (MAX_CANDIDATES, ObservationError, ObservationWriter, marked_brief, remaining,
                                  safe_brief)
 from .onboarding import SetupError, cloud_uuid
@@ -49,10 +50,12 @@ def related_pages(search, scope, brief, deadline):
 
 
 def run_observation(config, scope, evidence, complete, make_publisher, *, search, is_current, deadline):
+    """Search and the writer model end before the time the publisher reserves for labelling and quarantine."""
     if config.features.auto_write is not True or not is_current():
         raise ObservationError('auto_write_disabled_or_reconfigured')
-    evidence = replace(evidence, related_pages=related_pages(search, scope, evidence.sanitized_brief, deadline))
-    findings = ObservationWriter(config, scope, complete).extract(evidence, deadline=deadline)
+    work = deadline - POST_CREATE_RESERVE
+    evidence = replace(evidence, related_pages=related_pages(search, scope, evidence.sanitized_brief, work))
+    findings = ObservationWriter(config, scope, complete).extract(evidence, deadline=work)
     if not findings:
         return None
     finding, = findings  # Provisional schema allows at most one finding per admitted brief.
