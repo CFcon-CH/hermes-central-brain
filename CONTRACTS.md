@@ -2,6 +2,8 @@
 
 `ConfigV2.from_dict` validates `memory.central-brain` against runtime invariants. The [configuration schema](config.v2.schema.json) describes the stored data. Version 1 is not converted in place: the previous identity and opt-ins are not trusted for a new connection. Setup verifies and explicitly replaces them. An unrelated settings change invalidates a pending Check.
 
+`recall_timeout_seconds` is optional for existing v2 configurations. It defaults to 15 and may be lowered to an integer from 1 through 15. This provider setting cannot lengthen a shorter host deadline.
+
 ## Binding and isolation
 
 `ConnectorTarget` holds the alias (or active account selector), expected account ID, canonical HTTPS site identity, numeric space ID, key and mapped parents. No credentials belong here. `Scope.bind(profile_home, target)` identifies the site, space and canonical profile. These are checked before serving an adapter result. Never disclose the local profile path to Confluence or a model. The setup backend uses Hermes' authenticated profile scope and a short-lived server-owned Check record; clients cannot supply a verified result or a profile path.

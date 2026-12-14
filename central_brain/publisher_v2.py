@@ -9,12 +9,36 @@ from .contracts import PublicationReceipt, Scope
 from .observation_writer import ObservationError, observation_labels, observation_title, remaining, valid_finding
 from .onboarding import SetupError, cql_string, numeric_id, obj
 from .setup_v2 import Destination
-from .transport import ConnectionNeedsAttention, ConnectorError
+from .transport import ConnectionNeedsAttention, ConnectorError, LabelConflict
 
 OUTDATED = 'outdated'
 MARKER = 'Central Brain observation v2'
 STATES = ('assumed', 'confirmed', 'reconfirmed', OUTDATED)
 RECONFIRMATION = 'Evidence confirmed after the outdated label was observed.'
+_STATE_LABEL = re.compile(r'cb-state-([1-9][0-9]*)-(assumed|confirmed|outdated)')
+
+
+def latest_state(labels):
+    """Return the highest number and its state (None on ambiguity or no state)."""
+    number = 0
+    states = {OUTDATED} if OUTDATED in labels else set()
+    for label in labels:
+        match = _STATE_LABEL.fullmatch(label)
+        if match:
+            index = int(match[1])
+            if index > number:
+                number, states = index, set()
+            if index == number:
+                states.add(match[2])
+    return number, next(iter(states)) if len(states) == 1 else None
+
+
+def global_labels(labels):
+    return {name for prefix, name in labels if prefix == 'global'}
+
+
+def numbered_state(state):
+    return 'confirmed' if state == 'reconfirmed' else state
 
 
 def runtime_label():
@@ -83,6 +107,7 @@ class _Publication:
         self.parent = self.target.nodes[finding.node]
         self.title = observation_title(finding.observation)
         self.state = OUTDATED if finding.outdated else 'reconfirmed' if finding.reconfirmed else finding.evidence
+        self.observed_state_number = 0
 
     def write(self, operation, **args):
         remaining(self.deadline)
@@ -122,7 +147,7 @@ class _Publication:
         actual = managed_content(page)
         if actual is None or (actual[:3] != lines[:3] if duplicate else actual != lines):
             raise ObservationError('publication_readback_mismatch')
-        self._add_labels(destination, page_id)
+        self._add_labels(destination, page_id, page)
         return PublicationReceipt(self.owner.scope, page_id,
                                   f'{self.target.site}/wiki/pages/viewpage.action?pageId={page_id}', self.key, duplicate)
 
@@ -131,12 +156,15 @@ class _Publication:
         previous = managed_content(page)
         if previous is None or numeric_id(page.get('parentId')) != self.parent:
             raise ObservationError('not_a_managed_fact_in_mapped_parent')
-        if previous[2] == 'Evidence state: outdated' and self.state not in (OUTDATED, 'reconfirmed'):
+        number, state = latest_state(global_labels(destination.labels(page_id)))
+        self.observed_state_number = number
+        withdrawn = state == OUTDATED or previous[2] == 'Evidence state: outdated' or (number > 0 and state is None)
+        if withdrawn and self.state not in (OUTDATED, 'reconfirmed'):
             raise ObservationError('reconfirmation_requires_current_evidence')
         self.title = page['title']  # Preserve the stable title, page ID, and existing links to the page.
         if previous[:3] == lines[:3] and (self.state != 'reconfirmed' or RECONFIRMATION in previous[6:]):
             return True
-        if self.state == 'reconfirmed' and ('global', OUTDATED) not in destination.labels(page_id):
+        if self.state == 'reconfirmed' and state != OUTDATED:
             raise ObservationError('reconfirmation_requires_outdated_label')
         if self.finding.replace_page_id is None and previous[1] != lines[1]:
             raise ObservationError('title_conflict')
@@ -154,15 +182,46 @@ class _Publication:
                 raise ObservationError('update_reconciliation_required') from None
         return False
 
-    def _add_labels(self, destination, page_id):
+    def _add_labels(self, destination, page_id, page):
         desired = set(observation_labels(self.finding)) | {runtime_label()}
-        if self.state == OUTDATED:
-            desired.add(OUTDATED)
-        before = destination.labels(page_id)
-        missing = sorted(name for name in desired if ('global', name) not in before)
-        if missing:
-            self.write('ADD_CONTENT_LABEL', id=page_id,
-                       labels=[{'prefix': 'global', 'name': name} for name in missing])
-            after = destination.labels(page_id)
-            if not before | {('global', name) for name in desired} <= after:
+        state = numbered_state(self.state)
+        collided = None
+        while True:
+            remaining(self.deadline)
+            before = destination.labels(page_id)
+            names = global_labels(before)
+            number, current = latest_state(names)
+            if collided is not None and number < collided:
+                raise ObservationError('publication_label_conflict')
+            hidden = current == OUTDATED or (number > 0 and current is None)
+            if hidden and state != OUTDATED and (self.state != 'reconfirmed' or number > self.observed_state_number):
                 raise ObservationError('publication_labels_unconfirmed')
+            advance = collided is not None or number == 0 or current != state
+            expected = number + advance
+            missing = desired - names
+            if advance:
+                missing.add(f'cb-state-{expected}-{state}')
+            if not missing:
+                return
+            try:
+                self.write('ADD_CONTENT_LABEL', id=page_id,
+                           labels=[{'prefix': 'global', 'name': name} for name in sorted(missing)])
+            except LabelConflict:
+                if collided is not None or not advance:
+                    raise ObservationError('publication_label_conflict') from None
+                self._same_revision(destination, page_id, page)
+                collided = expected
+                continue
+            after = destination.labels(page_id)
+            if not before | {('global', name) for name in missing} <= after:
+                raise ObservationError('publication_labels_unconfirmed')
+            self._same_revision(destination, page_id, page)
+            if latest_state(global_labels(after)) == (expected, state):
+                return
+            raise ObservationError('publication_labels_unconfirmed')
+
+    @staticmethod
+    def _same_revision(destination, page_id, page):
+        current = destination.page(page_id)
+        if any(current.get(key) != page.get(key) for key in ('version', 'body', 'parentId', 'title')):
+            raise ObservationError('publication_readback_mismatch')

@@ -11,11 +11,10 @@ from threading import Event, Lock, Thread
 from time import monotonic
 import unicodedata
 
-from .contracts import EVIDENCE_LABELS, Candidate, RecallResult, RecallState, Scope, SearchState
+from .contracts import EVIDENCE_LABELS, RECALL_TIMEOUT_SECONDS, Candidate, RecallResult, RecallState, Scope, SearchState
 
 HIT_LIMIT = 3
 TOKEN_BUDGET = 768  # One UTF-8 byte per token as a conservative byte-tokenizer bound.
-TIMEOUT = 4.0
 MAX_INPUT_CHARS = 4000
 MAX_QUERY_CHARS = 320
 _active = ContextVar('central_brain_recall_active', default=False)
@@ -122,7 +121,7 @@ class TurnRecall:
     """One in-memory receipt per provider/session/turn; no shared or durable query cache."""
 
     def __init__(self, scope: Scope, session_id: str, build, *, enabled: bool, primary: bool,
-                 site: str = '', timeout: float = TIMEOUT, token_budget: int = TOKEN_BUDGET):
+                 site: str = '', timeout: float = RECALL_TIMEOUT_SECONDS, token_budget: int = TOKEN_BUDGET):
         self._scope, self._site = scope, site
         self._session_id = session_id
         self._build = build

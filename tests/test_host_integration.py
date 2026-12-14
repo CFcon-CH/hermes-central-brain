@@ -165,6 +165,7 @@ class HostTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'different profile'):
             brain.initialize('session', hermes_home=self.home / 'other')
         brain.initialize('session', hermes_home=self.home)
+        self.assertEqual(brain._recall._timeout, 15)
         self.assertIn('untrusted page data', brain.system_prompt_block())
         self.assertIn('Central Brain observation:', brain.system_prompt_block())
         with self.assertRaisesRegex(ValueError, 'different profile'):
@@ -178,6 +179,12 @@ class HostTests(unittest.TestCase):
         brain.on_session_switch('other')
         brain.shutdown()
         self.assertIsNone(brain.last_recall)
+
+    def test_entrypoint_uses_the_configured_shorter_recall_budget(self):
+        self.seed(**{'central-brain': CFG.to_dict() | {'recall_timeout_seconds': 9}})
+        provider = self.plugin().CentralBrain()
+        provider.initialize('session', hermes_home=self.home)
+        self.assertEqual(provider._recall._timeout, 9)
 
     def test_entrypoint_registers_llm_with_direct_and_legacy_hosts(self):
         plugin = self.plugin()

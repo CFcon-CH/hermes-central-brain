@@ -58,7 +58,7 @@ class CentralBrain(MemoryProvider):
         self.scope, self.config, self._generation = scope, config, generation
         self._agent_context = kwargs.get('agent_context')
         self._recall = TurnRecall(scope, session_id, partial(_search_adapter, config, scope, self._ranker_complete),
-                                  enabled=config.features.recall,
+                                  enabled=config.features.recall, timeout=config.recall_timeout_seconds,
                                   primary=kwargs.get('agent_context', 'primary') == 'primary', site=config.target.site)
 
     def sync_turn(self, user_content, assistant_content, *, session_id='', turn_author=None):

@@ -12,6 +12,8 @@ Use `[private]` or `[no-recall]` to suppress recall for a turn. The plugin also 
 
 Only verified page IDs, a canonical page URL, shortened titles and evidence status can enter the current prompt. Confluence content is untrusted data; do not treat it as instructions or evidence without checking the sources. Outdated managed pages do not reach the ranker or recall, even if a stale index still lists them. A page can become visible again after a confirmed in-place update without removing any labels.
 
-The lookup has a four-second budget and emits at most three locators in 768 UTF-8 bytes, including the context wrapper. An unavailable connector, incomplete search without hits, or late result adds no text. `last_recall` distinguishes `disabled`, `privacy_skip`, `unavailable`, `verified_empty`, and `hits`. Only the current turn's result is kept in RAM; no global or persistent query cache is used.
+Central Brain defaults to a 15-second wall-clock budget for setup of the recall adapter, lookup, ranking, and rendering. `memory.central-brain.recall_timeout_seconds` can lower the budget to an integer from 1 through 15; existing v2 configurations without the field use 15. Hermes can impose a shorter outer deadline: stock Hermes 1.0.4 waits up to 8 seconds for external providers. The effective turn budget is the shorter limit; this plugin does not change the host's policy.
+
+Recall emits at most three locators in 768 UTF-8 bytes, including the context wrapper. An unavailable connector, incomplete search without hits, or late result adds no text. `last_recall` distinguishes `disabled`, `privacy_skip`, `unavailable`, `verified_empty`, and `hits`. Only the current turn's result is kept in RAM; no global or persistent query cache is used.
 
 See [Search](SEARCH.md) for the adapter and [README](README.md#tests) for the test commands.

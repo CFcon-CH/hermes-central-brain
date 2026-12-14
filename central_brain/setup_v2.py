@@ -52,6 +52,10 @@ def _space_info(row):
     return {'id': numeric_id(row.get('id')), 'key': _text(row.get('key')), 'name': _text(row.get('name'))}
 
 
+def label_pairs(rows):
+    return {(_text(row.get('prefix')), _text(row.get('name'))) for row in rows}
+
+
 def cursor(data, site, path):
     link = obj(data.get('_links', {})).get('next')
     if link is None:
@@ -130,9 +134,9 @@ class Destination:
             if _text(page.get('title')).casefold() != component.casefold():
                 raise SetupError('Space node title does not match its node name')
 
-    def search(self, condition='', *, limit=25, start=0):
+    def search(self, condition='', *, limit=25, start=0, expand='content.space'):
         cql = f'type = page AND space = {cql_string(self.target.space_key)}' + condition
-        data = self.read('CQL_SEARCH', cql=cql, limit=limit, start=start, expand='content.space')
+        data = self.read('CQL_SEARCH', cql=cql, limit=limit, start=start, expand=expand)
         rows = records(data)
         total = data.get('totalSize')
         next_link = obj(data.get('_links', {})).get('next')
@@ -152,8 +156,7 @@ class Destination:
 
     def labels(self, page_id):
         path = '/api/v2/pages/' + numeric_id(page_id) + '/labels'
-        return {(_text(row.get('prefix')), _text(row.get('name'))) for row in
-                listing(self.read, 'GET_LABELS_FOR_PAGE', path, self.target.site, id=page_id)}
+        return label_pairs(listing(self.read, 'GET_LABELS_FOR_PAGE', path, self.target.site, id=page_id))
 
 
 def check(client, draft, expected=None, progress=lambda stage, state: None):

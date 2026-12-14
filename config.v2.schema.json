@@ -32,6 +32,8 @@
     },
     "features": {"type": "object", "additionalProperties": false, "required": ["recall", "auto_write"],
       "properties": {"recall": {"type": "boolean"}, "auto_write": {"type": "boolean"}}},
+    "recall_timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 15, "default": 15,
+      "description": "Central Brain turn recall deadline in seconds; a shorter host deadline still applies."},
     "ranker": {"$ref": "#/$defs/model"},
     "writer": {"$ref": "#/$defs/model"}
   },
