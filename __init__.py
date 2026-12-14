@@ -61,12 +61,13 @@ class CentralBrain(MemoryProvider):
                                   enabled=config.features.recall, timeout=config.recall_timeout_seconds,
                                   primary=kwargs.get('agent_context', 'primary') == 'primary', site=config.target.site)
 
-    def sync_turn(self, user_content, assistant_content, *, session_id='', turn_author=None):
+    def sync_turn(self, user_content, assistant_content, *, session_id='', turn_author=None, messages=None):
         config, scope = self.config, self.scope
         if (config is None or scope is None or not config.features.auto_write or self._writer_complete is None
                 or not isinstance(session_id, str) or not 0 < len(session_id) <= 512):
             return
-        evidence = automatic_capture(self._agent_context, session_id, user_content, assistant_content, turn_author)
+        evidence = automatic_capture(self._agent_context, session_id, user_content, assistant_content, turn_author,
+                                     messages=messages)
         if evidence is None:
             return
         if not self._writer_slots.acquire(blocking=False):
@@ -79,10 +80,10 @@ class CentralBrain(MemoryProvider):
             self._writer_slots.release()
             logger.warning('Central Brain observation: writer_start_failed')
 
-    def _run_writer(self, config, scope, session_id, turn_id, brief, disposition):
+    def _run_writer(self, config, scope, session_id, turn_id, brief, disposition, legacy_turn_id):
         try:
             _observe(config, scope, self._generation, session_id, turn_id, brief, disposition,
-                     self._writer_complete, self._ranker_complete)
+                     self._writer_complete, self._ranker_complete, legacy_turn_id=legacy_turn_id)
         except Exception:
             logger.warning('Central Brain observation: writer_unavailable')
         finally:
@@ -168,7 +169,8 @@ def _is_current(config, scope, generation):
         return False
 
 
-def _observe(config, scope, generation, session_id, turn_id, brief, disposition, complete, ranker_complete):
+def _observe(config, scope, generation, session_id, turn_id, brief, disposition, complete, ranker_complete,
+             *, legacy_turn_id=None):
     deadline = time.monotonic() + 65
     home = get_hermes_home().resolve()
     journal = Journal(home)
@@ -191,7 +193,7 @@ def _observe(config, scope, generation, session_id, turn_id, brief, disposition,
     evidence = TurnEvidence(scope, journal.instance_id(deadline), session_id, turn_id, brief, timestamp,
                             disposition=disposition)
     return run_observation(config, scope, evidence, complete,
-                           lambda: Publisher(config, scope, client, reserve=journal.reserve),
+                           lambda: Publisher(config, scope, client, reserve=journal.reserve, legacy_turn_id=legacy_turn_id),
                            search=_search_adapter(config, scope, ranker_complete, client), is_current=is_current,
                            deadline=deadline)
 

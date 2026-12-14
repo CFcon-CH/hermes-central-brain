@@ -126,6 +126,7 @@ def setup_cli(fixture):
 
 def native_hooks(fixture):
     from agent.memory_manager import MemoryManager
+    from agent.message_metadata import stamp_message_uid
     from agent.turn_context import _memory_turn_start_and_prefetch
     from hermes_cli.config import load_config, save_config
     from plugins.memory import load_memory_provider
@@ -146,9 +147,11 @@ def native_hooks(fixture):
                             _emit_status=lambda message: None)
     done = Event()
     model_calls = []
+    captured_turn_ids = []
     real_writer = provider._run_writer
 
     def observed(*args):
+        captured_turn_ids.append(args[3])
         try:
             real_writer(*args)
         finally:
@@ -166,7 +169,22 @@ def native_hooks(fixture):
         fixture.mode = 'empty'
         manager.sync_all(QUERY, 'Central Brain observation: ' + BRIEF, session_id=SESSION)
         assert done.wait(5), 'Hermes did not dispatch the writer hook'
-    assert model_calls == ['ranking', 'writing'], model_calls
+        directive = 'Central Brain evidence reconfirmed: ' + BRIEF
+        response = 'Evidence reviewed.'
+        transcript = []
+        for _ in range(2):
+            row = {'role': 'user', 'content': directive}
+            stamp_message_uid(row)
+            transcript += [row, {'role': 'assistant', 'content': response}]
+            done.clear()
+            manager.sync_all(directive, response, session_id=SESSION, messages=list(transcript))
+            assert done.wait(5), 'Hermes did not pass occurrence metadata to the writer'
+        done.clear()
+        manager.sync_all(directive, response, session_id=SESSION, messages=[dict(row) for row in transcript])
+        assert done.wait(5), 'Hermes did not dispatch the redelivered writer hook'
+    _, first, second, redelivery = captured_turn_ids
+    assert first != second and second == redelivery
+    assert model_calls == ['ranking'] + ['writing'] * 4, model_calls
     assert not ({'CREATE_PAGE', 'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & set(fixture.tools))
     manager.shutdown_all()
 
