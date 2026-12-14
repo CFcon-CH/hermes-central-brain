@@ -2,7 +2,7 @@ import json
 import time
 import unittest
 from dataclasses import replace
-from threading import Event
+from threading import Barrier, Event, Lock
 from unittest.mock import Mock, patch
 
 from central_brain.contracts import Candidate
@@ -41,18 +41,15 @@ class SearchV2Tests(unittest.TestCase):
         self.assertEqual(result.state.value, 'verified_empty')
         self.assertEqual(self.calls, [])
 
-    def test_reapplied_outdated_label_hides_explicitly_reconfirmed_page(self):
+    def test_highest_number_controls_visibility_before_ranking(self):
         fixture = self.fixture()
         fixture.publish(replace(fixture.finding, outdated=True))
         fixture.publish(replace(fixture.finding, reconfirmed=True))
-        self.assertIn('outdated', fixture.labels)
-        self.assertEqual(self.query(fixture).state.value, 'verified_empty')
-        self.assertEqual(self.calls, [])
-        fixture.labels.remove('outdated')  # An operator clears the withdrawal label.
+        fixture.labels.add('outdated')  # Legacy withdrawal is older than any numbered state.
         result = self.query(fixture)
         self.assertEqual([hit.page_id for hit in result.hits], ['12'])
         self.assertEqual(result.hits[0].evidence_label, 'evidence-assumed')
-        fixture.labels.add('outdated')  # The connector cannot distinguish this application from the original.
+        fixture.labels.add('cb-state-10-outdated')
         self.assertEqual(self.query(fixture).state.value, 'verified_empty')
         self.assertEqual(len(self.calls), 1)
 
@@ -62,6 +59,7 @@ class SearchV2Tests(unittest.TestCase):
                 fixture = self.fixture()
                 storage = fixture.known['body']['storage']
                 storage['value'] = storage['value'].replace('Evidence state: assumed', f'Evidence state: {state}')
+                fixture.labels.remove('cb-state-1-assumed')
                 fixture.labels.add('outdated')
                 self.assertEqual(self.query(fixture).state.value, 'verified_empty')
                 self.assertEqual(self.calls, [])
@@ -87,6 +85,25 @@ class SearchV2Tests(unittest.TestCase):
         self.assertEqual(self.query(fixture).state.value, 'verified_empty')
         self.assertEqual(len(self.calls), 1)
 
+    def test_search_expansion_avoids_page_and_label_reads(self):
+        fixture = self.fixture()
+        dispatch = fixture.dispatch
+
+        def expanded(name, args, request_id):
+            if name.endswith('CQL_SEARCH'):
+                self.assertEqual(args['expand'], 'content.space,content.metadata.labels,content.body.storage')
+                labels = [{'prefix': 'global', 'name': label} for label in fixture.labels]
+                content = fixture.known | {'type': 'page', 'space': {'id': '1', 'key': 'KB'},
+                                           'metadata': {'labels': {'results': labels, 'size': len(labels), 'start': 0}}}
+                return reply({'results': [{'content': content}], 'start': 0, 'size': 1, 'totalSize': 1,
+                              '_links': {'base': SITE}})
+            if name.endswith(('GET_PAGE_BY_ID', 'GET_LABELS_FOR_PAGE')):
+                raise AssertionError('expanded hit does not need hydration')
+            return dispatch(name, args, request_id)
+
+        fixture.dispatch = expanded
+        self.assertEqual(self.query(fixture).state.value, 'hits')
+
     def test_search_errors_are_not_empty_results(self):
         fixture = self.fixture()
         dispatch = fixture.dispatch
@@ -103,6 +120,79 @@ class SearchV2Tests(unittest.TestCase):
                 fixture.dispatch = broken
                 self.assertEqual(self.query(fixture).reason, expected)
         self.assertEqual(self.calls, [])
+
+    def test_incomplete_expansions_hydrate_in_parallel_and_preserve_search_order(self):
+        fixture = self.fixture()
+        dispatch = fixture.dispatch
+        first_wave = Barrier(4)
+        lock = Lock()
+        reads = []
+        ids = ('14', '12', '13')
+
+        def read(name, args, request_id):
+            op = name.split('__')[-1]
+            if op == 'CQL_SEARCH':
+                rows = [{'content': {'id': page_id, 'status': 'current', 'type': 'page',
+                                     'space': {'id': '1', 'key': 'KB'}, 'metadata': {'labels': {
+                                         'results': [], 'size': 0, 'start': 0, '_links': {'next': '/more'}}}}}
+                        for page_id in ids]
+                return reply({'results': rows, 'start': 0, 'size': 3, 'totalSize': 3, '_links': {'base': SITE}})
+            if op in ('GET_PAGE_BY_ID', 'GET_LABELS_FOR_PAGE'):
+                with lock:
+                    reads.append(op)
+                    first = len(reads) <= 4
+                if first:
+                    first_wave.wait(4)
+                if op == 'GET_PAGE_BY_ID':
+                    assert fixture.known is not None
+                    return reply(fixture.known | {'id': args['id']})
+            return dispatch(name, args, request_id)
+
+        fixture.dispatch = read
+        result = self.query(fixture, ranker_answer='{"selections":[1,2,3]}')
+        self.assertEqual([candidate.page_id for candidate in result.hits], list(ids))
+        self.assertCountEqual(reads, ['GET_PAGE_BY_ID', 'GET_LABELS_FOR_PAGE'] * 3)
+
+    def test_missing_storage_body_after_hydration_is_not_ranked(self):
+        fixture = self.fixture()
+        assert fixture.known is not None
+        fixture.known.pop('body')
+        self.assertEqual(self.query(fixture).reason, 'confluence_invalid_response')
+        self.assertEqual(self.calls, [])
+
+    def test_partial_reconfirmation_and_equal_number_collision_are_hidden(self):
+        fixture = self.fixture()
+        fixture.publish(replace(fixture.finding, outdated=True))
+        dispatch = fixture.dispatch
+
+        def fail_label_write(name, args, request_id):
+            if name.endswith('ADD_CONTENT_LABEL'):
+                return '{"error":{"code":"UPSTREAM_ERROR"}}'
+            return dispatch(name, args, request_id)
+
+        reconfirmation = replace(fixture.finding, reconfirmed=True)
+        fixture.dispatch = fail_label_write
+        with self.assertRaisesRegex(ValueError, 'publication_unconfirmed'):
+            fixture.publish(reconfirmation)
+        self.assertEqual(self.query(fixture).state.value, 'verified_empty')
+        self.assertEqual(self.calls, [])
+
+        fixture.dispatch = dispatch
+        fixture.calls.clear()
+        self.assertTrue(fixture.publish(reconfirmation).duplicate)
+        self.assertNotIn('UPDATE_PAGE', [op for op, _ in fixture.calls])
+        self.assertEqual(self.query(fixture).state.value, 'hits')
+        fixture.labels.add('cb-state-3-outdated')
+        self.assertEqual(self.query(fixture).state.value, 'verified_empty')
+        self.assertEqual(len(self.calls), 1)
+
+    def test_numbered_state_overrides_legacy_labels_on_non_managed_page(self):
+        fixture = self.fixture()
+        assert fixture.known is not None
+        fixture.known['body']['storage']['value'] = '<p>Ordinary page</p>'
+        fixture.labels.update({'outdated', 'cb-state-2-confirmed'})
+        hit, = self.query(fixture).hits
+        self.assertEqual(hit.evidence_label, 'evidence-confirmed')
 
     def test_search_rejects_empty_title_and_duplicate_results(self):
         fixture = self.fixture()

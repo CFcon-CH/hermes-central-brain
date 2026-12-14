@@ -62,6 +62,7 @@ class PublisherV2Tests(unittest.TestCase):
         self.assertEqual(self.publish().page_id, '12')
         self.assertIn('operator-added', self.labels)
         self.assertIn('type-observation', self.labels)
+        self.assertIn('cb-state-1-assumed', self.labels)
         create = next(args for name, args in self.calls if name == 'CREATE_PAGE')
         self.assertEqual(create['parentId'], '11')
         self.assertEqual(create['spaceId'], '1')
@@ -91,12 +92,15 @@ class PublisherV2Tests(unittest.TestCase):
         from dataclasses import replace
         self.publish()
         self.assertEqual(self.publish(replace(self.finding, outdated=True)).page_id, '12')
-        self.assertIn('outdated', self.labels)
+        self.assertIn('cb-state-2-outdated', self.labels)
         self.assertIn('Evidence state: outdated', self.known['body']['storage']['value'])
         with self.assertRaisesRegex(ObservationError, 'reconfirmation_requires_current_evidence'):
             self.publish()
         self.assertEqual(self.publish(replace(self.finding, reconfirmed=True)).page_id, '12')
-        self.assertIn('outdated', self.labels)
+        self.assertIn('cb-state-2-outdated', self.labels)
+        self.assertIn('cb-state-3-confirmed', self.labels)
+        self.assertTrue(self.publish(replace(self.finding, reconfirmed=True)).duplicate)
+        self.assertNotIn('cb-state-4-confirmed', self.labels)
         self.assertIn('Evidence state: reconfirmed', self.known['body']['storage']['value'])
         self.assertNotIn('DELETE_PAGE', [op for op, _ in self.calls])
 
@@ -160,7 +164,7 @@ class PublisherV2Tests(unittest.TestCase):
 
         def fail_labels(name, args, request_id):
             if name.endswith('ADD_CONTENT_LABEL'):
-                return '{"error":{"code":"CONFLICT"}}'
+                return '{"error":{"code":"UPSTREAM_ERROR"}}'
             return dispatch(name, args, request_id)
 
         self.dispatch = fail_labels
@@ -181,7 +185,7 @@ class PublisherV2Tests(unittest.TestCase):
         self.assertEqual(self.known, withdrawn)
 
         self.assertTrue(self.publish(withdrawal).duplicate)
-        self.assertIn('outdated', self.labels)
+        self.assertIn('cb-state-2-outdated', self.labels)
         self.assertEqual(self.known, withdrawn)
         operations = [op for op, _ in self.calls]
         self.assertNotIn('UPDATE_PAGE', operations)
@@ -192,6 +196,80 @@ class PublisherV2Tests(unittest.TestCase):
         with self.assertRaisesRegex(ObservationError, 'reconfirmation_requires_outdated_label'):
             self.publish(replace(self.finding, reconfirmed=True))
         self.assertNotIn('UPDATE_PAGE', [op for op, _ in self.calls])
+
+    def test_numbered_label_conflict_retries_once_from_fresh_history(self):
+        for outcome in ('retry_succeeded', 'retry_conflicted', 'no_sequence_advance', 'body_changed'):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                self.publish()
+                dispatch = self.dispatch
+                attempted = []
+
+                def collide(name, args, request_id):
+                    if name.endswith('ADD_CONTENT_LABEL'):
+                        attempted.append(args['labels'][0]['name'])
+                        if len(attempted) == 1:
+                            if outcome != 'no_sequence_advance':
+                                self.labels.add('cb-state-2-outdated')
+                            if outcome == 'body_changed':
+                                assert self.known is not None
+                                self.known['version'] = {'number': 3}
+                            return json.dumps({'response': {'successful': False, 'statusCode': 409}})
+                        if outcome == 'retry_conflicted':
+                            return json.dumps({'error': {'code': 'LABEL_ALREADY_EXISTS'}})
+                    return dispatch(name, args, request_id)
+
+                self.dispatch = collide
+                withdrawal = replace(self.finding, outdated=True)
+                if outcome == 'retry_succeeded':
+                    self.publish(withdrawal)
+                    self.assertTrue({'cb-state-1-assumed', 'cb-state-2-outdated', 'cb-state-3-outdated'} <= self.labels)
+                else:
+                    diagnostic = 'publication_readback_mismatch' if outcome == 'body_changed' else 'publication_label_conflict'
+                    with self.assertRaisesRegex(ObservationError, diagnostic):
+                        self.publish(withdrawal)
+                count = 1 if outcome in ('no_sequence_advance', 'body_changed') else 2
+                self.assertEqual(attempted, ['cb-state-2-outdated', 'cb-state-3-outdated'][:count])
+                del self.dispatch
+
+    def test_legacy_withdrawal_gets_number_one_on_explicit_reconfirmation(self):
+        self.publish()
+        self.labels.remove('cb-state-1-assumed')
+        self.labels.add('outdated')
+        with self.assertRaisesRegex(ObservationError, 'reconfirmation_requires_current_evidence'):
+            self.publish()
+        self.publish(replace(self.finding, reconfirmed=True))
+        self.assertTrue({'outdated', 'cb-state-1-confirmed'} <= self.labels)
+
+    def test_successful_label_write_requires_latest_state_readback(self):
+        self.publish()
+        dispatch = self.dispatch
+
+        def superseded(name, args, request_id):
+            result = dispatch(name, args, request_id)
+            if name.endswith('ADD_CONTENT_LABEL'):
+                self.labels.add('cb-state-3-confirmed')
+            return result
+
+        self.dispatch = superseded
+        with self.assertRaisesRegex(ObservationError, 'publication_labels_unconfirmed'):
+            self.publish(replace(self.finding, outdated=True))
+
+    def test_reconfirmation_does_not_overtake_a_new_withdrawal_during_body_write(self):
+        self.publish()
+        self.publish(replace(self.finding, outdated=True))
+        dispatch = self.dispatch
+
+        def withdrawn_again(name, args, request_id):
+            result = dispatch(name, args, request_id)
+            if name.endswith('UPDATE_PAGE'):
+                self.labels.add('cb-state-3-outdated')
+            return result
+
+        self.dispatch = withdrawn_again
+        with self.assertRaisesRegex(ObservationError, 'publication_labels_unconfirmed'):
+            self.publish(replace(self.finding, reconfirmed=True))
+        self.assertNotIn('cb-state-4-confirmed', self.labels)
 
     def test_vendor_create_failure_is_reported_as_unconfirmed(self):
         original = self.dispatch

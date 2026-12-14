@@ -21,6 +21,10 @@ class ConnectionNeedsAttention(ConnectorError):
     """The chosen connection needs attention before publishing."""
 
 
+class LabelConflict(ConnectorError):
+    """The connector reported a conflict adding a label."""
+
+
 class Dispatch(Protocol):
     def __call__(self, name: str, arguments: dict, request_id: str, /) -> str: ...
 
@@ -78,9 +82,13 @@ class Confluence:
                 code = wire['error'].get('code') if isinstance(wire['error'], dict) else None
                 if code in ('ALIAS_UNKNOWN', 'ALIAS_REQUIRED', 'CONNECTION_REQUIRED', 'CONNECTION_EXPIRED'):
                     raise ConnectionNeedsAttention('connection_needs_attention')
+                if operation == 'ADD_CONTENT_LABEL' and code in ('CONFLICT', 'LABEL_ALREADY_EXISTS'):
+                    raise LabelConflict('publication_label_conflict')
                 raise ConnectorError('connector_call_failed')
             response = wire['response']
             if response['successful'] is not True:
+                if operation == 'ADD_CONTENT_LABEL' and response.get('statusCode') == 409:
+                    raise LabelConflict('publication_label_conflict')
                 raise ConnectorError('connector_call_failed')
             if self.alias is not None and wire.get('account') != self.alias:
                 raise ConnectionNeedsAttention('connection_alias_mismatch')

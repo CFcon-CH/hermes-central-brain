@@ -13,6 +13,7 @@ from .transport import Binding, ConnectorError
 
 CONFIG_VERSION = 2
 ADAPTER_VERSION = 1
+RECALL_TIMEOUT_SECONDS = 15
 # Kherep evidence axis: every value is readable; an observation run writes only confirmed or assumed.
 EVIDENCE_LABELS = frozenset({'evidence-confirmed', 'evidence-assumed', 'evidence-refuted', 'evidence-superseded'})
 
@@ -65,8 +66,11 @@ class ConfigV2:
     features: FeatureFlags
     ranker: ModelTarget | None = None
     writer: ModelTarget | None = None
+    recall_timeout_seconds: int = RECALL_TIMEOUT_SECONDS
 
     def __post_init__(self):
+        if type(self.recall_timeout_seconds) is not int or not 1 <= self.recall_timeout_seconds <= RECALL_TIMEOUT_SECONDS:
+            raise SetupError('Central Brain recall timeout must be an integer from 1 to 15 seconds')
         if bool(self.ranker) != (self.features.recall or self.features.auto_write):
             raise SetupError('An explicit ranker is required when automation is enabled')
         if bool(self.writer) != self.features.auto_write or bool(self.target.nodes) != self.features.auto_write:
@@ -81,7 +85,7 @@ class ConfigV2:
         try:
             if type(data['schema_version']) is not int or data['schema_version'] != CONFIG_VERSION:
                 raise SetupError('Run Central Brain setup to replace legacy settings')
-            if set(data) - {'schema_version', 'target', 'features', 'ranker', 'writer'}:
+            if set(data) - {'schema_version', 'target', 'features', 'ranker', 'writer', 'recall_timeout_seconds'}:
                 raise SetupError('Invalid Central Brain configuration fields')
             target = dict(data['target'])
             binding = Binding(**({'alias': None} | target.pop('binding')))
@@ -93,7 +97,8 @@ class ConfigV2:
             writer = data.get('writer')
             return cls(ConnectorTarget(binding=binding, **target), FeatureFlags(**flags),
                        None if ranker is None else ModelTarget(**ranker),
-                       None if writer is None else ModelTarget(**writer))
+                       None if writer is None else ModelTarget(**writer),
+                       recall_timeout_seconds=data.get('recall_timeout_seconds', RECALL_TIMEOUT_SECONDS))
         except (TypeError, KeyError, AttributeError, ConnectorError):
             raise SetupError('Invalid Central Brain v2 configuration; run setup') from None
 
