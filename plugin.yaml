@@ -1,0 +1,11 @@
+name: central-brain
+version: "0.1.0"
+description: Profile-scoped Confluence Cloud memory with opt-in recall and append-only observations.
+kind: exclusive
+requires_hermes: ">=1.0.3"
+requires_env:
+  - CENTRAL_BRAIN_READER_EMAIL
+  - CENTRAL_BRAIN_READER_TOKEN
+optional_env:
+  - CENTRAL_BRAIN_PUBLISHER_EMAIL
+  - CENTRAL_BRAIN_PUBLISHER_TOKEN

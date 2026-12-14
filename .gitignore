@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.env
+.env.*
+*.log
+*.zip
+.coverage
+coverage.xml
+.scannerwork/
+.hermes-ci-source/

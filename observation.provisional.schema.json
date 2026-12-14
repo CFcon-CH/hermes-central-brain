@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Central Brain provisional observation writer response",
+  "$comment": "Provisional until the missing upstream field specification is available. Runtime additionally checks exact source equality, scope, candidate allowlist, and local provenance; the model cannot set labels or placement.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["findings"],
+  "properties": {
+    "findings": {
+      "type": "array", "minItems": 0, "maxItems": 1,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["quote"],
+        "properties": {
+          "quote": {"type": "string", "minLength": 20, "maxLength": 500},
+          "candidate_page_ids": {
+            "type": "array", "maxItems": 3, "uniqueItems": true,
+            "items": {"type": "string", "pattern": "^[1-9][0-9]{0,31}$"}
+          }
+        }
+      }
+    }
+  }
+}

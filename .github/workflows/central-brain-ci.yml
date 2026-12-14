@@ -1,0 +1,55 @@
+name: Central Brain CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plugin:
+    name: Central Brain (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      HERMES_DISABLE_LAZY_INSTALLS: '1'
+    steps:
+      # Check the plugin out under its plugin name, next to (not inside) the Hermes source.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: central-brain
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Run unit tests
+        env:
+          PYTHONPATH: central-brain
+        run: python -B -m unittest discover -s central-brain/tests -q
+      - name: Check out Hermes Agent
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: NousResearch/hermes-agent
+          ref: 0d1146454c1f98757ec420f14ab480c29dc8367e # v1.0.3
+          path: .hermes-ci-source
+          persist-credentials: false
+      - name: Install Hermes Agent
+        # Upstream's lockfile includes dependency overrides that pip does not apply.
+        run: |
+          python -m pip install --disable-pip-version-check uv==0.13.5
+          uv sync --project .hermes-ci-source --locked --python 3.14 --no-default-groups
+      - name: Validate plugin manifest and capabilities
+        env:
+          HERMES_HOME: ${{ runner.temp }}/central-brain-hermes
+        run: uv run --project .hermes-ci-source --no-sync hermes plugins validate central-brain --install-deps --json
+      - name: Smoke-test setup and recall in isolated profiles
+        run: uv run --project .hermes-ci-source --no-sync python -B central-brain/tests/hermes_smoke.py

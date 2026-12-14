@@ -1,0 +1,30 @@
+# Central Brain: Auto-Recall
+
+## Enable and use Auto-Recall
+
+Run `hermes memory setup central-brain` in the intended Hermes profile, verify the target and reader, select a backend, and confirm with `ENABLE RECALL` and `APPLY`. Recall is off by default. Then start a new session or restart the gateway, as applicable. The `model` backend requires an explicit ranker. For `twg`, `hermes memory status` shows the `twg_login_profile` name. Sign in separately under the gateway's OS account: `twg login --site <Cloud-ID> --new-profile <twg_login_profile>`. The plugin does not sign in, and Auto-Recall does not use the `default` login. Moving or renaming the profile, or switching tenants or spaces, produces a new binding name. Set up the corresponding TWG login. The public search adapter API still lets callers explicitly override the CLI profile.
+
+Examples: `Work brief: Investigate gateway migration`, `Work brief: Observed regression in order processing`, `Implement the migration for the gateway cache`. Put the work brief prefix at the start of the message. The plugin strips it before sending the query to the backend. Without a prefix, the plugin searches when it sees a clear knowledge signal (such as "Confluence" or "Postmortem") or a work-related verb together with a technical topic. A `Hello`, an acknowledgment, small talk, or a bot or subagent turn does not trigger a search. The plugin does not read the preceding turn, conversation history, file contents, tool outputs, or system prompts to build a query. It evaluates only the current user message supplied by the host. That evaluation runs locally, and the plugin passes on a normalized query of at most 320 characters.
+
+**Privacy:** `[private]` or `[no-recall]` anywhere in a turn disables recall for that turn, even in a work brief. The plugin also catches explicit opt-outs and common secret or PII patterns (for example, `Do not search`, an email address, a key assignment, a PEM block, or a redaction marker). Inputs longer than 4000 characters are not evaluated and are treated as private. A privacy skip runs neither search nor ranking and never returns an earlier cached hit. This is not a universal PII scanner and does not stop the turn from being sent to the main model as usual. Explicitly mark confidential turns. Leave recall off in profiles that routinely handle sensitive information.
+
+## Hook and result contract
+
+Hermes calls `initialize`, then `on_turn_start` and `prefetch` for each turn. Only a locally checked query that matches the same session and turn context can reach the search adapter. `on_session_switch` and `shutdown` discard turn state. The plugin does not speculatively search the preceding response via `queue_prefetch`. `recall_status()` is the native Hermes hit indicator. `last_recall` provides diagnostics for the current turn without inserting artificial prompt text when there are no hits:
+
+| Status | Meaning |
+|---|---|
+| `hits` | Only validated source locators, up to three. |
+| `verified_empty` | The selected adapter completed enough of the search to verify that there were no hits. |
+| `unavailable` | No reliable result (for example, an authentication or transport problem, an invalid response, a scope error, or a timeout). |
+| `privacy_skip` | Suppressed locally before reaching the search adapter or ranker. |
+| `disabled` | No valid primary turn, irrelevant input, or recall not enabled. |
+
+For each hit, only the page ID, the URL derived from the verified site, the shortened title, and the evidence label enter the context. For selected hits, the bound reader fetches [v2 page labels](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-label/#api-pages-id-labels-get) with `read:page:confluence`. It passes through only an unambiguous global `evidence-measured` or `evidence-relayed` label. If neither label is present, or the label collection is truncated or contradictory, the result is `unknown`. An error reading the labels yields `unavailable`. A label is page metadata, not verification of the content. Excerpts are not included in the main prompt. The separate model ranker can receive the bounded search excerpts described in `SEARCH.md`. The main prompt gets a fixed trust instruction and one line of JSON data. Page fields cannot close the data boundary and do not trigger tools, actions, or follow-up searches. This does not guarantee protection against every form of semantic model manipulation. Verify the sources independently.
+
+## Budgets, isolation, and limits
+
+- Each `prefetch` has one 4-second monotonic deadline covering adapter setup, all I/O, ranking, label readback, and output. There is no backend fallback. Workers inherit the Hermes profile context and the recursion marker. Blocking calls to external code may continue until their own timeouts, but any late hits are discarded. While a worker remains blocked, the instance does not start another worker at the same boundary. Live latency is not guaranteed: a slow tenant may yield `unavailable`.
+- The entire recall block, including its wrapper, is limited to 768 UTF-8 bytes. This is a conservative budget for byte tokenizers, not a model-specific token count. Titles are shortened and lower-ranked hits are dropped if needed. The ranker candidate pool and output have separate adapter limits.
+- There is no persistent or global result cache. Only the current result for this provider instance stays in RAM until the next turn or session switch. The result is bound to the canonical Hermes profile, Cloud ID, Space ID, session, and turn. Diagnostics contain no unredacted inputs or search strings, and results are not reused across scopes. The CLI remains responsible for managing external TWG credentials.
+- Run the local regression suite with `python -B -m unittest discover -s tests -v`. Run the native turn-dispatch fixtures for both backends with `python -B tests/hermes_smoke.py` using the Hermes runtime. Testing did not include authenticated live TWG, Confluence, or model calls, or a native macOS run. The catalog caveat in `SEARCH.md` about the pinned model resolver bridge, which is currently private, still applies.
