@@ -1,5 +1,6 @@
 """Exercise plugin host seams with disposable config and offline connector responses."""
 from contextlib import nullcontext, redirect_stdout
+from dataclasses import replace
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 from io import StringIO
@@ -9,10 +10,10 @@ from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from test_connector import reply, user
-from test_writer import BRIEF, CFG, model
+from test_writer import BRIEF, CFG, FOUND, model
 
 ROOT = Path(__file__).resolve().parents[1]
 SPACE = {'id': '20', 'key': 'TEST', 'name': 'Knowledge', 'status': 'current', 'homepageId': '1'}
@@ -237,6 +238,91 @@ class HostTests(unittest.TestCase):
         with self.assertLogs(plugin.logger, 'WARNING') as unavailable:
             callback(*self.spawn.call_args.kwargs['args'])
         self.assertIn('writer_unavailable', unavailable.output[0])
+
+    def lifecycle_fixture(self):
+        from test_observation_runtime import searching
+        from test_publisher_v2 import PublisherV2Tests
+
+        api = PublisherV2Tests()
+        api.setUp()
+        api.config = replace(api.config, writer=CFG.writer)
+        api.scope = type(api.scope).bind(self.home, api.config.target)
+        api.finding = replace(api.finding, observation=BRIEF)
+        self.seed(**{'central-brain': api.config.to_dict()})
+        plugin = self.plugin()
+        self.enterContext(patch.object(plugin, '_search_adapter', return_value=searching()))
+        brain = plugin.CentralBrain(writer_complete=model(FOUND))
+        brain.initialize('session', hermes_home=self.home, agent_context='primary')
+        return api, brain
+
+    def deliver_reconfirmation(self, brain, messages):
+        self.spawn.reset_mock()
+        brain.sync_turn('Central Brain evidence reconfirmed: ' + BRIEF, 'Evidence reviewed.',
+                        session_id='session', messages=messages)
+        callback, = self.spawn.call_args.args
+        callback(*self.spawn.call_args.kwargs['args'])
+
+    def test_identical_completed_directive_can_reconfirm_again_but_redelivery_cannot(self):
+        from test_search_v2 import SearchV2Tests
+
+        api, brain = self.lifecycle_fixture()
+        search = SearchV2Tests()
+        search.calls = []
+        first, second = [
+            [{'role': 'user', 'content': 'Central Brain evidence reconfirmed: ' + BRIEF, 'message_uid': uuid4().hex},
+             {'role': 'assistant', 'content': 'Evidence reviewed.'}]
+            for _ in range(2)
+        ]
+        self.dispatch.side_effect = api.dispatch
+        api.publish()
+        api.publish(replace(api.finding, outdated=True))
+        self.deliver_reconfirmation(brain, first)
+        self.assertEqual(search.query(api).state.value, 'hits')
+        api.publish(replace(api.finding, outdated=True))
+        api.calls.clear()
+        with self.assertLogs(level='WARNING'):
+            self.deliver_reconfirmation(brain, [dict(row) for row in first])
+        self.assertFalse({'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & {op for op, _ in api.calls})
+        self.assertEqual(search.query(api).state.value, 'verified_empty')
+
+        def failed_label(name, *args):
+            if name.endswith('ADD_CONTENT_LABEL'):
+                return '{"error":{"code":"UPSTREAM_ERROR"}}'
+            return api.dispatch(name, *args)
+
+        self.dispatch.side_effect = failed_label
+        with self.assertLogs(level='WARNING'):
+            self.deliver_reconfirmation(brain, first + second)
+        self.assertEqual(api.known['version']['number'], 5, 'the second occurrence must bind a fresh revision')
+        self.assertEqual(search.query(api).state.value, 'verified_empty')
+        self.dispatch.side_effect = api.dispatch
+        api.calls.clear()
+        self.deliver_reconfirmation(brain, [dict(row) for row in first + second])
+        self.assertNotIn('UPDATE_PAGE', [op for op, _ in api.calls])
+        self.assertIn('cb-state-5-confirmed', api.labels)
+        self.assertEqual(search.query(api).state.value, 'hits')
+
+    def test_upgrade_does_not_rebind_a_pre_uid_reconfirmation(self):
+        api, brain = self.lifecycle_fixture()
+        message = 'Central Brain evidence reconfirmed: ' + BRIEF
+        legacy_turn = str(uuid5(NAMESPACE_URL, 'central-brain:' + json.dumps(['session', message, BRIEF])))
+        self.dispatch.side_effect = api.dispatch
+        for marker in ('with old key', 'without old key'):
+            with self.subTest(marker=marker):
+                api.setUp()
+                fact = replace(api.finding, observation=BRIEF)
+                api.publish(fact)
+                withdrawn = replace(fact, outdated=True)
+                api.publish(withdrawn)
+                api.publish(replace(fact, turn_id=legacy_turn, reconfirmed=True), key='b' * 64)
+                if marker == 'without old key':
+                    api.remove_reconfirmation_key('b' * 64)
+                api.publish(withdrawn)
+                api.calls.clear()
+                with self.assertLogs(level='WARNING'):
+                    self.deliver_reconfirmation(brain, [{'role': 'user', 'content': message, 'message_uid': uuid4().hex}])
+                self.assertFalse({'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & {op for op, _ in api.calls})
+                self.assertNotIn('cb-state-5-confirmed', api.labels)
 
     def test_failed_identity_latches_generation_and_stops_writer(self):
         plugin = self.plugin()

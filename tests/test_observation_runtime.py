@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock
+from uuid import uuid4
 
 from central_brain.contracts import SearchResult, SearchState
 from test_writer import BRIEF, CFG, FOUND, RELATED, SCOPE, TURN, deadline, model
@@ -97,10 +98,22 @@ class ObservationRuntimeTests(unittest.TestCase):
             with self.subTest(verb=verb):
                 prefix = f'Central Brain evidence {verb}: '
                 message = prefix + BRIEF
-                captured = automatic_capture('primary', 'session', message, None, {'is_bot': False})
+                row = {'role': 'user', 'content': message, 'message_uid': uuid4().hex}
+                captured = automatic_capture('primary', 'session', message, None, {'is_bot': False}, messages=[row])
                 self.assertIsNotNone(captured)
-                self.assertEqual(captured[1:], (BRIEF, action))
-                self.assertIsNone(automatic_capture('primary', 'session', prefix + 'user@example.invalid', None, None))
+                self.assertEqual(captured[1:3], (BRIEF, action))
+                private = prefix + 'user@example.invalid'
+                self.assertIsNone(automatic_capture('primary', 'session', private, None, None,
+                                                    messages=[row | {'content': private}]))
+
+    def test_lifecycle_admission_requires_identity_of_the_latest_user_row(self):
+        from central_brain.observation_runtime import automatic_capture
+        directive = 'Central Brain evidence reconfirmed: ' + BRIEF
+        row = {'role': 'user', 'content': directive, 'message_uid': uuid4().hex}
+        for messages in (None, [None], [row | {'message_uid': None}], [row | {'message_uid': 'a' * 31}],
+                         [row, row | {'content': 'An unrelated user turn.'}], [row, row | {'message_uid': None}]):
+            with self.subTest(messages=messages):
+                self.assertIsNone(automatic_capture('primary', 'session', directive, 'Completed.', None, messages=messages))
 
     def test_invalid_journal_is_not_silently_reset(self):
         from central_brain.observation_runtime import Journal

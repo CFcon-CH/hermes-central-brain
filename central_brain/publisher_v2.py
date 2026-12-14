@@ -78,9 +78,13 @@ def content_lines(finding, state, page_id=None):
     links = tuple('Related page ID: ' + item for item in finding.related_page_ids if item != page_id)
     return (MARKER, 'Finding: ' + finding.observation, 'Evidence state: ' + state,
             'Origin: relayed from a Hermes reply, extracted by ' + finding.writer,
-            f'Source: Hermes session {finding.session_id}, turn {finding.turn_id}',
+            source_line(finding.session_id, finding.turn_id),
             'Timestamp: ' + finding.observed_at,
             *('Revision: ' + value for value in finding.revisions), *links)
+
+
+def source_line(session_id, turn_id):
+    return f'Source: Hermes session {session_id}, turn {turn_id}'
 
 
 def storage(lines):
@@ -95,8 +99,9 @@ def page_version(page):
 
 
 class Publisher:
-    def __init__(self, config, scope, client, *, reserve):
+    def __init__(self, config, scope, client, *, reserve, legacy_turn_id=None):
         self.config, self.scope, self.client, self.reserve = config, scope, client, reserve
+        self.legacy_turn_id = legacy_turn_id
 
     def publish(self, scope, finding, *, idempotency_key, deadline):
         target = self.config.target
@@ -120,6 +125,8 @@ class _Publication:
         self.target = owner.config.target
         self.parent = self.target.nodes[finding.node]
         self.title = observation_title(finding.observation)
+        self.legacy_source = (source_line(finding.session_id, owner.legacy_turn_id)
+                              if owner.legacy_turn_id is not None else None)
         self.state = OUTDATED if finding.outdated else 'reconfirmed' if finding.reconfirmed else finding.evidence
         self.observed_state_number = 0
         self.reconfirmation_version: int | None = None
@@ -211,6 +218,10 @@ class _Publication:
     def _event_binding(self, content, source):
         if content[2] != 'Evidence state: reconfirmed':
             return None
+        if content[4] == self.legacy_source:
+            # The pre-UID writer collapsed all identical directives in a session. A new
+            # key cannot prove this is a different occurrence, even with a keyed old body.
+            raise ObservationError('publication_labels_unconfirmed')
         marker = _WITHDRAWAL.fullmatch(''.join(content[6:7]))
         if marker is not None:
             return (int(marker[1]), int(marker[3])) if marker[2] == self.key else None

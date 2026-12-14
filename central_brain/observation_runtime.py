@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
@@ -19,7 +20,7 @@ from .recall import _input, _plan
 POST_CREATE_RESERVE = 20.0
 
 
-def automatic_capture(context, session_id, user, assistant, turn_author):
+def automatic_capture(context, session_id, user, assistant, turn_author, *, messages=None):
     if context != 'primary' or (turn_author is not None and
                                 (not isinstance(turn_author, dict) or turn_author.get('is_bot'))):
         return None
@@ -39,8 +40,26 @@ def automatic_capture(context, session_id, user, assistant, turn_author):
             brief = marked_brief(assistant)
     if brief is None:
         return None
-    nonce = uuid5(NAMESPACE_URL, 'central-brain:' + json.dumps([session_id, user, brief], ensure_ascii=True))
-    return str(nonce), brief, disposition
+    legacy = str(uuid5(NAMESPACE_URL, 'central-brain:' + json.dumps([session_id, user, brief], ensure_ascii=True)))
+    if disposition == 'observed':
+        return legacy, brief, disposition, None
+    uid = _directive_uid(messages, normalized)
+    if uid is None:
+        return None  # A text hash cannot distinguish redelivery from a new directive.
+    nonce = uuid5(NAMESPACE_URL, 'central-brain:message:' + json.dumps([session_id, uid], ensure_ascii=True))
+    return str(nonce), brief, disposition, legacy
+
+
+def _directive_uid(messages, normalized):
+    # Hermes stamps the incoming user row once and passes it in the completed-turn snapshot.
+    # Never search backwards for matching text: it might match an earlier occurrence.
+    if not isinstance(messages, list):
+        return None
+    row = next((row for row in reversed(messages) if isinstance(row, dict) and row.get('role') == 'user'), {})
+    uid = row.get('message_uid')
+    if _input(row.get('content')) == normalized and isinstance(uid, str) and re.fullmatch('[0-9a-f]{32}', uid):
+        return uid
+    return None
 
 def publication_key(evidence, finding):
     fields = ('central-brain-observation-v2', evidence.scope.site_id, evidence.scope.space_id,
