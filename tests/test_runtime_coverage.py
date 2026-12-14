@@ -28,7 +28,7 @@ AUTH = ('pub@example.invalid', 'fixture-pub')
 
 class PublisherTransportTests(unittest.TestCase):
     def setUp(self):
-        opener = patch('central_brain.observation_publisher.build_opener')
+        opener = patch('central_brain.transport.build_opener')
         self.open = opener.start().return_value.open
         self.addCleanup(opener.stop)
 

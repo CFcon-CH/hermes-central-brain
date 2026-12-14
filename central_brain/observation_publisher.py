@@ -1,19 +1,18 @@
 """Append-only Confluence publication, independent of retrieval credentials and adapters."""
 from __future__ import annotations
 
-import base64
 import http.client
 import json
 import re
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, build_opener
 
 from .contracts import ConfigV1, Finding, PublicationReceipt, Scope
 from .observation_writer import ObservationError, candidate_ids, labels, remaining, safe_brief
-from .onboarding import (Client, NoRedirect, SetupError, check_credentials, current_user,
-                         numeric_id, obj, records, verify_parent, verify_space)
+from .onboarding import (Client, SetupError, check_credentials, current_user, numeric_id, obj, records,
+                         verify_parent, verify_space)
+from .transport import ResponseTooLarge, exchange
 
 
 class RequestFailure(ObservationError):
@@ -23,24 +22,11 @@ class RequestFailure(ObservationError):
 
 
 def request_json(method, url, auth, payload, timeout):
-    headers = {'Accept': 'application/json'}
-    if auth is not None:
-        headers['Authorization'] = 'Basic ' + base64.b64encode(':'.join(auth).encode()).decode('ascii')
-    data = None
-    if payload is not None:
-        headers['Content-Type'] = 'application/json'
-        data = json.dumps(payload).encode('utf-8')
     try:
-        with build_opener(NoRedirect()).open(Request(url, data=data, headers=headers, method=method),
-                                              timeout=min(8, timeout)) as response:
-            raw = response.read(1_000_001)
-            truncated = response.headers.get_all('Link', [])
-        if len(raw) > 1_000_000:
-            raise RequestFailure('confluence_response_too_large')
-        result = json.loads(raw)
-        if isinstance(result, dict) and any(re.search(r'\brel\s*=\s*"?next\b', link) for link in truncated):
-            result['_pagination_header'] = True
-        return result
+        reply = exchange(method, url, auth, payload, timeout=min(8, timeout), limit=1_000_000)
+        result = {} if reply.status == 204 else json.loads(reply.body)
+    except ResponseTooLarge:
+        raise RequestFailure('confluence_response_too_large') from None
     except HTTPError as exc:
         exc.close()
         raise RequestFailure(f'confluence_http_{exc.code}', exc.code) from None
@@ -48,6 +34,9 @@ def request_json(method, url, auth, payload, timeout):
         raise RequestFailure('confluence_unavailable') from None
     except (ValueError, RecursionError):
         raise RequestFailure('confluence_invalid_json') from None
+    if isinstance(result, dict) and reply.next_links:
+        result['_pagination_header'] = True
+    return result
 
 
 def page_url(site, page_id):
