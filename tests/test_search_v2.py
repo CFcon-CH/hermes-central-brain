@@ -1,14 +1,17 @@
 import json
 import time
 import unittest
+from concurrent.futures import Future
 from dataclasses import replace
 from threading import Barrier, Event, Lock
 from unittest.mock import Mock, patch
 
 from central_brain.contracts import Candidate
+from central_brain.observation_writer import ObservationError
+from central_brain.onboarding import SetupError
 from central_brain.search import BoundSearch, SearchFailure, strict_json
 from central_brain.search_model import selections, gated_rank, snippet, text_filter
-from central_brain.search_v2 import ConnectorSearch
+from central_brain.search_v2 import ConnectorSearch, expanded_labels
 from central_brain.transport import Confluence
 from test_connector import reply, SITE
 import test_publisher_v2 as publisher_fixtures
@@ -37,8 +40,56 @@ class SearchV2Tests(unittest.TestCase):
         fixture = self.fixture()
         storage = fixture.known['body']['storage']
         storage['value'] = storage['value'].replace('Evidence state: assumed', 'Evidence state: outdated')
+        fixture.calls.clear()
         result = self.query(fixture)
         self.assertEqual(result.state.value, 'verified_empty')
+        self.assertNotIn('GET_LABELS_FOR_PAGE', [op for op, _ in fixture.calls])
+        self.assertEqual(self.calls, [])
+
+    def test_stale_expanded_body_cannot_hide_a_partial_withdrawal(self):
+        fixture = self.fixture()
+        dispatch = fixture.dispatch
+        stale = fixture.known | {'type': 'page', 'space': {'id': '1', 'key': 'KB'}}
+
+        def stale_index(name, args, request_id):
+            if name.endswith('ADD_CONTENT_LABEL'):
+                return '{"error":{"code":"UPSTREAM_ERROR"}}'
+            if name.endswith('CQL_SEARCH') and 'storage' in args['expand']:
+                return reply({'results': [{'content': stale}], 'start': 0, 'size': 1, 'totalSize': 1,
+                              '_links': fixture.origin})
+            return dispatch(name, args, request_id)
+
+        fixture.dispatch = stale_index
+        with self.assertRaisesRegex(ObservationError, 'publication_unconfirmed'):
+            fixture.publish(replace(fixture.finding, outdated=True))
+        self.assertIn('cb-state-1-assumed', fixture.labels)
+        self.assertEqual(self.query(fixture).state.value, 'verified_empty')
+        self.assertEqual(self.calls, [])
+
+    def test_stale_withdrawal_hint_does_not_hide_authoritatively_reconfirmed_page(self):
+        fixture = self.fixture()
+        fixture.publish(replace(fixture.finding, outdated=True))
+        stale = fixture.known | {'type': 'page', 'space': {'id': '1', 'key': 'KB'}}
+        fixture.publish(replace(fixture.finding, reconfirmed=True))
+        dispatch = fixture.dispatch
+
+        def stale_index(name, args, request_id):
+            if name.endswith('CQL_SEARCH'):
+                return reply({'results': [{'content': stale}], 'start': 0, 'size': 1, 'totalSize': 1,
+                              '_links': fixture.origin})
+            return dispatch(name, args, request_id)
+
+        fixture.dispatch = stale_index
+        fixture.calls.clear()
+        self.assertEqual(self.query(fixture).state.value, 'hits')
+        self.assertIn('GET_LABELS_FOR_PAGE', [op for op, _ in fixture.calls])
+
+    def test_oversized_and_malformed_global_state_hide_page_before_ranking(self):
+        for label in ('cb-state-1000000000-assumed', 'cb-state-01-outdated', 'cb-state-3-unknown'):
+            with self.subTest(label=label):
+                fixture = self.fixture()
+                fixture.labels.add(label)
+                self.assertEqual(self.query(fixture).state.value, 'verified_empty')
         self.assertEqual(self.calls, [])
 
     def test_highest_number_controls_visibility_before_ranking(self):
@@ -85,23 +136,49 @@ class SearchV2Tests(unittest.TestCase):
         self.assertEqual(self.query(fixture).state.value, 'verified_empty')
         self.assertEqual(len(self.calls), 1)
 
-    def test_search_expansion_avoids_page_and_label_reads(self):
+    def test_stale_label_expansion_cannot_expose_withdrawal(self):
         fixture = self.fixture()
         dispatch = fixture.dispatch
+        stale_labels = [{'prefix': 'global', 'name': label} for label in fixture.labels]
+        fixture.labels.add('cb-state-2-outdated')
+        limit = 50
 
         def expanded(name, args, request_id):
             if name.endswith('CQL_SEARCH'):
                 self.assertEqual(args['expand'], 'content.space,content.metadata.labels,content.body.storage')
-                labels = [{'prefix': 'global', 'name': label} for label in fixture.labels]
                 content = fixture.known | {'type': 'page', 'space': {'id': '1', 'key': 'KB'},
-                                           'metadata': {'labels': {'results': labels, 'size': len(labels), 'start': 0}}}
+                                           'metadata': {'labels': {'results': stale_labels, 'start': 0,
+                                                                   'size': len(stale_labels), 'limit': limit}}}
                 return reply({'results': [{'content': content}], 'start': 0, 'size': 1, 'totalSize': 1,
                               '_links': {'base': SITE}})
-            if name.endswith(('GET_PAGE_BY_ID', 'GET_LABELS_FOR_PAGE')):
-                raise AssertionError('expanded hit does not need hydration')
             return dispatch(name, args, request_id)
 
         fixture.dispatch = expanded
+        for limit in (50, len(stale_labels)):
+            with self.subTest(limit=limit):
+                fixture.calls.clear()
+                self.assertEqual(self.query(fixture).state.value, 'verified_empty')
+                self.assertIn('GET_LABELS_FOR_PAGE', [op for op, _ in fixture.calls])
+        self.assertEqual(self.calls, [])
+
+    def test_full_expansion_without_next_or_total_is_not_complete(self):
+        label = {'prefix': 'global', 'name': 'cb-state-1-assumed'}
+        data = {'results': [label], 'start': 0, 'size': 1, 'limit': 1}
+        self.assertIsNone(expanded_labels({'metadata': {'labels': data}}))
+
+    def test_foreign_state_prefixes_do_not_change_global_evidence(self):
+        fixture = self.fixture()
+        dispatch = fixture.dispatch
+
+        def foreign_labels(name, args, request_id):
+            if name.endswith('GET_LABELS_FOR_PAGE'):
+                rows = [{'prefix': 'global', 'name': 'cb-state-1-assumed'},
+                        {'prefix': 'personal', 'name': 'cb-state-1000000000-outdated'},
+                        {'prefix': 'team', 'name': 'cb-state-not-a-number-outdated'}]
+                return reply({'results': rows, '_links': fixture.origin})
+            return dispatch(name, args, request_id)
+
+        fixture.dispatch = foreign_labels
         self.assertEqual(self.query(fixture).state.value, 'hits')
 
     def test_search_errors_are_not_empty_results(self):
@@ -159,6 +236,26 @@ class SearchV2Tests(unittest.TestCase):
         fixture.known.pop('body')
         self.assertEqual(self.query(fixture).reason, 'confluence_invalid_response')
         self.assertEqual(self.calls, [])
+
+    def test_candidate_pool_cancels_pending_reads_on_error_or_deadline(self):
+        fixture = self.fixture()
+        adapter = ConnectorSearch(fixture.config, fixture.scope, Mock(), Mock())
+        destination = Mock()
+        rows = [{'content': {'id': '12'}}, {'content': {'id': '13'}}]
+        for first_error, expected in ((SetupError('fixture'), SetupError), (None, SearchFailure)):
+            with self.subTest(first_error=first_error):
+                first, queued = Future(), Future()
+                if first_error is not None:
+                    first.set_exception(first_error)
+                pool = Mock()
+                pool.__enter__ = Mock(return_value=pool)
+                pool.__exit__ = Mock(return_value=False)
+                pool.submit.side_effect = [first, queued, queued, queued]
+                pool.shutdown.side_effect = lambda **kw: queued.cancel() if kw.get('cancel_futures') else None
+                with patch('central_brain.search_v2.ThreadPoolExecutor', return_value=pool):
+                    with self.assertRaisesRegex(expected, 'fixture' if first_error else 'timeout'):
+                        adapter._candidates(destination, rows, time.monotonic() + .1)
+                self.assertTrue(queued.cancelled())
 
     def test_partial_reconfirmation_and_equal_number_collision_are_hidden(self):
         fixture = self.fixture()

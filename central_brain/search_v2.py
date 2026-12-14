@@ -39,7 +39,9 @@ def expanded_labels(page):
     if data is None:
         return None
     rows = records(obj(data))
+    limit = data.get('limit')
     if (data.get('start') != 0 or data.get('size') != len(rows)
+            or (limit is not None and (type(limit) is not int or len(rows) >= limit))
             or data.get('totalSize', len(rows)) != len(rows) or obj(data.get('_links', {})).get('next') is not None):
         return None  # Never treat a partial expansion as the full state history.
     return label_pairs(rows)
@@ -83,28 +85,41 @@ class ConnectorSearch(BoundSearch):
                 raise SetupError('CQL returned duplicate page IDs')
             pages[page_id] = row
 
-        with ThreadPoolExecutor(max_workers=READ_WORKERS) as pool:
+        pool = ThreadPoolExecutor(max_workers=READ_WORKERS)
+        try:
             def fetch(read, page_id):
                 return pool.submit(copy_context().run, _read_before, deadline, read, page_id)
 
             pending = []
             for page_id, row in pages.items():
                 page = row['content']
-                labels = expanded_labels(page)
-                page_read = None if isinstance(_storage_value(page), str) else fetch(destination.page, page_id)
-                label_read = fetch(destination.labels, page_id) if labels is None else None
-                pending.append((page_id, row, labels, page_read, label_read))
+                # CQL may lag body updates and label-only writes independently. Use its
+                # state only to defer label I/O, never to admit or reject a candidate.
+                hints = global_labels(expanded_labels(page) or ())
+                indexed_content = managed_content(page) if isinstance(_storage_value(page), str) else None
+                maybe_hidden = not current_evidence(page, hints, indexed_content)[0]
+                page_read = fetch(destination.page, page_id)
+                label_read = None if maybe_hidden else fetch(destination.labels, page_id)
+                pending.append((page_id, row, page_read, label_read))
 
             result = []
-            for page_id, row, labels, page_read, label_read in pending:
-                page = row['content'] if page_read is None else page_read.result(timeout=remaining(deadline))
+            for page_id, row, page_read, label_read in pending:
+                page = page_read.result(timeout=remaining(deadline))
                 if not isinstance(_storage_value(page), str):
                     raise SetupError('Search page storage body is unavailable')
-                if label_read is not None:
-                    labels = label_read.result(timeout=remaining(deadline))
+                if label_read is None:
+                    if not current_evidence(page, set(), managed_content(page))[0]:
+                        continue  # Current storage alone excludes this page, even after reconfirmation labels.
+                    label_read = fetch(destination.labels, page_id)
+                labels = label_read.result(timeout=remaining(deadline))
                 candidate = self._candidate(page_id, page, global_labels(labels), row)
                 if candidate is not None:
                     result.append(candidate)
+        except TimeoutError:
+            raise SearchFailure('timeout') from None
+        finally:
+            # Cancel queued calls immediately; drain running reads under BoundSearch's busy guard.
+            pool.shutdown(cancel_futures=True)
         return result
 
     def _candidate(self, page_id, page, labels, row):
