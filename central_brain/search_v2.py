@@ -102,7 +102,7 @@ class ConnectorSearch(BoundSearch):
                 label_read = None if maybe_hidden else fetch(destination.labels, page_id)
                 pending.append((page_id, row, page_read, label_read))
 
-            result = []
+            hydrated = []
             for page_id, row, page_read, label_read in pending:
                 page = page_read.result(timeout=remaining(deadline))
                 if not isinstance(_storage_value(page), str):
@@ -111,6 +111,11 @@ class ConnectorSearch(BoundSearch):
                     if not current_evidence(page, set(), managed_content(page))[0]:
                         continue  # Current storage alone excludes this page, even after reconfirmation labels.
                     label_read = fetch(destination.labels, page_id)
+                hydrated.append((page_id, row, page, label_read))
+
+            # Enqueue all eligible deferred reads before joining label futures, in CQL order.
+            result = []
+            for page_id, row, page, label_read in hydrated:
                 labels = label_read.result(timeout=remaining(deadline))
                 candidate = self._candidate(page_id, page, global_labels(labels), row)
                 if candidate is not None:

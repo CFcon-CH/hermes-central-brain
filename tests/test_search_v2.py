@@ -4,6 +4,7 @@ import unittest
 from concurrent.futures import Future
 from dataclasses import replace
 from threading import Barrier, Event, Lock
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from central_brain.contracts import Candidate
@@ -230,6 +231,33 @@ class SearchV2Tests(unittest.TestCase):
         self.assertEqual([candidate.page_id for candidate in result.hits], list(ids))
         self.assertCountEqual(reads, ['GET_PAGE_BY_ID', 'GET_LABELS_FOR_PAGE'] * 3)
 
+    def test_deferred_label_reads_fill_pool_and_skip_currently_withdrawn_body(self):
+        fixture = self.fixture()
+        adapter = ConnectorSearch(fixture.config, fixture.scope, Mock(), Mock())
+        labels_hint = {'start': 0, 'size': 1, 'limit': 50,
+                       'results': [{'prefix': 'global', 'name': 'cb-state-1-outdated'}]}
+        ids = ('15', '13', '16', '12', '14')
+        rows = [{'content': {'id': page_id, 'metadata': {'labels': labels_hint}}} for page_id in ids]
+        hidden = {'storage': dict(fixture.known['body']['storage'])}
+        hidden['storage']['value'] = hidden['storage']['value'].replace('Evidence state: assumed', 'Evidence state: outdated')
+        wave = Barrier(4)
+        reads = []
+        lock = Lock()
+
+        def page(page_id):
+            return fixture.known | {'body': hidden} if page_id == '13' else fixture.known
+
+        def labels(page_id):
+            self.assertNotEqual(page_id, '13')
+            with lock:
+                reads.append(page_id)
+            wave.wait(timeout=2)
+            return {('global', 'cb-state-1-outdated')} if page_id == '16' else set()
+
+        candidates = adapter._candidates(SimpleNamespace(page=page, labels=labels), rows, time.monotonic() + 3)
+        self.assertCountEqual(reads, ('15', '16', '12', '14'))
+        self.assertEqual([candidate.page_id for candidate in candidates], ['15', '12', '14'])
+
     def test_missing_storage_body_after_hydration_is_not_ranked(self):
         fixture = self.fixture()
         assert fixture.known is not None
@@ -282,6 +310,36 @@ class SearchV2Tests(unittest.TestCase):
         fixture.labels.add('cb-state-3-outdated')
         self.assertEqual(self.query(fixture).state.value, 'verified_empty')
         self.assertEqual(len(self.calls), 1)
+
+    def test_replaying_historical_reconfirmation_cannot_undo_new_body_withdrawal(self):
+        for outcome in ('complete', 'body_only', 'legacy'):
+            with self.subTest(outcome=outcome):
+                fixture = self.fixture()
+                fixture.publish(replace(fixture.finding, outdated=True))
+                dispatch = fixture.dispatch
+
+                def fail_labels(name, args, request_id):
+                    if name.endswith('ADD_CONTENT_LABEL'):
+                        return '{"error":{"code":"UPSTREAM_ERROR"}}'
+                    return dispatch(name, args, request_id)
+
+                reconfirmation = replace(fixture.finding, reconfirmed=True)
+                if outcome == 'body_only':
+                    fixture.dispatch = fail_labels
+                    with self.assertRaisesRegex(ObservationError, 'publication_unconfirmed'):
+                        fixture.publish(reconfirmation, key='b' * 64)
+                    fixture.dispatch = dispatch
+                else:
+                    fixture.publish(reconfirmation, key='b' * 64)
+                if outcome == 'legacy':
+                    fixture.remove_reconfirmation_key('b' * 64)
+                fixture.publish(replace(fixture.finding, outdated=True), key='c' * 64)
+                fixture.calls.clear()
+                with self.assertRaisesRegex(ObservationError, 'publication_labels_unconfirmed'):
+                    fixture.publish(reconfirmation, key='b' * 64)
+                self.assertFalse({'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & {op for op, _ in fixture.calls})
+                self.assertEqual(self.query(fixture).state.value, 'verified_empty')
+                self.assertEqual(self.calls, [])
 
     def test_numbered_state_overrides_legacy_labels_on_non_managed_page(self):
         fixture = self.fixture()

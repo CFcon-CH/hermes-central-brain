@@ -18,7 +18,9 @@ STATE_PREFIX = 'cb-state-'
 MAX_STATE_NUMBER = 999_999_999
 RECONFIRMATION = 'Reconfirmed withdrawal sequence: '
 _STATE_LABEL = re.compile(STATE_PREFIX + r'([1-9][0-9]{0,8})-(assumed|confirmed|outdated)')
-_WITHDRAWAL = re.compile(RECONFIRMATION + r'(0|[1-9][0-9]{0,8})')
+_WITHDRAWAL = re.compile(
+    RECONFIRMATION + r'(0|[1-9][0-9]{0,8}) for event ([0-9a-f]{64}) at version ([1-9][0-9]{0,18})'
+)
 
 
 def latest_state(labels):
@@ -85,6 +87,13 @@ def storage(lines):
     return {'representation': 'storage', 'value': ''.join('<p>' + escape(line) + '</p>' for line in lines)}
 
 
+def page_version(page):
+    version = obj(page.get('version')).get('number')
+    if type(version) is not int or version < 1:
+        raise ObservationError('invalid_page_version')
+    return version
+
+
 class Publisher:
     def __init__(self, config, scope, client, *, reserve):
         self.config, self.scope, self.client, self.reserve = config, scope, client, reserve
@@ -113,6 +122,7 @@ class _Publication:
         self.title = observation_title(finding.observation)
         self.state = OUTDATED if finding.outdated else 'reconfirmed' if finding.reconfirmed else finding.evidence
         self.observed_state_number = 0
+        self.reconfirmation_version: int | None = None
 
     def write(self, operation, **args):
         remaining(self.deadline)
@@ -149,7 +159,8 @@ class _Publication:
         page = destination.page(page_id)
         if numeric_id(page.get('parentId')) != self.parent or page.get('title') != self.title:
             raise ObservationError('publication_readback_mismatch')
-        if managed_content(page) != lines:
+        if (managed_content(page) != lines
+                or (self.reconfirmation_version is not None and page_version(page) != self.reconfirmation_version)):
             raise ObservationError('publication_readback_mismatch')
         self._add_labels(destination, page_id, page)
         return PublicationReceipt(self.owner.scope, page_id,
@@ -166,26 +177,26 @@ class _Publication:
         if withdrawn and self.state not in (OUTDATED, 'reconfirmed'):
             raise ObservationError('reconfirmation_requires_current_evidence')
         self.title = page['title']  # Preserve the stable title, page ID, and existing links to the page.
-        duplicate = previous[:3] == lines[:3]
-        if self.state == 'reconfirmed':
-            if duplicate:
-                marker = _WITHDRAWAL.fullmatch(''.join(previous[6:7]))
-                if marker is None:
-                    raise ObservationError('publication_labels_unconfirmed')
-                self.observed_state_number = int(marker[1])
-                self._check_reconfirmation(number, state)
-            else:
-                if state != OUTDATED:
-                    raise ObservationError('reconfirmation_requires_outdated_label')
-                self.observed_state_number = number
-                lines = (*lines[:6], RECONFIRMATION + str(number), *lines[6:])
-        if duplicate:
+        if self.state != 'reconfirmed' and previous[:3] == lines[:3]:
             return True, previous
         if self.finding.replace_page_id is None and previous[1] != lines[1]:
             raise ObservationError('title_conflict')
-        version = obj(page.get('version')).get('number')
-        if type(version) is not int or version < 1:
-            raise ObservationError('invalid_page_version')
+        version = page_version(page)
+        if self.state == 'reconfirmed':
+            binding = self._event_binding(previous, lines[4])
+            if binding is not None:
+                self.observed_state_number, self.reconfirmation_version = binding
+                if version != self.reconfirmation_version:
+                    raise ObservationError('publication_labels_unconfirmed')
+                self._check_reconfirmation(number, state)
+                return True, previous
+            if state != OUTDATED:
+                raise ObservationError('reconfirmation_requires_outdated_label')
+            self._require_new_event(destination, page_id, version, lines[4])
+            self.observed_state_number = number
+            self.reconfirmation_version = version + 1
+            marker = f'{RECONFIRMATION}{number} for event {self.key} at version {self.reconfirmation_version}'
+            lines = (*lines[:6], marker, *lines[6:])
         try:
             self.write('UPDATE_PAGE', id=page_id, title=self.title, spaceId=self.target.space_id,
                        body=storage(lines), version={'number': version + 1})
@@ -196,6 +207,26 @@ class _Publication:
             if managed_content(destination.page(page_id)) != lines:
                 raise ObservationError('update_reconciliation_required') from None
         return False, lines
+
+    def _event_binding(self, content, source):
+        if content[2] != 'Evidence state: reconfirmed':
+            return None
+        marker = _WITHDRAWAL.fullmatch(''.join(content[6:7]))
+        if marker is not None:
+            return (int(marker[1]), int(marker[3])) if marker[2] == self.key else None
+        if content[4] == source:
+            # Pre-key revisions never prove that this same turn can repair a label.
+            raise ObservationError('publication_labels_unconfirmed')
+        return None
+
+    def _require_new_event(self, destination, page_id, version, source):
+        # The managed body can change again even when a label write failed. Confluence's
+        # version history retains the first binding without growing every new body.
+        for number in range(version - 1, 0, -1):
+            remaining(self.deadline)
+            before = managed_content(destination.page(page_id, version=number))
+            if before is None or self._event_binding(before, source) is not None:
+                raise ObservationError('publication_labels_unconfirmed')
 
     @staticmethod
     def _check_sequence(number, *, advance):

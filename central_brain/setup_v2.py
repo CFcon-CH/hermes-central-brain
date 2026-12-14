@@ -114,11 +114,17 @@ class Destination:
         if info['id'] != target.space_id or info['key'] != target.space_key:
             raise SetupError('Confluence space binding mismatch')
 
-    def page(self, page_id):
-        page = self.read('GET_PAGE_BY_ID', id=numeric_id(page_id))
+    def page(self, page_id, *, version=None):
+        selector = {} if version is None else {'version': version}
+        page = self.read('GET_PAGE_BY_ID', id=numeric_id(page_id), **selector)
+        status = 'current' if version is None else 'historical'
         if (numeric_id(page.get('id')) != page_id or numeric_id(page.get('spaceId')) != self.target.space_id
-                or page.get('status') != 'current'):
-            raise SetupError('Target is not a current page in the selected space')
+                or page.get('status') != status):
+            raise SetupError(f'Target is not a {status} page in the selected space')
+        if version is not None:
+            number = obj(page.get('version')).get('number')
+            if type(number) is not int or number != version:
+                raise SetupError('Unexpected historical page version')
         return page
 
     def node(self, name, page_id):

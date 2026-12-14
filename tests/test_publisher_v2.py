@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import time
 import unittest
+from copy import deepcopy
 from dataclasses import replace
 from unittest.mock import patch
 
@@ -22,6 +23,7 @@ class PublisherV2Tests(unittest.TestCase):
         self.scope = Scope.bind(Path.cwd(), self.config.target)
         self.calls = []
         self.known: dict | None = None
+        self.history = {}
         self.labels = {'operator-added'}
         self.finding = Finding('A durable observation for this test.', 'assumed', 'Operations', 'session',
                                '00000000-0000-4000-8000-000000000001', '2026-01-01T00:00:00Z', 'write/two')
@@ -37,11 +39,16 @@ class PublisherV2Tests(unittest.TestCase):
         if op == 'GET_PAGE_BY_ID':
             if args['id'] == '11':
                 return reply({'id': '11', 'spaceId': '1', 'status': 'current', 'title': 'Operations', '_links': self.origin})
+            if 'version' in args:
+                return reply(self.history[args['version']] | {'status': 'historical'})
             return reply(self.known)
         if op == 'CQL_SEARCH':
             rows = [] if self.known is None else [{'content': self.known | {'type': 'page', 'space': {'id': '1', 'key': 'KB'}}}]
             return reply({'results': rows, 'size': len(rows), 'start': 0, 'totalSize': len(rows), '_links': self.origin})
         if op in ('CREATE_PAGE', 'UPDATE_PAGE'):
+            if op == 'UPDATE_PAGE':
+                assert self.known is not None
+                self.history[self.known['version']['number']] = deepcopy(self.known)
             body = args['body']['storage'] if op == 'CREATE_PAGE' else args['body']
             self.known = {'id': '12', 'spaceId': '1', 'parentId': '11', 'status': 'current', 'title': args['title'],
                           'body': {'storage': body}, 'version': args.get('version', {'number': 1}), '_links': self.origin}
@@ -275,6 +282,75 @@ class PublisherV2Tests(unittest.TestCase):
             self.publish(replace(self.finding, reconfirmed=True))
         self.assertFalse({'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & {op for op, _ in self.calls})
         self.assertNotIn('cb-state-4-confirmed', self.labels)
+
+    def test_fresh_event_can_reconfirm_identical_text_after_label_only_withdrawal(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self.setUp()
+                self.publish()
+                self.publish(replace(self.finding, outdated=True))
+                reconfirmation = replace(self.finding, reconfirmed=True)
+                self.publish(reconfirmation, key='b' * 64)
+                if legacy:
+                    self.remove_reconfirmation_key('b' * 64)
+                self.labels.add('cb-state-4-outdated')
+                fresh = replace(reconfirmation, turn_id='00000000-0000-4000-8000-000000000002')
+                self.assertFalse(self.publish(fresh, key='c' * 64).duplicate)
+                self.assertIn('cb-state-5-confirmed', self.labels)
+
+    def remove_reconfirmation_key(self, key):
+        assert self.known is not None
+        revision = self.known['version']['number']
+        body = self.known['body']['storage']
+        old = body['value']
+        body['value'] = old.replace(f' for event {key} at version {revision}', '')
+        self.assertNotEqual(body['value'], old)
+
+    def test_reconfirmation_cannot_repair_a_reinstated_old_body_at_a_new_version(self):
+        self.publish()
+        self.publish(replace(self.finding, outdated=True))
+        reconfirmation = replace(self.finding, reconfirmed=True)
+        self.publish(reconfirmation, key='b' * 64)
+        assert self.known is not None
+        self.known['version'] = {'number': 4}
+        self.calls.clear()
+        with self.assertRaisesRegex(ObservationError, 'publication_labels_unconfirmed'):
+            self.publish(reconfirmation, key='b' * 64)
+        self.assertFalse({'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & {op for op, _ in self.calls})
+
+    def test_reconfirmation_fails_closed_when_historical_body_or_version_is_unproven(self):
+        self.publish()
+        self.publish(replace(self.finding, outdated=True))
+        historical = self.history[1]
+        for update, diagnostic in (
+            ({'version': {'number': 9}}, 'publication_unconfirmed'),
+            ({'version': {'number': True}}, 'publication_unconfirmed'),
+            ({'body': {'storage': {'value': '<p>Unmanaged</p>'}}}, 'publication_labels_unconfirmed'),
+        ):
+            with self.subTest(update=update):
+                self.history[1] = historical | update
+                self.calls.clear()
+                with self.assertRaisesRegex(ObservationError, f'^{diagnostic}$'):
+                    self.publish(replace(self.finding, reconfirmed=True))
+                self.assertFalse({'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & {op for op, _ in self.calls})
+
+    def test_reconfirmation_requires_readback_at_its_bound_revision(self):
+        self.publish()
+        self.publish(replace(self.finding, outdated=True))
+        dispatch = self.dispatch
+
+        def superseded(name, args, request_id):
+            result = dispatch(name, args, request_id)
+            if name.endswith('UPDATE_PAGE'):
+                assert self.known is not None
+                self.known['version'] = {'number': args['version']['number'] + 1}
+            return result
+
+        self.dispatch = superseded
+        self.calls.clear()
+        with self.assertRaisesRegex(ObservationError, 'publication_readback_mismatch'):
+            self.publish(replace(self.finding, reconfirmed=True))
+        self.assertNotIn('ADD_CONTENT_LABEL', [op for op, _ in self.calls])
 
     def test_ordinary_confirmation_does_not_overtake_withdrawal_during_body_write(self):
         self.publish()
