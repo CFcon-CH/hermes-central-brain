@@ -1,43 +1,85 @@
-# Central Brain · Desktop setup
+# Central Brain · Desktop setup v2
 
-Design for issue #3, not a shipped API. Reference: `claude/central-brain-b2` at `16f5e796f39f6be923f8e83f51bdc941a3816f69` (README Installation and setup, wizard, onboarding, contracts); Hermes v1.0.3 Desktop Plugin SDK at `0d1146454c1f98757ec420f14ab480c29dc8367e`. All illustrated values and outcomes are examples. No live connection is implied.
+Design for issue #3, not a shipped interface. The hosted Hermes Confluence connection replaces direct site and sign-in setup. Central Brain never asks for credentials. The [first screen](01-connected-light.png) reports connection status; only [Check](06-verified-light.png) establishes read access. Only [Apply](07-review-light.png) saves settings. All examples are synthetic.
 
 ## Placement and navigation
 
-Unified package `central-brain`: `desktop/plugin.js` registers one `ctx.registerSettingsPage({id:'settings', title:'Central Brain', icon:'plug', render})`. Settings → Plugins owns the rail and breadcrumb; the plugin owns the flow below. Do not duplicate chrome or expose later steps by deep link. The desktop and Python halves must both be enabled. On an absent route or unsupported host, disable setup and offer `hermes memory setup central-brain` in the same profile. Keep the terminal wizard. Factor its choice checks and persistence into shared Python services used by both interfaces, including `verify`, `ModelTarget`, `FeatureFlags` and `ConfigV1`; never implement an independent JS policy or write profile files from the renderer.
+Register Central Brain with `ctx.registerSettingsPage` in the unified desktop plugin. Settings > Plugins owns the rail and breadcrumb. Use SDK rows, switches, selects, inputs, status text and buttons with inherited skin and focus styles. The mockups show a 780 px content column at 1120 × 860. At narrow widths stack controls, wrap values, use “Step n of m · title” and keep the footer reachable by scrolling. Announce progress and errors, associate messages with fields, focus the new heading or first invalid field and respect reduced motion. A checkmark means step complete, not saved.
 
-The PNGs are static component mockups at 1120 × 860. Use host `@hermes/plugin-sdk` primitives: `ListRow`, `ToggleRow` / `Switch`, `SegmentedControl`, `Input`, `Button`, `Separator`, `Codicon`, `GlyphSpinner`, `ScrollArea`, `ConfirmDialog`. Inherit the skin; Portal examples use the pinned raw, color and shape tokens, Portal theme foreground/background, Oswald display, Mona Sans body and host mono for IDs. Use semantic text, stroke, field, brand, danger and status roles, not fixed colors. Keep one 780px maximum content column. Stack paired fields on narrow panes, wrap IDs, replace the progress strip with “Step n of m · title” and keep actions reachable below scrollable content. Respect host zoom, keyboard focus rings and reduced motion. Announce the current step, switch state and check status in text. Link inline errors to inputs; focus the first invalid field or new heading. Never rely on color alone.
+Both plugin halves must be enabled. If the desktop surface is unavailable, offer `hermes memory setup central-brain` for the same profile. Both clients use one Python service for discovery, validation, verification and persistence. Neither can bypass a missing connection. Before building, verify read-only connector dispatch outside an agent turn in both the desktop backend and a background hook. Stop if either cannot perform a space-scoped search. These screens do not assert that support has been verified.
 
-## Screen inventory and validation
+## Flow and validation
 
-Each stem below has `-light.png` and `-dark.png`. The main example follows **Auto-Write only** with model search. The two-off and TWG views are alternatives. Show all steps until Automation is confirmed. If writing is off on Continue, omit Nodes and renumber the remaining steps. A completed step means its inputs passed, not that anything has been saved.
+1. **Connection.** Ask Hermes for the active hosted Confluence connection. Only Connected enables Continue. Distinguish a missing connection from unavailable status. In either case point to **Settings > Connections**; offer Open Connections when host navigation supports it and Refresh on return. Never select an arbitrary connection. If the binding changes or disappears later, return here, clear the target and mappings, and invalidate the check.
+2. **Space.** Load accessible current spaces through that connection. Display a searchable list, no default; distinguish duplicate titles with a stable space ID. Keep the selected ID and connection binding, never infer a match from title alone. Handle loading, empty, failure and retry separately. Reject incomplete or inconsistent pagination. A change of space clears all mappings. A missing or changed selection at Check requires reselection.
+3. **Automation.** Both switches start off on every setup, including reconfiguration. Preserve deliberate choices on Back. Auto-Recall adds short source-linked context on relevant primary turns. Auto-Write independently searches for related facts and sends a sanitized brief and limited context to the authorized writer. Once applied, enabled actions run automatically in the background without a prompt per turn. Both off is valid. Disabling writing clears the draft writer and mappings; after Continue omit Nodes and renumber Check and Review. Do not change live settings while editing.
+4. **Recall model.** Use connector search with model ranking, not a second sign-in or a silent transport fallback. Require an explicit ranking provider and model if either switch is on, including writing alone. Require a separate writer target when writing is on. With both off show neither input pair and clear unused targets. Trim both fields; reject incomplete pairs. Provider must fully match `[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}` excluding `auto` and `default` ignoring case. Model must fully match `[a-zA-Z0-9][a-zA-Z0-9_.:/@-]{0,255}` without `://`. Hermes must authorize model overrides at runtime.
+5. **Nodes.** For Auto-Write, map at least one destination from the shared ordered node list. Expand additional rows with Show more nodes. Omit blanks, reject unknown destinations and keep trimmed IDs as strings matching `[1-9][0-9]{0,31}`. Check each current parent and its ancestry against the expected node hierarchy (trimmed case-insensitive titles), selected space and non-homepage requirement. Highlight the failing row, expanding it if necessary. Never fall back to the space root.
+6. **Check.** Run a read-only probe through the bound connection. Revalidate the draft, confirm connection and current space identity, perform a bounded space-scoped CQL search, then read mapped parents if applicable. A well-formed empty search can pass. Never invoke a model, create a test page or mutate labels. Fail closed on missing access, timeouts, throttling, invalid or incomplete results. Stop at the first failure, mark remaining rows Not run and block Review. Return to the responsible field for corrections; for transient failures respect retry delays and rerun from the beginning. Show safe messages, never upstream bodies. Success proves neither write permissions nor model access.
+7. **Review / Apply.** Show only the checked snapshot: connection status, unambiguous space, both switches, provider/model pairs and mapped parents, with None for absent values. Explain the limits of Check. Only explicit Apply (terminal: `APPLY`) selects Central Brain as external memory and saves this profile’s v2 settings. No default Enter submission. Lock navigation while applying. A rejection preserves previous settings and requires a new check. An unknown result requires status reconciliation, not another save. Only confirmed success shows Saved; restart any running gateway and start a new session. Done exits.
 
-1. **`01-space`, `01-invalid-url`, `01-ambiguous`** — Site URL, Key (initial) / Exact name, required selector with no default. Trim and lowercase site, remove one trailing slash then optional `/wiki`. Require HTTPS, one 1–63 character ASCII alphanumeric/hyphen tenant label with alphanumeric ends and the literal `.atlassian.net` suffix. Reject credentials, ports, other paths, query or fragment. Selector: printable, ≤255 characters before trimming, nonblank after trim. Key matches exactly, name by full case-folded equality. No fuzzy or first-result choice. Ambiguity discovered during Check returns here. **Use space key** clears the selector and focuses Key. No match: check key and reader access.
-2. **`02-automation`, `02-write-only`** — Auto-Recall and Auto-Write are independent booleans, initially false even on reconfiguration. Only a deliberate switch action opts in, equivalent to the respective CLI phrases. Allow all four combinations. Recall searches on relevant primary turns and adds short source-linked context. Writing searches for related pages independently, sends a sanitized marked brief and limited related metadata to the authorized writer and publishes new observations under mapped nodes only. Turning writing off clears draft mappings and publisher credentials, not previously stored secrets.
-3. **`03-models`, `03-twg`** — Search backend `model` (initial) or `twg`, never silently substitute. Separate ranker and writer provider/model pairs, blank pair = none, partial pair invalid. Ranker required for model search when **either** switch is on. Writer required for Auto-Write on either backend. Trim; provider full match `[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}` excluding `auto` and `default` case-insensitively; model full match `[a-zA-Z0-9][a-zA-Z0-9_.:/@-]{0,255}` without `://`. No inherited model or provider secrets. Explain Hermes override authorization. TWG needs a separate Atlassian CLI login checked at runtime; the reader remains mandatory.
-4. **`04-nodes`** — Auto-Write only. Fixed ordered keys `Atlassian`, `Development/General`, `Development/DC Apps`, `Development/Forge Apps`, `Kherep`, `Operations`. Trim; omit blanks. Require ≥1 mapping. IDs are decimal strings matching `[1-9][0-9]{0,31}`; never convert to JS numbers. Reject unknown keys. For both accounts verify current pages, same space ID, not the homepage, trimmed case-folded titles matching each path segment up the parent chain. Highlight the failing row. Never fall back to root.
-5. **`05-accounts`** — Reader required. Publisher only and always when Auto-Write is on. Each role needs email and scoped API token, both nonempty printable ASCII without spaces; exactly one `@`, nonempty sides and no colon in email. Tokens must differ; separate accounts recommended, not required. Continue disabled until required inputs exist. For an existing complete secret pair offer “Use stored credentials” or “Replace both” with empty inputs, never prefill. Reader needs View, space/page/current-user reads, label reads for recall and CQL access for model search. Publisher needs View, Add Pages, identity/space/page reads, page write and label read/write.
-6. **`06-check`, `06-401`, `06-403`, `06-failed`, `06-verified`** — Ready → Checking… → passed or stopped. Show only applicable rows. A failed row stops subsequent checks (Not run); no review or apply. 401: replace affected credentials. 403: verify scopes and space/page permissions. 404: correct target/access; 429: wait before manual retry. Timeout, network, malformed, oversized, inconsistent or incomplete data: stop; retry from scratch. Missing or ambiguous space routes to step 1; node errors to step 4. Do not show upstream bodies. On success explicitly distinguish observed space permission from untested write scope, creation and model authorization.
-7. **`07-review`, `07-saved`** — Render only the verified snapshot: canonical site and cloud UUID, space key/ID, node → ID pairs, reader/publisher account IDs, backend, both provider/model pairs, both opt-ins, and limitations. Show “None” for absent roles and mappings. **Apply** is the only commit, equivalent to CLI `APPLY`. No default Enter submission, autosave or implicit enablement. While saving lock navigation and show “Applying…”. Only confirmed success changes Unsaved setup to Saved. Restart any running gateway and start a new session. Done leaves the flow.
+## Draft and backend contract
 
-## Proposed backend contract
+Use authenticated, profile-aware `ctx.rest` requests to the plugin’s `plugin_api.py` backend. Proposed operations below are relative to the plugin namespace. Bind state to backend, caller, profile and connection generation; return only allowlisted fields with no caching. Never accept a client-supplied profile path or verified result.
 
-`dashboard/manifest.json` declares `plugin_api.py`; its router mounts at `/api/plugins/central-brain`. All paths below are relative via authenticated, agent-aware `ctx.rest`. Bind requests to the active backend, profile and caller, never a client-supplied profile path. Responses use `no-store`. Do not confuse host authentication failure (reconnect Hermes) with a Confluence check result.
+| Operation | Result and constraints |
+|---|---|
+| `GET /setup/status` | Current revision and connection state. No automatic enablement. |
+| `GET /setup/spaces` | Bounded, paged space choices for this binding only. |
+| `POST /setup/validate` | Normalize step inputs or return field errors. No save. |
+| `POST /setup/check` | Validate complete draft and revision; return stage results and, on success only, a short-lived verification ID and summary. |
+| `POST /setup/apply` | Require explicit consent, verification ID, unchanged revision and binding, and an operation ID. Commit configuration and provider selection atomically or refuse. |
+| `GET /setup/result` | Reconcile the same operation ID without repeating the commit. Remain unconfirmed if unknown. |
+| `POST /setup/discard` | Invalidate the draft and verification without touching saved settings. |
 
-| Action | Endpoint | Contract |
+Keep one request in flight. Ignore late responses after navigation. Back preserves compatible inputs; any edit invalidates verification. Cancel with edits offers Keep editing or Discard draft. Clear drafts on exit or profile/backend switch. Expire verification after ten idle minutes and consume it on commit. Never silently activate legacy settings or switch destinations on connection loss; suspend affected background actions and expose the connection recovery step.
+
+## Brain page lifecycle
+
+- **New fact:** search within the chosen space before creating a page under a verified mapped parent. Do not duplicate a matching fact. An ambiguous match or unavailable parent stops the write.
+- **Changed fact:** update the existing page in place, preserving its ID and links. Confluence history retains the previous version. Re-read and reconcile on a version conflict rather than overwriting a concurrent change. No quarantine pages, moves to quarantine or deletes.
+- **Labels are add-only.** Add missing labels and preserve every existing one. Never remove or replace labels.
+- **Pending product confirmation — loss of evidence:** add `outdated` when evidence no longer supports the fact. Exclude it from Central Brain search and automatic recall until re-confirmed. A failed lookup alone is not evidence of withdrawal. This rule does not change Confluence’s own search.
+- **Proposed re-confirmation rule:** keep a current evidence state in the managed page content. A labelled page without an explicit newer confirmation stays hidden. On renewed evidence update that same page to confirmed, retaining `outdated` as history. On later withdrawal set the state back to outdated even if the label already exists. Filter before ranking or sending context, not by a permanent negative label query. Internal identity lookup must still find hidden pages for reconciliation. Never surface inconsistent state as current.
+
+## Screen index
+
+The main example enables both switches. The recall-only branch illustrates the shorter flow. Each row links to static design mockups, not live data.
+
+| Step | State | Mockups |
 |---|---|---|
-| Enter setup | `GET /setup/status` | Return profile revision, configured flag, per-role credential presence booleans and secret-store write capability only. No automatic opt-ins. |
-| Continue on Space, Automation, Models, Nodes | `POST /setup/validate` | Step plus relevant nonsecret draft fields. Shared wizard checks; return normalized nonsecret fields or field/error codes. No remote reads or writes. |
-| Continue on Accounts | `POST /setup/credentials` | Explicit per-role stored choice or new email/token pair in body. Validate; hold new pairs in volatile server memory only. Return opaque draft ID and presence flags only. No persistence. |
-| Check connection / Retry check | `POST /setup/check` | Draft ID plus complete nonsecret choices and revision. Revalidate all fields and run read-only `verify`. Return safe stage statuses and either field/role/error code or verified summary and single-use verification ID. No client-authored verified metadata. |
-| Apply on Review | `POST /setup/apply` | Verification ID, revision, idempotency key and explicit `apply:true`. Require unexpired unchanged checked draft, same principal/profile and current revision. Commit staged secrets, validated configuration and external-provider selection as one logical operation. Return committed revision and saved flag only. |
-| Cancel / discard / replace checked draft | `POST /setup/discard` | Invalidate draft and verification IDs and drop staged credentials. No writes to the profile. Best effort on unmount; enforce server expiry independently. |
-| Switches, segments, typing, Use space key, Back, Edit accounts, Review setup, Done | Local | No save or remote lookup. Review setup requires successful check. Back preserves nonsecret choices. Any edit invalidates verification immediately; discard stale drafts and re-stage credentials when needed. Cancel with edits asks for discard confirmation. |
-
-Check obtains tenant info unauthenticated, validates canonical nonzero cloud UUID, then uses only the wizard’s fixed Atlassian API origin with scoped credentials, GET only, no redirects. Verify known reader, current space using complete pagination (≤50 × 100, validated nonrepeating cursor), re-read ID/key and unchanged selected name, check page access. Probe CQL only for model search with either feature enabled. Verify nodes; for writing repeat identity, space, access and node checks for publisher and require create-page operation. No model calls, CLI probes or write tests. Keep shared 10-second per-request timeout and 2,000,000-byte limit.
-
-On any interaction keep one request in flight, ignore stale responses, and clear drafts on profile/backend change. Bind verification to the exact choices and credentials; expire after ten idle minutes, discard on cancellation, replacement, failure requiring re-entry or successful commit. Expiry or revision conflict requires a fresh check. On rejected Apply keep prior configuration and credentials intact; require rollback support or refuse before writing. For read-only secret stores direct users to provision externally and use stored pairs. If the reply is lost, reconcile via the same idempotency key without a second commit; never infer success from a timeout.
-
-## Secret boundary
-
-Use a password input with autofill, spellcheck, copy and reveal disabled; allow paste. No token value, suffix, length or masked stand-in after submission. Clear inputs and release transient references on submission, failure or exit. Never return tokens from **any** API, including validation errors. Allowlist response fields and error codes; suppress framework input echoes, request/response bodies, authorization headers, traces, telemetry and crash breadcrumbs. Never log tokens. No URLs, renderer persistence, query caches, `ctx.storage`, clipboard writes, config, model calls or TWG arguments for credentials. Require a trusted local or encrypted authenticated remote connection. Scope draft handles to the caller; handles cannot retrieve credentials. Only Apply may store replacements through the active Hermes secret store under `CENTRAL_BRAIN_READER_EMAIL`, `CENTRAL_BRAIN_READER_TOKEN`, `CENTRAL_BRAIN_PUBLISHER_EMAIL`, `CENTRAL_BRAIN_PUBLISHER_TOKEN`. Verified IDs are internal metadata, not secrets; keep them out of diagnostics.
+| Connection | loading | [Light](01-loading-light.png) · [Dark](01-loading-dark.png) |
+| Connection | disconnected | [Light](01-disconnected-light.png) · [Dark](01-disconnected-dark.png) |
+| Connection | unavailable | [Light](01-unavailable-light.png) · [Dark](01-unavailable-dark.png) |
+| Connection | connected | [Light](01-connected-light.png) · [Dark](01-connected-dark.png) |
+| Space | loading | [Light](02-loading-light.png) · [Dark](02-loading-dark.png) |
+| Space | empty | [Light](02-empty-light.png) · [Dark](02-empty-dark.png) |
+| Space | failed | [Light](02-failed-light.png) · [Dark](02-failed-dark.png) |
+| Space | choose | [Light](02-choose-light.png) · [Dark](02-choose-dark.png) |
+| Space | space | [Light](02-space-light.png) · [Dark](02-space-dark.png) |
+| Automation | off | [Light](03-off-light.png) · [Dark](03-off-dark.png) |
+| Recall model | off | [Light](04-off-light.png) · [Dark](04-off-dark.png) |
+| Automation | recall | [Light](03-recall-light.png) · [Dark](03-recall-dark.png) |
+| Recall model | recall | [Light](04-recall-light.png) · [Dark](04-recall-dark.png) |
+| Automation | writing | [Light](03-writing-light.png) · [Dark](03-writing-dark.png) |
+| Recall model | writing | [Light](04-writing-light.png) · [Dark](04-writing-dark.png) |
+| Automation | both | [Light](03-both-light.png) · [Dark](03-both-dark.png) |
+| Recall model | both | [Light](04-both-light.png) · [Dark](04-both-dark.png) |
+| Recall model | invalid | [Light](04-invalid-light.png) · [Dark](04-invalid-dark.png) |
+| Nodes | nodes | [Light](05-nodes-light.png) · [Dark](05-nodes-dark.png) |
+| Nodes | missing | [Light](05-missing-light.png) · [Dark](05-missing-dark.png) |
+| Nodes | invalid | [Light](05-invalid-light.png) · [Dark](05-invalid-dark.png) |
+| Check | ready | [Light](06-ready-light.png) · [Dark](06-ready-dark.png) |
+| Check | checking | [Light](06-checking-light.png) · [Dark](06-checking-dark.png) |
+| Check | failed | [Light](06-failed-light.png) · [Dark](06-failed-dark.png) |
+| Check | node failed | [Light](06-node-failed-light.png) · [Dark](06-node-failed-dark.png) |
+| Check | verified | [Light](06-verified-light.png) · [Dark](06-verified-dark.png) |
+| Check | stale | [Light](06-stale-light.png) · [Dark](06-stale-dark.png) |
+| Check | no nodes | [Light](06-no-nodes-light.png) · [Dark](06-no-nodes-dark.png) |
+| Review | recall | [Light](07-recall-light.png) · [Dark](07-recall-dark.png) |
+| Review | review | [Light](07-review-light.png) · [Dark](07-review-dark.png) |
+| Review | applying | [Light](07-applying-light.png) · [Dark](07-applying-dark.png) |
+| Review | rejected | [Light](07-rejected-light.png) · [Dark](07-rejected-dark.png) |
+| Review | unknown | [Light](07-unknown-light.png) · [Dark](07-unknown-dark.png) |
+| Review | saved | [Light](07-saved-light.png) · [Dark](07-saved-dark.png) |
+| Review | discard | [Light](07-discard-light.png) · [Dark](07-discard-dark.png) |
