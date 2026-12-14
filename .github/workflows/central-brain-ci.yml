@@ -6,9 +6,6 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
-  schedule:
-    # macOS runners are often unavailable; macOS runs nightly and on demand only.
-    - cron: '17 2 * * *'
 
 permissions:
   contents: read
@@ -21,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["windows-latest", "macos-latest"]' || '["windows-latest"]') }}
+        os: [windows-latest, macos-latest]
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       HERMES_DISABLE_LAZY_INSTALLS: '1'
