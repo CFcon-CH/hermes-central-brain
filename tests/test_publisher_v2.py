@@ -153,6 +153,40 @@ class PublisherV2Tests(unittest.TestCase):
         self.assertNotIn('UPDATE_PAGE', operations)
         self.assertEqual(operations[-1], 'GET_CURRENT_USER')
 
+    def test_withdrawal_survives_label_failure_and_retry_repairs_only_the_label(self):
+        self.publish()
+        dispatch = self.dispatch
+        withdrawal = replace(self.finding, outdated=True)
+
+        def fail_labels(name, args, request_id):
+            if name.endswith('ADD_CONTENT_LABEL'):
+                return '{"error":{"code":"CONFLICT"}}'
+            return dispatch(name, args, request_id)
+
+        self.dispatch = fail_labels
+        with self.assertRaisesRegex(ObservationError, '^publication_unconfirmed$'):
+            self.publish(withdrawal)
+        assert self.known is not None
+        withdrawn = self.known.copy()
+        content = managed_content(withdrawn)
+        assert content is not None
+        self.assertEqual(content[2], 'Evidence state: outdated')
+        self.assertNotIn('outdated', self.labels)
+
+        self.dispatch = dispatch
+        self.calls.clear()
+        with self.assertRaisesRegex(ObservationError, '^reconfirmation_requires_current_evidence$'):
+            self.publish(replace(self.finding, evidence='confirmed', revisions=('demo@' + 'a' * 40,)))
+        self.assertNotIn('UPDATE_PAGE', [op for op, _ in self.calls])
+        self.assertEqual(self.known, withdrawn)
+
+        self.assertTrue(self.publish(withdrawal).duplicate)
+        self.assertIn('outdated', self.labels)
+        self.assertEqual(self.known, withdrawn)
+        operations = [op for op, _ in self.calls]
+        self.assertNotIn('UPDATE_PAGE', operations)
+        self.assertEqual(operations.count('ADD_CONTENT_LABEL'), 1)
+
     def test_reconfirmation_must_follow_an_existing_outdated_label(self):
         self.publish()
         with self.assertRaisesRegex(ObservationError, 'reconfirmation_requires_outdated_label'):

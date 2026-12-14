@@ -131,7 +131,7 @@ class _Publication:
         previous = managed_content(page)
         if previous is None or numeric_id(page.get('parentId')) != self.parent:
             raise ObservationError('not_a_managed_fact_in_mapped_parent')
-        if previous[2] == 'Evidence state: outdated' and self.state == 'assumed':
+        if previous[2] == 'Evidence state: outdated' and self.state not in (OUTDATED, 'reconfirmed'):
             raise ObservationError('reconfirmation_requires_current_evidence')
         self.title = page['title']  # Preserve the stable title, page ID, and existing links to the page.
         if previous[:3] == lines[:3] and (self.state != 'reconfirmed' or RECONFIRMATION in previous[6:]):

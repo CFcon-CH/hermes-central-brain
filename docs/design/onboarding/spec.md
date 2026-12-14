@@ -47,6 +47,7 @@ Bind the alias selected by Hermes setup (or active-account routing when no alias
 - **Labels are add-only.** Add missing labels and preserve every existing one. Never remove or replace labels.
 - **Pending product confirmation — loss of evidence:** add `outdated` when evidence no longer supports the fact. Exclude it from Central Brain search and automatic recall until re-confirmed. A failed lookup alone is not evidence of withdrawal. This rule does not change Confluence’s own search.
 - **Proposed re-confirmation rule:** keep a current evidence state in the managed page content. A labelled page without an explicit newer confirmation stays hidden. On renewed evidence update that same page to confirmed, retaining `outdated` as history. On later withdrawal set the state back to outdated even if the label already exists. Filter before ranking or sending context, not by a permanent negative label query. Internal identity lookup must still find hidden pages for reconciliation. Never surface inconsistent state as current.
+- **Hermes v1.0.4 limitation:** the connector cannot establish the ordering of the current label application. The implementation therefore keeps labelled pages hidden until an operator verifies the renewal and clears the label in Confluence. The managed body still blocks recall if the withdrawal label was never added or is cleared before reconfirmation.
 
 ## Screen index
 
