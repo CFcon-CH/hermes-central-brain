@@ -41,16 +41,18 @@ class SearchV2Tests(unittest.TestCase):
         self.assertEqual(result.state.value, 'verified_empty')
         self.assertEqual(self.calls, [])
 
-    def test_reconfirmed_page_is_visible_without_removing_outdated_label(self):
+    def test_reapplied_outdated_label_hides_explicitly_reconfirmed_page(self):
         fixture = self.fixture()
         fixture.publish(replace(fixture.finding, outdated=True))
         fixture.publish(replace(fixture.finding, reconfirmed=True))
         self.assertIn('outdated', fixture.labels)
+        self.assertEqual(self.query(fixture).state.value, 'verified_empty')
+        self.assertEqual(self.calls, [])
+        fixture.labels.remove('outdated')  # An operator clears the withdrawal label.
         result = self.query(fixture)
         self.assertEqual([hit.page_id for hit in result.hits], ['12'])
         self.assertEqual(result.hits[0].evidence_label, 'evidence-assumed')
-        self.assertEqual(len(self.calls), 1)
-        fixture.publish(replace(fixture.finding, outdated=True))
+        fixture.labels.add('outdated')  # The connector cannot distinguish this application from the original.
         self.assertEqual(self.query(fixture).state.value, 'verified_empty')
         self.assertEqual(len(self.calls), 1)
 

@@ -2,7 +2,7 @@
 
 from .contracts import Candidate, EVIDENCE_LABELS
 from .onboarding import SetupError, numeric_id
-from .publisher_v2 import MARKER, OUTDATED, RECONFIRMATION, managed_content
+from .publisher_v2 import MARKER, OUTDATED, managed_content
 from .search import BoundSearch, SearchFailure, remaining
 from .search_model import ModelSearch, snippet, text_filter
 from .setup_v2 import Destination
@@ -12,14 +12,18 @@ POOL_LIMIT = 6
 
 
 def current_evidence(page, labels):
+    # The connector does not identify the current label application. A body
+    # reconfirmation cannot prove that it came after this instance of the label.
+    if OUTDATED in labels:
+        return False, None
     content = managed_content(page)
     if content is not None:
         state = content[2].removeprefix('Evidence state: ')
-        if state == OUTDATED or OUTDATED in labels and not (state == 'reconfirmed' and RECONFIRMATION in content[6:]):
+        if state == OUTDATED:
             return False, None
         return True, 'evidence-' + ('assumed' if state == 'reconfirmed' else state)
     # Hide previously quarantined v1 notes; never perform quarantine or deletion.
-    if labels & {OUTDATED, 'status-pending-deletion'} or MARKER in str(page.get('body')):
+    if 'status-pending-deletion' in labels or MARKER in str(page.get('body')):
         return False, None
     evidence = labels & EVIDENCE_LABELS
     return True, next(iter(evidence)) if len(evidence) == 1 else None

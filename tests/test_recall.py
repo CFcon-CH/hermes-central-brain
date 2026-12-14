@@ -166,6 +166,16 @@ class RecallTests(unittest.TestCase):
                     self.assertFalse(worker.is_alive())
         self.assertFalse(self.search.calls)
 
+    def test_abandoned_before_worker_starts_does_not_build_adapter(self):
+        with (patch('central_brain.recall.Thread') as thread,
+              patch('central_brain.recall.monotonic', return_value=100),
+              patch('central_brain.recall.Future.result', side_effect=TimeoutError)):
+            self.assertEqual(self.turn(QUERY).reason, 'timeout')
+            work = thread.call_args.kwargs
+            work['target'](*work['args'])  # Run the worker only after the caller returns.
+        self.assertEqual(self.builds, 0)
+        self.assertFalse(self.search.calls)
+
     def test_expired_after_factory_does_not_start_search(self):
         clock = Mock(return_value=100)
 

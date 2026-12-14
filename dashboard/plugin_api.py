@@ -6,7 +6,7 @@ import sys
 from threading import Lock
 from time import monotonic
 from types import ModuleType
-from typing import Annotated
+from typing import Annotated, NamedTuple
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -27,20 +27,28 @@ transport = import_module('.transport', _package)
 runtime = import_module('.observation_runtime', _package)
 
 
-def protected(request: Request, response: Response):
+class DraftOwner(NamedTuple):
+    kind: str
+    provider: str | None = None
+    issuer: str | None = None
+    org_id: str | None = None
+    user_id: str | None = None
+
+
+def protected(request: Request, response: Response) -> DraftOwner:
     # Import after route mounting: importing the server while its mount lock is held deadlocks.
     from hermes_cli.web_server import _require_token
     _require_token(request)
     response.headers['Cache-Control'] = 'no-store'
     session = getattr(request.state, 'session', None)
     if session is not None:
-        return ('interactive', session.provider, session.issuer, session.org_id, session.user_id)
+        return DraftOwner('interactive', session.provider, session.issuer, session.org_id, session.user_id)
     # A native/loopback admission is same-owner. The random draft capability
     # further separates windows under that owner. Hosted IPC carries admission only.
-    return ('owner', None, None, None, None)
+    return DraftOwner('owner')
 
 
-Owner = Annotated[tuple, Depends(protected)]
+Owner = Annotated[DraftOwner, Depends(protected)]
 router = APIRouter(prefix='/setup')
 service = checks.Setup(profile.revision, profile.persist)
 _lock = Lock()

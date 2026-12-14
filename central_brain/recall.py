@@ -211,7 +211,7 @@ class TurnRecall:
             return RecallResult(RecallState.UNAVAILABLE, reason='timeout')
 
     def _search(self, query, deadline, abandoned):
-        if monotonic() >= deadline:
+        if abandoned.is_set() or monotonic() >= deadline:
             return RecallResult(RecallState.UNAVAILABLE, reason='timeout')
         if self._adapter is None:
             self._adapter = self._build()
