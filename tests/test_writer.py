@@ -6,16 +6,22 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from central_brain.contracts import ConfigV1, FeatureFlags, ModelTarget, Scope, TurnEvidence
+from central_brain.contracts import Candidate, ConfigV1, FeatureFlags, ModelTarget, Scope, TurnEvidence
 from central_brain.onboarding import VerifiedTarget
 
 TARGET = VerifiedTarget('https://fixture.atlassian.net', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
-                        '20', 'TEST', '30', 'reader', 'publisher')
+                        '20', 'TEST', {'Operations': '30'}, 'reader', 'publisher')
 CFG = ConfigV1(TARGET, features=FeatureFlags(True, True), ranker=ModelTarget('ranker', 'ranking'),
                writer=ModelTarget('writer', 'writing'))
 SCOPE = Scope.bind(Path.cwd(), TARGET)
 BRIEF = 'The parser accepts an empty list without a fallback.'
-TURN = TurnEvidence(SCOPE, 'local-instance', 'local-session', 'local-turn', BRIEF)
+SESSION = 'local-session'
+TURN_ID = '671a62e4-9c44-4c10-b8a3-d2397f36dc64'
+STAMP = '2026-01-02T03:04:05Z'
+SHA = '0123456789abcdef0123456789abcdef01234567'
+TURN = TurnEvidence(SCOPE, 'local-instance', SESSION, TURN_ID, BRIEF, STAMP)
+RELATED = Candidate(SCOPE, '41', TARGET.site + '/wiki/pages/viewpage.action?pageId=41', 'Parser fallback notes')
+FOUND = {'findings': [{'quote': BRIEF, 'node': 'Operations'}]}
 
 
 def deadline():
@@ -27,31 +33,63 @@ def model(payload):
 
 
 class WriterTests(unittest.TestCase):
-    def test_valid_empty_only_sends_brief_on_writer_route(self):
+    def test_valid_empty_only_sends_brief_nodes_and_related_titles(self):
         from central_brain.observation_writer import ObservationWriter
         complete = model({'findings': []})
-        self.assertEqual(ObservationWriter(CFG, SCOPE, complete).extract(TURN, deadline=deadline()), ())
+        writer = ObservationWriter(CFG, SCOPE, complete)
+        self.assertEqual(writer.extract(TURN, deadline=deadline()), ())
         args = complete.call_args.kwargs
         self.assertEqual((args['provider'], args['model']), ('writer', 'writing'))
-        self.assertEqual(args['messages'][-1]['content'], json.dumps({'evidence': BRIEF, 'candidate_page_ids': []}))
+        self.assertEqual(json.loads(args['messages'][-1]['content']),
+                         {'evidence': BRIEF, 'nodes': ['Operations'], 'related_pages': []})
+        writer.extract(replace(TURN, related_pages=(RELATED,)), deadline=deadline())
+        self.assertEqual(json.loads(complete.call_args.kwargs['messages'][-1]['content'])['related_pages'],
+                         [{'id': '41', 'title': 'Parser fallback notes'}])
 
-    def test_evidence_provenance_and_label_categories_are_local(self):
-        from central_brain.observation_writer import ObservationWriter
-        writer = ObservationWriter(CFG, SCOPE, model({'findings': [{'quote': BRIEF}]}))
-        relayed, = writer.extract(TURN, deadline=deadline())
-        measured, = writer.extract(replace(TURN, measured=True), deadline=deadline())
-        self.assertEqual((relayed.provenance, measured.provenance), ('relayed', 'measured'))
-        self.assertEqual(measured.evidence_labels, ('evidence-measured',))
-        self.assertEqual(measured.status_author_labels, ('status-author-central-brain',))
-        self.assertEqual(measured.runtime_labels, ('runtime-hermes',))
+    def test_finding_carries_turn_metadata_and_assumed_evidence(self):
+        from central_brain.observation_writer import ObservationWriter, observation_labels
+        payload = {'findings': [{'quote': BRIEF, 'node': 'Operations', 'related_page_ids': ['41']}]}
+        finding, = ObservationWriter(CFG, SCOPE, model(payload)).extract(
+            replace(TURN, related_pages=(RELATED,)), deadline=deadline())
+        self.assertEqual((finding.observation, finding.evidence, finding.node, finding.session_id, finding.turn_id,
+                          finding.observed_at, finding.writer, finding.revisions, finding.related_page_ids),
+                         (BRIEF, 'assumed', 'Operations', SESSION, TURN_ID, STAMP, 'writer/writing', (), ('41',)))
+        self.assertEqual(observation_labels(finding),
+                         ('type-observation', 'evidence-assumed', 'status-author-model', 'session-local-session'))
 
-    def test_schema_and_grounding_reject_inventions(self):
+    def test_only_measured_clean_bindings_are_confirmed(self):
+        from central_brain.observation_writer import DIRTY_SUFFIX, ObservationWriter
+        cases = (
+            (f'The build of fixture-repo@{SHA} passes its parser tests.', True, 'confirmed',
+             (f'fixture-repo@{SHA}',)),
+            (f'The build of fixture-repo@{SHA} passes its parser tests.', False, 'assumed', (f'fixture-repo@{SHA}',)),
+            (f'The build of fixture-repo@{SHA}-dirty passes its parser tests.', True, 'assumed',
+             (f'fixture-repo@{SHA}{DIRTY_SUFFIX}',)),
+            (f'Both fixture/one@{SHA} and two@{SHA}-dirty pass their tests.', True, 'assumed',
+             (f'fixture/one@{SHA}', f'two@{SHA}{DIRTY_SUFFIX}')),
+            (BRIEF, True, 'assumed', ()),
+        )
+        for brief, measured, evidence, bindings in cases:
+            with self.subTest(brief=brief, measured=measured):
+                payload = {'findings': [{'quote': brief, 'node': 'Operations'}]}
+                finding, = ObservationWriter(CFG, SCOPE, model(payload)).extract(
+                    replace(TURN, sanitized_brief=brief, measured=measured), deadline=deadline())
+                self.assertEqual((finding.evidence, finding.revisions), (evidence, bindings))
+
+    def test_schema_grounding_and_placement_reject_inventions(self):
         from central_brain.observation_writer import ObservationWriter, ObservationError
-        for payload in ({'findings': None}, {'findings': [{'quote': 'Invented evidence of success'}]},
-                        {'findings': [{'quote': BRIEF, 'provenance': 'measured'}]},
-                        {'findings': [{'quote': BRIEF, 'candidate_page_ids': ['99']}]},
-                        {'findings': [], 'target': '30'}):
-            with self.subTest(payload=payload), self.assertRaises(ObservationError):
+        for payload, code in (
+            ({'findings': None}, 'invalid_model_schema'),
+            ({'findings': [{'quote': BRIEF}]}, 'invalid_model_schema'),
+            ({'findings': [{'quote': BRIEF, 'node': 'Operations', 'provenance': 'measured'}]}, 'invalid_model_schema'),
+            ({'findings': [], 'target': '30'}, 'invalid_model_schema'),
+            ({'findings': [{'quote': 'Invented evidence of success', 'node': 'Operations'}]}, 'ungrounded_finding'),
+            ({'findings': [{'quote': BRIEF, 'node': 'Operations', 'related_page_ids': ['99']}]}, 'ungrounded_finding'),
+            ({'findings': [{'quote': BRIEF, 'node': 'Operations', 'related_page_ids': '41'}]}, 'ungrounded_finding'),
+            ({'findings': [{'quote': BRIEF, 'node': 'Kherep'}]}, 'placement_unresolved'),
+            ({'findings': [{'quote': BRIEF, 'node': ['Operations']}]}, 'placement_unresolved'),
+        ):
+            with self.subTest(payload=payload), self.assertRaisesRegex(ObservationError, f'^{code}$'):
                 ObservationWriter(CFG, SCOPE, model(payload)).extract(TURN, deadline=deadline())
 
     def test_privacy_and_foreign_scope_no_model_call(self):
@@ -71,6 +109,31 @@ class WriterTests(unittest.TestCase):
         self.assertIsNone(marked_brief(f'Central Brain observation: {BRIEF}\nCentral Brain observation: {BRIEF}'))
         self.assertIsNone(marked_brief('Central Brain observation: Contact person@example.invalid for details.'))
         self.assertIsNone(marked_brief('Central Brain observation: ' + 'a' * 501))
+
+    def test_privacy_filter_admits_git_bindings_but_not_secrets(self):
+        from central_brain.observation_writer import safe_brief
+        for brief in (f'Commit {SHA} fixes the parser fallback.',
+                      f'The parser in fixture-org/fixture-repo@{SHA} accepts empty lists.',
+                      f'The dirty tree fixture-repo@{SHA}-dirty fails the parser test.'):
+            with self.subTest(brief=brief):
+                self.assertTrue(safe_brief(brief))
+        for brief in ('Mail person@example.invalid about the parser fallback.',
+                      f'Mail person@{SHA}.example about the parser fallback.',
+                      f'The binding {"x" * 30}@{SHA} hides a long token.',
+                      f'The key {SHA.upper()} is a private value.',
+                      f'The value {SHA}0 is longer than a commit.',
+                      'The api_key value is stored next to the parser.'):
+            with self.subTest(brief=brief):
+                self.assertFalse(safe_brief(brief))
+
+    def test_title_is_first_sentence_bounded_at_word_boundary(self):
+        from central_brain.observation_writer import observation_title
+        self.assertEqual(observation_title(BRIEF), 'The parser accepts an empty list without a fallback')
+        self.assertEqual(observation_title('First finding holds.  Second sentence follows.'), 'First finding holds')
+        words = 'word ' * 40
+        self.assertEqual(observation_title(words), ('word ' * 24).strip())
+        self.assertEqual(observation_title('x' * 200), 'x' * 120)
+        self.assertEqual(observation_title('.' * 30), '.' * 30)
 
     def test_mismatched_model_attribution_is_not_accepted(self):
         from central_brain.observation_writer import ObservationWriter, ObservationError

@@ -1,20 +1,48 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Central Brain provisional observation writer response",
-  "$comment": "Provisional until the missing upstream field specification is available. Runtime additionally checks exact source equality, scope, candidate allowlist, and local provenance; the model cannot set labels or placement.",
+  "$comment": "Runtime additionally checks exact source equality, scope, the configured node names and the related page allowlist. The model cannot set labels, evidence, title or body; the publisher derives them.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["findings"],
+  "required": [
+    "findings"
+  ],
   "properties": {
     "findings": {
-      "type": "array", "minItems": 0, "maxItems": 1,
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 1,
       "items": {
-        "type": "object", "additionalProperties": false, "required": ["quote"],
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "quote",
+          "node"
+        ],
         "properties": {
-          "quote": {"type": "string", "minLength": 20, "maxLength": 500},
-          "candidate_page_ids": {
-            "type": "array", "maxItems": 3, "uniqueItems": true,
-            "items": {"type": "string", "pattern": "^[1-9][0-9]{0,31}$"}
+          "quote": {
+            "type": "string",
+            "minLength": 20,
+            "maxLength": 500
+          },
+          "node": {
+            "enum": [
+              "Atlassian",
+              "Development/General",
+              "Development/DC Apps",
+              "Development/Forge Apps",
+              "Kherep",
+              "Operations"
+            ]
+          },
+          "related_page_ids": {
+            "type": "array",
+            "maxItems": 3,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,31}$"
+            }
           }
         }
       }

@@ -1,14 +1,17 @@
-"""Offline admission, scoped replay keys and durable create reservations."""
+"""Offline admission, search before writing, scoped replay keys and durable create reservations."""
 from __future__ import annotations
 
 import hashlib
 import json
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
-from .observation_writer import ObservationError, ObservationWriter, marked_brief, remaining
+from .contracts import SearchState
+from .observation_writer import (MAX_CANDIDATES, ObservationError, ObservationWriter, marked_brief, remaining,
+                                 safe_brief)
 from .onboarding import SetupError, cloud_uuid
 
 CAPTURE = 'Central Brain capture: '
@@ -35,9 +38,20 @@ def publication_key(evidence, finding):
     return hashlib.sha256(json.dumps(fields, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 
 
-def run_observation(config, scope, evidence, complete, make_publisher, *, is_current, deadline):
+def related_pages(search, scope, brief, deadline):
+    """Search the bound space before writing. A failed search is UNKNOWN, never an empty answer."""
+    if not safe_brief(brief):
+        raise ObservationError('privacy_skip')
+    result = search.search(scope, brief, limit=MAX_CANDIDATES, deadline=deadline)
+    if result.state == SearchState.UNAVAILABLE:
+        raise ObservationError('related_search_unavailable')
+    return result.hits
+
+
+def run_observation(config, scope, evidence, complete, make_publisher, *, search, is_current, deadline):
     if config.features.auto_write is not True or not is_current():
         raise ObservationError('auto_write_disabled_or_reconfigured')
+    evidence = replace(evidence, related_pages=related_pages(search, scope, evidence.sanitized_brief, deadline))
     findings = ObservationWriter(config, scope, complete).extract(evidence, deadline=deadline)
     if not findings:
         return None
@@ -72,3 +86,10 @@ class Journal:
     def reserve(self, key, deadline):
         return self._apply('CREATE TABLE IF NOT EXISTS create_intent (key TEXT PRIMARY KEY NOT NULL)',
                            'INSERT OR IGNORE INTO create_intent VALUES (?)', (key,), None, deadline)
+
+    def request_deletion(self, page_id, reason, verified, deadline):
+        """Record a deletion request for a quarantined page; only an operator authorizes deletion."""
+        return self._apply('CREATE TABLE IF NOT EXISTS deletion_request '
+                           '(page_id TEXT PRIMARY KEY NOT NULL, reason TEXT NOT NULL, quarantine TEXT NOT NULL)',
+                           'INSERT OR IGNORE INTO deletion_request VALUES (?, ?, ?)',
+                           (page_id, reason, 'verified' if verified else 'failed'), None, deadline)

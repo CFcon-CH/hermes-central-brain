@@ -13,7 +13,7 @@ from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
-from .contracts import EVIDENCE_LABELS, Candidate, ConfigV1, Scope, SearchAdapterV1, SearchResult, SearchState
+from .contracts import EVIDENCE_LABELS, QUARANTINE_LABEL, Candidate, ConfigV1, Scope, SearchAdapterV1, SearchResult, SearchState
 from .onboarding import Client, Credentials, SetupError, current_user, numeric_id, obj, records, verify_space
 from .transport import exchange
 
@@ -146,6 +146,8 @@ class Reader:
         if len(rows) > 50 or any(not isinstance(row.get(key), str) for row in rows for key in ('name', 'prefix')):
             raise SetupError('Invalid page label collection')
         labels = {row['name'] for row in rows if row['prefix'] == 'global'}
+        if QUARANTINE_LABEL in labels:
+            return None  # Quarantined pages await a deletion decision and are never recalled or linked.
         evidence = labels & EVIDENCE_LABELS
         next_page = self.cursor(data, path)
         # Do not infer provenance if labels are ambiguous or the collection is incomplete.
@@ -221,7 +223,8 @@ class BoundSearch:
         reader = Reader(self._target, self._scope, self._auth, self._transport, deadline)
         value = self._backend(reader, query, limit, deadline)
         if self._with_evidence and value.state == SearchState.HITS:
-            value = replace(value, hits=tuple(reader.evidence(hit) for hit in value.hits))
+            hits = [labelled for labelled in map(reader.evidence, value.hits) if labelled is not None]
+            value = finish(hits, limit=limit, incomplete=value.truncated)
         remaining(deadline)
         return value
 

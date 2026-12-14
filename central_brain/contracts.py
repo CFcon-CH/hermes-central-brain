@@ -8,11 +8,13 @@ from enum import Enum
 from pathlib import Path
 from typing import Literal, Protocol
 
-from .onboarding import SetupError, VerifiedTarget, cloud_uuid, numeric_id, site_origin
+from .onboarding import SetupError, VerifiedTarget, cloud_uuid, node_map, numeric_id, site_origin
 
 CONFIG_VERSION = 1
 ADAPTER_VERSION = 1
-EVIDENCE_LABELS = frozenset({'evidence-measured', 'evidence-relayed'})
+# Kherep evidence axis: every value is readable; an observation run writes only confirmed or assumed.
+EVIDENCE_LABELS = frozenset({'evidence-confirmed', 'evidence-assumed', 'evidence-refuted', 'evidence-superseded'})
+QUARANTINE_LABEL = 'status-pending-deletion'
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,22 @@ class FeatureFlags:
             raise SetupError('Recall and Auto-Write require boolean flags')
 
 
+def _check_target(target: VerifiedTarget) -> None:
+    if target.site != site_origin(target.site) or target.space_id != numeric_id(target.space_id):
+        raise SetupError('Non-canonical target binding')
+    cloud_uuid(target.cloud_id)
+    if target.nodes != node_map(target.nodes):
+        raise SetupError('Non-canonical node binding')
+    if (not isinstance(target.space_key, str) or not 0 < len(target.space_key) <= 255 or
+            not target.space_key.isprintable()):
+        raise SetupError('Invalid space key')
+    accounts = [target.reader_account_id]
+    if target.publisher_account_id is not None:
+        accounts.append(target.publisher_account_id)
+    if any(not isinstance(a, str) or not re.fullmatch(r'[a-zA-Z0-9:_-]{1,256}', a) for a in accounts):
+        raise SetupError('Invalid Atlassian account ID')
+
+
 @dataclass(frozen=True)
 class ConfigV1:
     target: VerifiedTarget
@@ -47,28 +65,20 @@ class ConfigV1:
     writer: ModelTarget | None = None
 
     def __post_init__(self):
-        target = self.target
-        if target.site != site_origin(target.site) or target.space_id != numeric_id(target.space_id):
-            raise SetupError('Non-canonical target binding')
-        cloud_uuid(target.cloud_id)
-        if target.parent_id is not None and target.parent_id != numeric_id(target.parent_id):
-            raise SetupError('Non-canonical parent binding')
-        if (not isinstance(target.space_key, str) or not 0 < len(target.space_key) <= 255 or
-                not target.space_key.isprintable()):
-            raise SetupError('Invalid space key')
-        accounts = [target.reader_account_id]
-        if target.publisher_account_id is not None:
-            accounts.append(target.publisher_account_id)
-        if any(not isinstance(a, str) or not re.fullmatch(r'[a-zA-Z0-9:_-]{1,256}', a) for a in accounts):
-            raise SetupError('Invalid Atlassian account ID')
+        _check_target(self.target)
         if self.search_backend not in ('model', 'twg'):
             raise SetupError('Choose model or twg as the search backend')
-        if self.features.recall and self.search_backend == 'model' and self.ranker is None:
-            raise SetupError('Model recall requires an explicit ranker')
-        if self.features.auto_write and target.publisher_account_id is None:
+        searching = self.features.recall or self.features.auto_write  # Auto-Write searches before writing.
+        if searching and self.search_backend == 'model' and self.ranker is None:
+            raise SetupError('Model search requires an explicit ranker')
+        if not self.features.auto_write:
+            return
+        if self.target.publisher_account_id is None:
             raise SetupError('Auto-Write requires a verified publisher')
-        if self.features.auto_write and self.writer is None:
+        if self.writer is None:
             raise SetupError('Auto-Write requires an explicit writer model')
+        if not self.target.nodes:
+            raise SetupError('Auto-Write requires at least one mapped space node')
 
     def to_dict(self) -> dict:
         data = {key: value for key, value in asdict(self).items() if value is not None}
@@ -87,7 +97,7 @@ class ConfigV1:
             if not isinstance(flags, dict) or flags.keys() != {'recall', 'auto_write'}:
                 raise SetupError('Both Central Brain feature flags must be specified')
             return cls(
-                target=VerifiedTarget(**({'parent_id': None, 'publisher_account_id': None} | data['target'])),
+                target=VerifiedTarget(**({'nodes': {}, 'publisher_account_id': None} | data['target'])),
                 search_backend=data['search_backend'],
                 features=FeatureFlags(**flags),
                 ranker=None if data.get('ranker') is None else ModelTarget(**data['ranker']),
@@ -171,20 +181,23 @@ class TurnEvidence:
     session_id: str
     turn_id: str
     sanitized_brief: str
+    captured_at: str  # UTC timestamp fixed when the turn was admitted.
     measured: bool = False  # Only a trusted local collector may attest direct measurement.
-    candidate_page_ids: tuple[str, ...] = ()  # Locators only, never placement.
+    related_pages: tuple[Candidate, ...] = ()  # Search-before-write locators and titles, never placement.
 
 
 @dataclass(frozen=True)
 class Finding:
-    """Provisional minimum handoff; see OBSERVATION-WRITER.md."""
-    title: str
+    """Writer handoff. The publisher derives title, labels and body; see OBSERVATION-WRITER.md."""
     observation: str
-    provenance: Literal['measured', 'relayed']
-    evidence_labels: tuple[str, ...] = ()
-    status_author_labels: tuple[str, ...] = ()
-    runtime_labels: tuple[str, ...] = ()
-    candidate_page_ids: tuple[str, ...] = ()
+    evidence: Literal['confirmed', 'assumed']
+    node: str  # A configured space node; the publisher files the page under its mapped page ID.
+    session_id: str
+    turn_id: str
+    observed_at: str
+    writer: str  # Hermes provider/model that extracted the finding.
+    revisions: tuple[str, ...] = ()
+    related_page_ids: tuple[str, ...] = ()
 
 
 class WriterAdapterV1(Protocol):
@@ -197,6 +210,7 @@ class PublicationReceipt:
     page_id: str
     url: str
     idempotency_key: str
+    duplicate: bool = False  # True when an existing page already records the same finding.
 
 
 class PublisherAdapterV1(Protocol):
