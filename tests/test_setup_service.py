@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from central_brain.onboarding import SetupError
-from central_brain.transport import Confluence, ConnectionError
+from central_brain.transport import Confluence, ConnectionNeedsAttention
 import test_setup_v2 as fixtures
 from test_connector import reply, user
 
@@ -72,7 +72,7 @@ class SetupApplyTests(unittest.TestCase):
 
     def test_apply_refuses_changed_or_failed_identity(self):
         binding = self.client.identity()
-        for outcome in (binding.__class__('example', 'changed', binding.site), ConnectionError('unavailable')):
+        for outcome in (binding.__class__('example', 'changed', binding.site), ConnectionNeedsAttention('unavailable')):
             with self.subTest(outcome=outcome):
                 service = self.service()
                 checked = service.verify('profile', 'caller', self.client, binding, self.draft, 'original')

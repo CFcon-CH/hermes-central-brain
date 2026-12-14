@@ -17,7 +17,7 @@ class ConnectorError(ValueError):
     """Safe diagnostic only; never include a connector response or request payload."""
 
 
-class ConnectionError(ConnectorError):
+class ConnectionNeedsAttention(ConnectorError):
     """The chosen connection needs attention before publishing."""
 
 
@@ -35,9 +35,9 @@ def response_site(data: dict) -> str:
     try:
         base = data['_links']['base'].removesuffix('/').removesuffix('/wiki')
     except (AttributeError, KeyError, TypeError):
-        raise ConnectionError('connection_site_unverified') from None
+        raise ConnectionNeedsAttention('connection_site_unverified') from None
     if not _SITE.fullmatch(base):
-        raise ConnectionError('connection_site_unverified')
+        raise ConnectionNeedsAttention('connection_site_unverified')
     return base
 
 
@@ -50,11 +50,11 @@ class Binding:
     def __post_init__(self):
         if self.alias is not None and (not isinstance(self.alias, str) or
                                        not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}', self.alias)):
-            raise ConnectionError('invalid_connection_alias')
+            raise ConnectionNeedsAttention('invalid_connection_alias')
         if not isinstance(self.account_id, str) or not re.fullmatch(r'[a-zA-Z0-9:_-]{1,256}', self.account_id):
-            raise ConnectionError('connection_identity_unverified')
+            raise ConnectionNeedsAttention('connection_identity_unverified')
         if not isinstance(self.site, str) or not _SITE.fullmatch(self.site):
-            raise ConnectionError('connection_site_unverified')
+            raise ConnectionNeedsAttention('connection_site_unverified')
 
 
 class Confluence:
@@ -76,14 +76,14 @@ class Confluence:
             wire = json.loads(raw)
             if 'error' in wire:
                 code = wire['error'].get('code') if isinstance(wire['error'], dict) else None
-                if code in ('ALIAS_UNKNOWN', 'CONNECTION_REQUIRED', 'CONNECTION_REVOKED'):
-                    raise ConnectionError('connection_needs_attention')
+                if code in ('ALIAS_UNKNOWN', 'ALIAS_REQUIRED', 'CONNECTION_REQUIRED', 'CONNECTION_EXPIRED'):
+                    raise ConnectionNeedsAttention('connection_needs_attention')
                 raise ConnectorError('connector_call_failed')
             response = wire['response']
             if response['successful'] is not True:
                 raise ConnectorError('connector_call_failed')
             if self.alias is not None and wire.get('account') != self.alias:
-                raise ConnectionError('connection_alias_mismatch')
+                raise ConnectionNeedsAttention('connection_alias_mismatch')
             data = response['data']
             if not isinstance(data, dict):
                 raise ValueError
@@ -98,33 +98,33 @@ class Confluence:
             raise ConnectorError('unknown_connector_read')
         data = self._call(operation, args)
         if site is not None and response_site(data) != site:
-            raise ConnectionError('connection_site_mismatch')
+            raise ConnectionNeedsAttention('connection_site_mismatch')
         return data
 
     def identity(self) -> Binding:
         data = self.read('GET_CURRENT_USER', {})
         account = data.get('accountId')
         if data.get('type') != 'known' or not isinstance(account, str):
-            raise ConnectionError('connection_identity_unverified')
+            raise ConnectionNeedsAttention('connection_identity_unverified')
         return Binding(self.alias, account, response_site(data))
 
     def write(self, expected: Binding, operation: str, args: dict) -> dict:
         if operation not in _WRITES:
             raise ConnectorError('unknown_connector_write')
         if self.suspended:
-            raise ConnectionError('connection_needs_attention')
+            raise ConnectionNeedsAttention('connection_needs_attention')
         try:
             if self.identity() != expected:
-                raise ConnectionError('connection_binding_mismatch')
+                raise ConnectionNeedsAttention('connection_binding_mismatch')
         except ConnectorError:
             self._hold()
-            raise ConnectionError('connection_needs_attention') from None
+            raise ConnectionNeedsAttention('connection_needs_attention') from None
         if self.is_current is not None and not self.is_current():
             raise ConnectorError('auto_write_disabled_or_reconfigured')
         # Selector resolution is not atomic with the identity probe; documented in the setup spec.
         try:
             return self._call(operation, args)
-        except ConnectionError:
+        except ConnectionNeedsAttention:
             self._hold()
             raise
 

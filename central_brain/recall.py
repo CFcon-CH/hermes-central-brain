@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 import re
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from time import monotonic
 import unicodedata
 
@@ -185,11 +185,12 @@ class TurnRecall:
         if not self._worker.acquire(blocking=False):
             return RecallResult(RecallState.UNAVAILABLE, reason='search_busy')
         reply = Future()
+        abandoned = Event()
 
         def work():
             token = _active.set(True)
             try:
-                result = self._search(query, deadline)
+                result = self._search(query, deadline, abandoned)
             except Exception:
                 result = RecallResult(RecallState.UNAVAILABLE, reason='search_unavailable')
             finally:
@@ -205,14 +206,16 @@ class TurnRecall:
         try:
             return reply.result(timeout=max(0, deadline - monotonic()))
         except TimeoutError:
+            # A wait can expire before the monotonic clock reaches the same deadline.
+            abandoned.set()
             return RecallResult(RecallState.UNAVAILABLE, reason='timeout')
 
-    def _search(self, query, deadline):
+    def _search(self, query, deadline, abandoned):
         if monotonic() >= deadline:
             return RecallResult(RecallState.UNAVAILABLE, reason='timeout')
         if self._adapter is None:
             self._adapter = self._build()
-        if monotonic() >= deadline:
+        if abandoned.is_set() or monotonic() >= deadline:
             return RecallResult(RecallState.UNAVAILABLE, reason='timeout')
         outcome = self._adapter.search(self._scope, query, limit=HIT_LIMIT, deadline=deadline)
         if outcome.state == SearchState.HITS:

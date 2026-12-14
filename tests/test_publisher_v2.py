@@ -9,7 +9,7 @@ from unittest.mock import patch
 from central_brain.contracts import ConfigV2, ConnectorTarget, FeatureFlags, Finding, ModelTarget, Scope
 from central_brain.observation_writer import ObservationError
 from central_brain.publisher_v2 import MARKER, Publisher, managed_content
-from central_brain.transport import Binding, Confluence
+from central_brain.transport import Binding, Confluence, ConnectionNeedsAttention
 from test_connector import SITE, reply, user
 
 
@@ -110,7 +110,7 @@ class PublisherV2Tests(unittest.TestCase):
             return original(name, args, request_id)
 
         self.dispatch = switched
-        with self.assertRaisesRegex(ObservationError, 'publication_unconfirmed'):
+        with self.assertRaisesRegex(ConnectionNeedsAttention, 'connection_needs_attention'):
             self.publish()
         self.assertIsNotNone(self.known)
         self.assertNotIn('ADD_CONTENT_LABEL', [op for op, _ in self.calls])
@@ -134,6 +134,43 @@ class PublisherV2Tests(unittest.TestCase):
         operations = [op for op, _ in self.calls]
         self.assertEqual(operations.count('UPDATE_PAGE'), 1)
         self.assertEqual(operations[-1], 'GET_PAGE_BY_ID')
+
+    def test_refused_update_propagates_connection_error_without_reconciliation(self):
+        self.publish()
+        self.calls.clear()
+        original = self.dispatch
+
+        def switched(name, args, request_id):
+            if name.endswith('GET_CURRENT_USER'):
+                self.calls.append(('GET_CURRENT_USER', args))
+                return user('other-account')
+            return original(name, args, request_id)
+
+        self.dispatch = switched
+        with self.assertRaisesRegex(ConnectionNeedsAttention, '^connection_needs_attention$'):
+            self.publish(replace(self.finding, outdated=True))
+        operations = [op for op, _ in self.calls]
+        self.assertNotIn('UPDATE_PAGE', operations)
+        self.assertEqual(operations[-1], 'GET_CURRENT_USER')
+
+    def test_reconfirmation_must_follow_an_existing_outdated_label(self):
+        self.publish()
+        with self.assertRaisesRegex(ObservationError, 'reconfirmation_requires_outdated_label'):
+            self.publish(replace(self.finding, reconfirmed=True))
+        self.assertNotIn('UPDATE_PAGE', [op for op, _ in self.calls])
+
+    def test_vendor_create_failure_is_reported_as_unconfirmed(self):
+        original = self.dispatch
+
+        def fail(name, args, request_id):
+            if name.endswith('CREATE_PAGE'):
+                return '{"error":{"code":"CONFLICT"}}'
+            return original(name, args, request_id)
+
+        self.dispatch = fail
+        with self.assertRaisesRegex(ObservationError, '^publication_unconfirmed$'):
+            self.publish()
+        self.assertIsNone(self.known)
 
     def test_publication_admission_rejects_invalid_requests_before_io(self):
         for changes, error in (

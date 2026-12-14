@@ -49,15 +49,22 @@ class ConnectorTests(unittest.TestCase):
                 self.setUp()
                 self.responses = iter([bad, user()])
                 for _ in range(2):
-                    with self.assertRaises(transport.ConnectionError):
+                    with self.assertRaises(transport.ConnectionNeedsAttention):
                         self.client.write(self.binding, 'CREATE_PAGE', {})
                 self.assertEqual(self.stopped, [True])
                 self.assertEqual([call[0] for call in self.calls], ['GET_CURRENT_USER'])
 
     def test_reads_reject_response_from_a_different_site(self):
         self.responses = iter([reply({'_links': {'base': 'https://other.atlassian.net/wiki'}})])
-        with self.assertRaises(transport.ConnectionError):
+        with self.assertRaises(transport.ConnectionNeedsAttention):
             self.client.read('GET_SPACE_BY_ID', {'id': '1'}, site=SITE)
+
+    def test_hermes_connection_errors_need_attention(self):
+        for code in ('ALIAS_REQUIRED', 'CONNECTION_EXPIRED'):
+            with self.subTest(code=code):
+                self.responses = iter([json.dumps({'error': {'code': code}})])
+                with self.assertRaisesRegex(transport.ConnectionNeedsAttention, '^connection_needs_attention$'):
+                    self.client.identity()
 
     def test_invalid_binding_fields_are_rejected(self):
         for fields, code in (
@@ -65,7 +72,7 @@ class ConnectorTests(unittest.TestCase):
             ((None, '', SITE), 'connection_identity_unverified'),
             ((None, 'account-1', 'invalid'), 'connection_site_unverified'),
         ):
-            with self.subTest(code=code), self.assertRaisesRegex(transport.ConnectionError, code):
+            with self.subTest(code=code), self.assertRaisesRegex(transport.ConnectionNeedsAttention, code):
                 transport.Binding(*fields)
 
     def test_malformed_and_unsuccessful_envelopes_are_not_reads(self):
@@ -84,7 +91,7 @@ class ConnectorTests(unittest.TestCase):
 
     def test_identity_rejects_unknown_user(self):
         self.responses = iter([reply({'type': 'anonymous'})])
-        with self.assertRaisesRegex(transport.ConnectionError, 'connection_identity_unverified'):
+        with self.assertRaisesRegex(transport.ConnectionNeedsAttention, 'connection_identity_unverified'):
             self.client.identity()
 
     def test_operation_and_selector_allowlist_precedes_transport(self):
@@ -105,8 +112,8 @@ class ConnectorTests(unittest.TestCase):
 
     def test_alias_change_reported_by_write_latches_hold_without_callback(self):
         client = transport.Confluence(self.dispatch, is_current=lambda: True)
-        self.responses = iter([user(), '{"error":{"code":"CONNECTION_REVOKED"}}'])
-        with self.assertRaisesRegex(transport.ConnectionError, 'connection_needs_attention'):
+        self.responses = iter([user(), '{"error":{"code":"CONNECTION_EXPIRED"}}'])
+        with self.assertRaisesRegex(transport.ConnectionNeedsAttention, 'connection_needs_attention'):
             client.write(transport.Binding(None, 'account-1', SITE), 'UPDATE_PAGE', {})
         self.assertTrue(client.suspended)
         self.assertEqual([params for _, params, _ in self.calls], [{}, {}])

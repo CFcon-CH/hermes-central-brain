@@ -4,7 +4,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .contracts import ConfigV2, ConnectorTarget, FeatureFlags, ModelTarget
 from .onboarding import NODES, SetupError, cql_string, node_map, numeric_id, obj, records
-from .transport import ConnectionError
+from .transport import ConnectionNeedsAttention
 
 
 def _text(value):
@@ -88,7 +88,7 @@ def listing(read, operation, path, site, **filters):
 
 def discover_spaces(client, binding):
     if client.identity() != binding:
-        raise ConnectionError('connection_binding_mismatch')
+        raise ConnectionNeedsAttention('connection_binding_mismatch')
     read = partial(site_read, client, binding.site)
     choices = {}
     for row in listing(read, 'GET_SPACES', '/api/v2/spaces', binding.site, status='current'):
@@ -160,7 +160,7 @@ def check(client, draft, expected=None, progress=lambda stage, state: None):
     # A Check is read-only. The result is consumed exclusively by explicit Apply.
     binding = client.identity()
     if expected is not None and binding != expected:
-        raise ConnectionError('connection_binding_mismatch')
+        raise ConnectionNeedsAttention('connection_binding_mismatch')
     progress('connection', 'passed')
     config = draft_config(binding, draft)
     destination = Destination(client, config.target)

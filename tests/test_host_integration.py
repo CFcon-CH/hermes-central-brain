@@ -17,7 +17,7 @@ from test_writer import BRIEF, CFG, model
 ROOT = Path(__file__).resolve().parents[1]
 SPACE = {'id': '20', 'key': 'TEST', 'name': 'Knowledge', 'status': 'current', 'homepageId': '1'}
 DRAFT = {'space_id': '20', 'space_key': 'TEST', 'recall': False, 'auto_write': False}
-OWNER = ('owner',)
+OWNER = ('owner', None, None, None, None)
 
 
 def module(name, **members):
@@ -112,12 +112,16 @@ class HostTests(unittest.TestCase):
 
     def test_profile_status_distinguishes_missing_and_indeterminate_connection(self):
         from central_brain.profile_setup import active_client
-        from central_brain.transport import ConnectionError
+        from central_brain.transport import ConnectionNeedsAttention
 
+        missing_accounts = self.row()
+        del missing_accounts['accounts']
         for rows, code in (([], 'connection_missing'), ([self.row(connected=False)], 'connection_missing'),
+                           ([missing_accounts], 'connection_status_unavailable'),
+                           ([self.row(accounts={})], 'connection_status_unavailable'),
                            ([self.row(enabled=False)], 'connection_status_unavailable'),
                            ([self.row(accounts=[{'active': True}] * 2)], 'connection_status_unavailable')):
-            with self.subTest(code=code), self.assertRaisesRegex(ConnectionError, code):
+            with self.subTest(code=code), self.assertRaisesRegex(ConnectionNeedsAttention, code):
                 self.status.return_value = json.dumps({'connectors': rows})
                 active_client()
         self.status.return_value = json.dumps({'connectors': [self.row(accounts=[])]})
@@ -337,8 +341,8 @@ class HostTests(unittest.TestCase):
         generation = api.profile.configured()[1]
         journal = api.runtime.Journal(self.home)
         journal.suspend(generation)
-        for error, state in ((api.transport.ConnectionError('connection_missing'), 'disconnected'),
-                             (api.transport.ConnectionError('connection_status_unavailable'), 'unavailable'),
+        for error, state in ((api.transport.ConnectionNeedsAttention('connection_missing'), 'disconnected'),
+                             (api.transport.ConnectionNeedsAttention('connection_status_unavailable'), 'unavailable'),
                              (OSError(), 'unavailable')):
             with self.subTest(state=state), patch.object(api.profile, 'active_client', side_effect=error):
                 result = api.status(OWNER)
