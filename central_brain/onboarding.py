@@ -1,7 +1,6 @@
 """Read-only Confluence Cloud onboarding with an injectable transport."""
 from __future__ import annotations
 
-import base64
 import http.client
 import json
 import re
@@ -9,15 +8,17 @@ from dataclasses import dataclass
 from typing import Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import UUID
+
+from .transport import Credentials, NoRedirect, ResponseTooLarge, exchange
+
+__all__ = ['Credentials', 'NoRedirect']
 
 
 class SetupError(ValueError):
     """A sanitized onboarding error; must not include remote bodies or credentials."""
 
 
-Credentials = tuple[str, str]
 SITE = re.compile(r'https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.atlassian\.net')
 DIGITS = re.compile(r'[1-9][0-9]{0,31}')
 
@@ -26,30 +27,12 @@ class GetJSON(Protocol):
     def __call__(self, url: str, auth: Credentials | None) -> dict: ...
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 def get_json(url: str, auth: Credentials | None) -> dict:
-    headers = {'Accept': 'application/json'}
-    if auth is not None:
-        headers['Authorization'] = 'Basic ' + base64.b64encode(':'.join(auth).encode()).decode('ascii')
-    request = Request(url, headers=headers, method='GET')
     try:
-        with build_opener(NoRedirect()).open(request, timeout=10) as response:
-            data = response.read(2_000_001)
-            links = response.headers.get_all('Link', [])
-        if len(data) > 2_000_000:
-            raise SetupError('Confluence response exceeded size limit')
-        result = obj(json.loads(data))
-        if links and urlsplit(url).path.endswith('/wiki/api/v2/spaces'):
-            header_next = re.findall(r'<([^>]+)>\s*;\s*rel\s*=\s*"?next"?(?=\s*(?:[,;]|$))', ','.join(links))
-            if len(header_next) > 1:
-                raise SetupError('Ambiguous space pagination header')
-            if header_next:
-                result['_links'] = obj(result.get('_links', {})) | {'next': header_next[0]}
-        return result
+        reply = exchange('GET', url, auth, timeout=10, limit=2_000_000)
+        result = obj(json.loads(reply.body))
+    except ResponseTooLarge:
+        raise SetupError('Confluence response exceeded size limit') from None
     except HTTPError as error:
         error.close()
         raise SetupError(f'Confluence HTTP {error.code}; check site, scopes and permissions') from None
@@ -57,6 +40,13 @@ def get_json(url: str, auth: Credentials | None) -> dict:
         raise SetupError('Confluence unavailable or request timed out') from None
     except (UnicodeError, json.JSONDecodeError, RecursionError):
         raise SetupError('Invalid JSON from Confluence') from None
+    if reply.links and urlsplit(url).path.endswith('/wiki/api/v2/spaces'):
+        header_next = reply.next_links
+        if len(header_next) > 1:
+            raise SetupError('Ambiguous space pagination header')
+        if header_next:
+            result['_links'] = obj(result.get('_links', {})) | {'next': header_next[0]}
+    return result
 
 
 def obj(value) -> dict:
@@ -141,29 +131,29 @@ def next_cursor(data, site: str, client: Client) -> str | None:
     raise SetupError('Invalid space pagination link')
 
 
+def _collect_spaces(rows: list[dict], field: str, expected: str, by_name: bool, matches: dict) -> None:
+    for space in rows:
+        label = space.get(field)
+        if not isinstance(label, str):
+            raise SetupError('Invalid space list entry')
+        if (label.casefold() if by_name else label) != expected:
+            continue
+        if matches.setdefault(numeric_id(space.get('id')), space) != space:
+            raise SetupError('Inconsistent space listing')
+        if len(matches) > 1:
+            raise SetupError('Space name is ambiguous; use its unique key')
+
+
 def select_space(client: Client, site: str, selector: str, by_name: bool) -> dict:
     if not selector.strip() or len(selector) > 255 or not selector.isprintable():
         raise SetupError('An explicit space key or name is required')
     selector = selector.strip()
-    matches = {}
-    cursors = set()
+    field, expected = ('name', selector.casefold()) if by_name else ('key', selector)
     query = {} if by_name else {'keys': selector}
-    expected = selector.casefold() if by_name else selector
+    matches, cursors = {}, set()
     for _ in range(50):
         data = client.get('/api/v2/spaces', **query, status='current', limit=100)
-        field = 'name' if by_name else 'key'
-        for space in records(data):
-            label = space.get(field)
-            if not isinstance(label, str):
-                raise SetupError('Invalid space list entry')
-            match_key = label.casefold() if by_name else label
-            if match_key == expected:
-                sid = numeric_id(space.get('id'))
-                if sid in matches and matches[sid] != space:
-                    raise SetupError('Inconsistent space listing')
-                matches[sid] = space
-                if len(matches) > 1:
-                    raise SetupError('Space name is ambiguous; use its unique key')
+        _collect_spaces(records(data), field, expected, by_name, matches)
         cursor = next_cursor(data, site, client)
         if cursor is None:
             break

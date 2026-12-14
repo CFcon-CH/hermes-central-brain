@@ -12,6 +12,7 @@ from .onboarding import SetupError, VerifiedTarget, cloud_uuid, numeric_id, site
 
 CONFIG_VERSION = 1
 ADAPTER_VERSION = 1
+EVIDENCE_LABELS = frozenset({'evidence-measured', 'evidence-relayed'})
 
 
 @dataclass(frozen=True)

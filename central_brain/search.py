@@ -1,10 +1,8 @@
 """Bound, fail-closed search entry point and Confluence read transport."""
 from __future__ import annotations
 
-import base64
 import http.client
 import json
-import re
 import threading
 from concurrent.futures import Future
 from contextvars import copy_context
@@ -14,11 +12,10 @@ from pathlib import Path
 from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
-from urllib.request import Request, build_opener
 
-from .contracts import Candidate, ConfigV1, Scope, SearchAdapterV1, SearchResult, SearchState
-from .onboarding import (Client, Credentials, NoRedirect, SetupError, current_user, numeric_id,
-                         obj, records, verify_space)
+from .contracts import EVIDENCE_LABELS, Candidate, ConfigV1, Scope, SearchAdapterV1, SearchResult, SearchState
+from .onboarding import Client, Credentials, SetupError, current_user, numeric_id, obj, records, verify_space
+from .transport import exchange
 
 
 class SearchFailure(Exception):
@@ -46,19 +43,12 @@ def strict_json(data: str | bytes):
 
 
 def get_search_json(url, auth, timeout):
-    headers = {'Accept': 'application/json'}
-    if auth is not None:
-        headers['Authorization'] = 'Basic ' + base64.b64encode(':'.join(auth).encode()).decode('ascii')
-    with build_opener(NoRedirect()).open(Request(url, headers=headers, method='GET'), timeout=timeout) as response:
-        # An HTTP success with an unexpected representation cannot prove emptiness.
-        if response.status != 200 or response.headers.get_content_type() != 'application/json':
-            raise SetupError('Unexpected search content type or status')
-        raw = response.read(2_000_001)
-        links = ','.join(response.headers.get_all('Link', []))
-    if len(raw) > 2_000_000:
-        raise SetupError('Search response exceeded size limit')
-    data = obj(strict_json(raw))
-    next_links = re.findall(r'<([^>]+)>\s*;\s*rel\s*=\s*"?next"?(?=\s*(?:[,;]|$))', links)
+    reply = exchange('GET', url, auth, timeout=timeout, limit=2_000_000)
+    # An HTTP success with an unexpected representation cannot prove emptiness.
+    if reply.status != 200 or reply.content_type != 'application/json':
+        raise SetupError('Unexpected search content type or status')
+    data = obj(strict_json(reply.body))
+    next_links = reply.next_links
     if next_links:
         reported = obj(data.get('_links', {})).get('next')
         if len(next_links) != 1 or (reported is not None and reported != next_links[0]):
@@ -92,27 +82,34 @@ def finish(hits, *, limit, incomplete=False):
     return SearchResult(SearchState.VERIFIED_EMPTY)
 
 
+_HTTP_FAILURES = {401: 'confluence_auth_required', 403: 'confluence_forbidden', 429: 'confluence_rate_limited'}
+
+
+def bounded_fetch(transport, url, credentials, deadline):
+    """Call the read transport within the deadline and map failures to fixed codes."""
+    try:
+        data = obj(transport(url, credentials, min(10.0, remaining(deadline))))
+    except HTTPError as error:
+        error.close()
+        raise SearchFailure(_HTTP_FAILURES.get(error.code, 'confluence_http_error')) from None
+    except URLError as error:
+        raise SearchFailure('timeout' if isinstance(error.reason, TimeoutError)
+                            else 'confluence_transport_error') from None
+    except TimeoutError:
+        raise SearchFailure('timeout') from None
+    except (OSError, http.client.HTTPException):
+        raise SearchFailure('confluence_transport_error') from None
+    remaining(deadline)
+    return data
+
+
 class Reader:
     def __init__(self, target, scope, auth, transport, deadline):
         self.target = target
         self.scope = scope
 
         def fetch(url, credentials):
-            try:
-                data = obj(transport(url, credentials, min(10.0, remaining(deadline))))
-                remaining(deadline)
-                return data
-            except HTTPError as error:
-                error.close()
-                raise SearchFailure({401: 'confluence_auth_required', 403: 'confluence_forbidden',
-                                     429: 'confluence_rate_limited'}.get(error.code, 'confluence_http_error')) from None
-            except URLError as error:
-                raise SearchFailure('timeout' if isinstance(error.reason, TimeoutError)
-                                    else 'confluence_transport_error') from None
-            except TimeoutError:
-                raise SearchFailure('timeout') from None
-            except (OSError, http.client.HTTPException):
-                raise SearchFailure('confluence_transport_error') from None
+            return bounded_fetch(transport, url, credentials, deadline)
 
         try:
             if not isinstance(auth, tuple) or len(auth) != 2 or not all(isinstance(x, str) for x in auth):
@@ -149,7 +146,7 @@ class Reader:
         if len(rows) > 50 or any(not isinstance(row.get(key), str) for row in rows for key in ('name', 'prefix')):
             raise SetupError('Invalid page label collection')
         labels = {row['name'] for row in rows if row['prefix'] == 'global'}
-        evidence = labels & {'evidence-measured', 'evidence-relayed'}
+        evidence = labels & EVIDENCE_LABELS
         next_page = self.cursor(data, path)
         # Do not infer provenance if labels are ambiguous or the collection is incomplete.
         name = next(iter(evidence)) if len(evidence) == 1 and next_page is None else None
@@ -157,6 +154,10 @@ class Reader:
 
     def cursor(self, data, path):
         return cursor(data, path, self.client.root, self.target.site)
+
+
+def unavailable(code):
+    return SearchResult(SearchState.UNAVAILABLE, reason=code)
 
 
 class BoundSearch:
@@ -169,47 +170,32 @@ class BoundSearch:
         self._with_evidence = with_evidence
         self._running = threading.Lock()
 
-    def search(self, scope, query, *, limit, deadline):
-        def unavailable(code):
-            return SearchResult(SearchState.UNAVAILABLE, reason=code)
-
+    def _rejection(self, scope, query, limit, deadline):
         if scope != self._scope:
-            return unavailable('scope_mismatch')
+            return 'scope_mismatch'
         if (not isinstance(query, str) or not 0 < len(query) <= 1000 or not query.strip()
                 or not query.isprintable() or type(limit) is not int or not 1 <= limit <= 100
                 or type(deadline) not in (int, float)):
-            return unavailable('invalid_search_request')
+            return 'invalid_search_request'
         try:
             remaining(deadline)
-            deadline = min(deadline, monotonic() + 30.0)
         except (OverflowError, SearchFailure):
-            return unavailable('timeout')
+            return 'timeout'
+        return None
+
+    def search(self, scope, query, *, limit, deadline):
+        code = self._rejection(scope, query, limit, deadline)
+        if code is not None:
+            return unavailable(code)
+        deadline = min(deadline, monotonic() + 30.0)
         if not self._running.acquire(blocking=False):
             return unavailable('search_busy')
-
         result = Future()
-
-        def work():
-            try:
-                reader = Reader(self._target, self._scope, self._auth, self._transport, deadline)
-                value = self._backend(reader, query.strip(), limit, deadline)
-                if self._with_evidence and value.state == SearchState.HITS:
-                    value = replace(value, hits=tuple(reader.evidence(hit) for hit in value.hits))
-                remaining(deadline)
-            except SearchFailure as error:
-                value = unavailable(str(error))
-            except (ValueError, UnicodeError, RecursionError):
-                value = unavailable('confluence_invalid_response')
-            except Exception:
-                value = unavailable('search_unavailable')
-            finally:
-                self._running.release()
-            result.set_result(value)
-
         # Keep the Hermes profile context. If a socket/provider overruns its own
         # timeout the caller still returns on time; one worker per binding can linger.
         try:
-            threading.Thread(target=copy_context().run, args=(work,), daemon=True).start()
+            threading.Thread(target=copy_context().run, args=(self._work, query.strip(), limit, deadline, result),
+                             daemon=True).start()
         except RuntimeError:
             self._running.release()
             return unavailable('search_unavailable')
@@ -217,6 +203,27 @@ class BoundSearch:
             return result.result(timeout=remaining(deadline))
         except (TimeoutError, SearchFailure):
             return unavailable('timeout')
+
+    def _work(self, query, limit, deadline, result):
+        try:
+            value = self._search(query, limit, deadline)
+        except SearchFailure as error:
+            value = unavailable(str(error))
+        except (ValueError, UnicodeError, RecursionError):
+            value = unavailable('confluence_invalid_response')
+        except Exception:
+            value = unavailable('search_unavailable')
+        finally:
+            self._running.release()
+        result.set_result(value)
+
+    def _search(self, query, limit, deadline):
+        reader = Reader(self._target, self._scope, self._auth, self._transport, deadline)
+        value = self._backend(reader, query, limit, deadline)
+        if self._with_evidence and value.state == SearchState.HITS:
+            value = replace(value, hits=tuple(reader.evidence(hit) for hit in value.hits))
+        remaining(deadline)
+        return value
 
 
 def build_search_adapter(config: ConfigV1, profile_home: Path, reader_auth: Credentials | None, *,

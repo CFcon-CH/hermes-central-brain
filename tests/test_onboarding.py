@@ -116,7 +116,7 @@ class Onboarding(unittest.TestCase):
             self.check(probe_cql=True)
 
     def test_transport_sanitizes_errors_and_never_follows_redirects(self):
-        with patch('central_brain.onboarding.build_opener') as opener:
+        with patch('central_brain.transport.build_opener') as opener:
             for status in (302, 401, 403, 429):
                 with self.subTest(status=status):
                     opener.return_value.open.side_effect = HTTPError(
@@ -131,8 +131,9 @@ class Onboarding(unittest.TestCase):
                 get_json(SITE + '/_edge/tenant_info', None)
 
     def test_transport_exposes_space_cursor_from_link_header(self):
-        with patch('central_brain.onboarding.build_opener') as opener:
+        with patch('central_brain.transport.build_opener') as opener:
             response = BytesIO(b'{"results": []}')
+            response.status = 200
             response.headers = Message()
             response.headers['Link'] = '</wiki/api/v2/spaces?cursor=abc>; rel="next"'
             opener.return_value.open.return_value = response

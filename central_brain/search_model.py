@@ -91,7 +91,7 @@ def title_inventory(reader, query):
     return scored[:TITLE_CAP], pages, len(scored) > TITLE_CAP
 
 
-def cql_excerpts(reader, query, inventory):
+def _cql(reader, query):
     # Regex-tokenized terms cannot introduce CQL/Lucene syntax. Quotes inside
     # the text literal make each token a phrase, including Lucene operators.
     distinct = list(dict.fromkeys(words(query)))
@@ -100,24 +100,43 @@ def cql_excerpts(reader, query, inventory):
         raise SearchFailure('invalid_search_request')
     escaped_key = reader.target.space_key.replace('\\', '\\\\').replace('"', '\\"')
     filters = ' OR '.join(f'text ~ "\\"{term}\\""' for term in terms[:12])
-    cql = f'type = page AND space = "{escaped_key}" AND ({filters})'
+    return f'type = page AND space = "{escaped_key}" AND ({filters})', len(terms) > 12 or len(terms) != len(distinct)
+
+
+def _add_excerpts(reader, rows, inventory, found):
+    """Add rows to ``found``; True means the cap cut off a further page."""
+    for row in rows:
+        content = obj(row.get('content'))
+        if content.get('type') != 'page' or content.get('status') != 'current':
+            raise SetupError('Invalid CQL page')
+        pid = numeric_id(content.get('id'))
+        text = snippet(row.get('excerpt'))
+        if pid in found:
+            continue
+        if len(found) == EXCERPT_CAP:
+            return True
+        page = inventory.get(pid) or reader.page(pid)
+        found[pid] = replace(page, excerpt=text)
+    return False
+
+
+def cql_excerpts(reader, query, inventory):
+    cql, terms_cut = _cql(reader, query)
     found = {}
     for rows, more in listing(reader, '/rest/api/search', {'cql': cql}, CQL_SIZE, CQL_BATCHES):
-        for row in rows:
-            content = obj(row.get('content'))
-            if content.get('type') != 'page' or content.get('status') != 'current':
-                raise SetupError('Invalid CQL page')
-            pid = numeric_id(content.get('id'))
-            text = snippet(row.get('excerpt'))
-            if pid in found:
-                continue
-            if len(found) == EXCERPT_CAP:
-                return found, True
-            page = inventory.get(pid) or reader.page(pid)
-            found[pid] = replace(page, excerpt=text)
+        if _add_excerpts(reader, rows, inventory, found):
+            return found, True
         if len(found) == EXCERPT_CAP:
             break
-    return found, more or len(terms) > 12 or len(terms) != len(distinct)
+    return found, more or terms_cut
+
+
+def _pick(pick, pool, by_id):
+    if type(pick) is int and 1 <= pick <= len(pool):
+        return pool[pick - 1].page_id
+    if isinstance(pick, str) and pick in by_id:
+        return pick
+    raise ValueError('Unknown selection')
 
 
 def selections(raw, pool):
@@ -126,23 +145,15 @@ def selections(raw, pool):
     try:
         data = strict_json(raw)
         if not isinstance(data, dict) or data.keys() != {'selections'}:
-            raise ValueError
+            raise ValueError('Unexpected ranker object')
         picks = data['selections']
         if not isinstance(picks, list) or len(picks) > len(pool):
-            raise ValueError
+            raise ValueError('Unexpected selection list')
         by_id = {p.page_id: p for p in pool}
-        chosen = {}
-        for pick in picks:
-            if type(pick) is int and 1 <= pick <= len(pool):
-                pid = pool[pick - 1].page_id
-            elif isinstance(pick, str) and pick in by_id:
-                pid = pick
-            else:
-                raise ValueError
-            if pid in chosen:
-                raise ValueError
-            chosen[pid] = by_id[pid]
-        return list(chosen.values())
+        chosen = [_pick(pick, pool, by_id) for pick in picks]
+        if len(set(chosen)) != len(chosen):
+            raise ValueError('Repeated selection')
+        return [by_id[pid] for pid in chosen]
     except (ValueError, RecursionError):
         raise SearchFailure('ranker_invalid_response') from None
 

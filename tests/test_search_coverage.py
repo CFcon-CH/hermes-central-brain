@@ -16,7 +16,7 @@ from urllib.error import URLError
 from urllib.parse import urlsplit
 from unittest.mock import Mock, patch
 
-from central_brain import search, search_model, search_twg
+from central_brain import search, search_model, search_twg, transport
 from central_brain.contracts import ConfigV1, Scope, SearchResult, SearchState
 from central_brain.onboarding import SetupError
 from test_search_model import AUTH, CQL, PAGES, RANKER, TARGET, Fixture, excerpt, page
@@ -45,9 +45,9 @@ class HttpSearchTests(unittest.TestCase):
         response = HttpResponse(body, status, content_type, links)
         opener = Mock()
         opener.open.return_value = response
-        with patch.object(search, 'build_opener', return_value=opener) as factory:
+        with patch.object(transport, 'build_opener', return_value=opener) as factory:
             data = search.get_search_json(self.url, auth, 1.25)
-        self.assertIsInstance(factory.call_args.args[0], search.NoRedirect)
+        self.assertIsInstance(factory.call_args.args[0], transport.NoRedirect)
         self.assertTrue(response.closed)
         request = opener.open.call_args.args[0]
         self.assertEqual((request.full_url, request.get_method()), (self.url, 'GET'))
@@ -78,7 +78,6 @@ class HttpSearchTests(unittest.TestCase):
         for kwargs, reason in (
             ({'status': 204}, 'Unexpected search content type or status'),
             ({'content_type': 'text/html'}, 'Unexpected search content type or status'),
-            ({'body': b' ' * 2_000_001}, 'Search response exceeded size limit'),
             ({'body': b'{"_links":{"next":"/body"}}', 'links': ('</header>; rel=next',)},
              'Conflicting pagination metadata'),
             ({'links': ('</same>; rel=next', '</same>; rel=next')}, 'Conflicting pagination metadata'),
@@ -86,6 +85,11 @@ class HttpSearchTests(unittest.TestCase):
             with self.subTest(reason=reason, case=tuple(kwargs)):
                 with self.assertRaisesRegex(SetupError, f'^{reason}$'):
                     self.response(**kwargs)
+
+    def test_oversized_body_is_rejected_before_parsing(self):
+        with patch.object(search, 'strict_json') as parse, self.assertRaises(transport.ResponseTooLarge):
+            self.response(b' ' * 2_000_001)
+        parse.assert_not_called()
 
     def test_non_json_numeric_constants_are_rejected(self):
         for constant in (b'NaN', b'Infinity', b'-Infinity'):

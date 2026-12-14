@@ -21,6 +21,8 @@ LIST_ONE = ROOT + '/api/v2/spaces?keys=OBS&status=current&limit=100'
 
 
 class FixtureResponse(BytesIO):
+    status = 200
+
     def __init__(self, body, *links):
         super().__init__(body)
         self.headers = Message()
@@ -29,7 +31,7 @@ class FixtureResponse(BytesIO):
 
 
 class TransportCoverage(unittest.TestCase):
-    @patch('central_brain.onboarding.build_opener')
+    @patch('central_brain.transport.build_opener')
     def test_authenticated_non_space_get_ignores_pagination_headers(self, opener):
         url = ROOT + '/rest/api/user/current'
         opener.return_value.open.return_value = FixtureResponse(
@@ -47,7 +49,7 @@ class TransportCoverage(unittest.TestCase):
             'Authorization': 'Basic ckBleGFtcGxlLmludmFsaWQ6cmVhZC1maXh0dXJl',
         })
 
-    @patch('central_brain.onboarding.build_opener')
+    @patch('central_brain.transport.build_opener')
     def test_space_transport_ignores_links_without_next_relation(self, opener):
         opener.return_value.open.return_value = FixtureResponse(
             b'{"results":[],"_links":{"next":"/api/v2/spaces?cursor=body"}}',
@@ -56,7 +58,7 @@ class TransportCoverage(unittest.TestCase):
             'results': [], '_links': {'next': '/api/v2/spaces?cursor=body'},
         })
 
-    @patch('central_brain.onboarding.build_opener')
+    @patch('central_brain.transport.build_opener')
     def test_space_transport_rejects_multiple_next_headers(self, opener):
         opener.return_value.open.return_value = FixtureResponse(
             b'{"results":[]}', '</api/v2/spaces?cursor=one>; rel=next',
@@ -64,7 +66,7 @@ class TransportCoverage(unittest.TestCase):
         with self.assertRaisesRegex(SetupError, 'Ambiguous space pagination header'):
             get_json(ROOT + '/api/v2/spaces', READER)
 
-    @patch('central_brain.onboarding.build_opener')
+    @patch('central_brain.transport.build_opener')
     def test_transport_rejects_invalid_response_bodies(self, opener):
         for body, message in (
             (b' ' * 2_000_001, 'exceeded size limit'),
