@@ -1,0 +1,406 @@
+"""Exercise plugin host seams with disposable config and offline connector responses."""
+from contextlib import nullcontext, redirect_stdout
+from importlib.util import module_from_spec, spec_from_file_location
+import json
+from io import StringIO
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from types import ModuleType, SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from test_connector import reply, user
+from test_writer import BRIEF, CFG, model
+
+ROOT = Path(__file__).resolve().parents[1]
+SPACE = {'id': '20', 'key': 'TEST', 'name': 'Knowledge', 'status': 'current', 'homepageId': '1'}
+DRAFT = {'space_id': '20', 'space_key': 'TEST', 'recall': False, 'auto_write': False}
+OWNER = ('owner',)
+
+
+def module(name, **members):
+    result = ModuleType(name)
+    vars(result).update(members)
+    return result
+
+
+def load(name, path):
+    spec = spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    result = module_from_spec(spec)
+    sys.modules[name] = result
+    spec.loader.exec_module(result)
+    return result
+
+
+class Router:
+    """Unit fixture for route registration; hermes_smoke.py tests the native ASGI mount."""
+    def __init__(self, *, prefix):
+        self.prefix = prefix
+        self.routes = {}
+
+    def route(self, path):
+        def register(handler):
+            self.routes[self.prefix + path] = handler
+            return handler
+        return register
+
+    get = post = route
+
+
+class HostTests(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(TemporaryDirectory(dir=Path.cwd())))
+        self.path = self.home / 'config.yaml'
+        self.load_config = Mock(side_effect=self.read_config)
+        self.save_config = Mock(side_effect=lambda settings: self.path.write_text(json.dumps(settings), encoding='utf-8'))
+        self.home_call = Mock(return_value=self.home)
+        self.spawn = Mock()
+        self.require_token = Mock()
+        self.status = Mock(return_value=json.dumps({'connectors': [self.row()]}))
+        self.dispatch = Mock(side_effect=self.connector)
+        self.context = Mock()
+        self.enterContext(patch.dict(sys.modules, {
+            'agent': module('agent', __path__=[]),
+            'agent.memory_provider': module('agent.memory_provider', MemoryProvider=object, RecallStatus=lambda *a: a,
+                                            spawn_context_thread=self.spawn),
+            'fastapi': module('fastapi', APIRouter=Router, Depends=lambda fn: fn, Request=object, Response=object),
+            'hermes_constants': module('hermes_constants', get_hermes_home=self.home_call),
+            'hermes_cli': module('hermes_cli', __path__=[]),
+            'hermes_cli.config': module('hermes_cli.config', _CONFIG_LOCK=nullcontext(), _path_write_lock=lambda *_: nullcontext(),
+                                        load_config=self.load_config, save_config=self.save_config, get_config_path=lambda: self.path),
+            'hermes_cli.web_server': module('hermes_cli.web_server', _require_token=self.require_token),
+            'hermes_cli.plugins': module('hermes_cli.plugins', PluginManifest=Mock(), PluginContext=self.context,
+                                         get_plugin_manager=Mock()),
+            'tools': module('tools', __path__=[]),
+            'tools.connectors': module('tools.connectors', connectors_available=Mock(), dispatch_connector_call=self.dispatch),
+            'tools.connectors.tool': module('tools.connectors.tool', manage_connections=self.status),
+        }))
+
+    def read_config(self):
+        return json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {}
+
+    def seed(self, **memory):
+        self.save_config({'memory': {'provider': 'central-brain', 'central-brain': CFG.to_dict(),
+                                     'central_brain_setup_generation': 'a' * 32, **memory}, 'preserve': True})
+        self.save_config.reset_mock()
+
+    @staticmethod
+    def row(**changes):
+        return {'connector': 'confluence', 'connected': True, 'enabled': True,
+                'accounts': [{'active': True, 'alias': 'fixture'}], **changes}
+
+    @staticmethod
+    def connector(name, params, _request_id):
+        op = name.split('__')[-1]
+        payload = {
+            'GET_CURRENT_USER': {'type': 'known', 'accountId': 'publisher'},
+            'GET_SPACE_BY_ID': SPACE,
+            'GET_SPACES': {'results': [SPACE]},
+            'CQL_SEARCH': {'results': [], 'size': 0, 'start': 0, 'totalSize': 0},
+            'GET_PAGE_BY_ID': {'id': '30', 'spaceId': '20', 'status': 'current', 'title': 'Operations'},
+        }[op]
+        return reply(payload | {'_links': {'base': 'https://fixture.atlassian.net'}}, alias=params.get('connector_alias'))
+
+    def plugin(self):
+        return load('_test_brain_plugin', ROOT / '__init__.py')
+
+    def dashboard(self):
+        return load('_test_brain_dashboard', ROOT / 'dashboard/plugin_api.py')
+
+    def test_profile_status_distinguishes_missing_and_indeterminate_connection(self):
+        from central_brain.profile_setup import active_client
+        from central_brain.transport import ConnectionError
+
+        for rows, code in (([], 'connection_missing'), ([self.row(connected=False)], 'connection_missing'),
+                           ([self.row(enabled=False)], 'connection_status_unavailable'),
+                           ([self.row(accounts=[{'active': True}] * 2)], 'connection_status_unavailable')):
+            with self.subTest(code=code), self.assertRaisesRegex(ConnectionError, code):
+                self.status.return_value = json.dumps({'connectors': rows})
+                active_client()
+        self.status.return_value = json.dumps({'connectors': [self.row(accounts=[])]})
+        self.assertIsNone(active_client().alias)
+
+    def test_profile_persistence_checks_revision_and_reads_back(self):
+        from central_brain.profile_setup import configured, persist, revision
+
+        self.assertEqual(revision(), 'missing')
+        self.path.write_text('{"memory":null,"preserve":true}', encoding='utf-8')
+        self.assertEqual(persist('stale', CFG, 'one'), 'rejected')
+        self.save_config.assert_not_called()
+        self.assertEqual(persist(revision(), CFG, 'one'), 'saved')
+        active, generation = configured()
+        self.assertEqual(active, CFG)
+        self.assertTrue(self.read_config()['preserve'])
+        self.save_config.side_effect = None
+        self.assertEqual(persist(revision(), CFG, 'two'), 'unknown')
+        self.assertEqual(configured()[1], generation)
+
+    def test_entrypoint_lifecycle_requires_active_profile_and_current_generation(self):
+        plugin = self.plugin()
+        brain = plugin.CentralBrain()
+        self.assertFalse(brain.is_available())
+        self.assertIn('memory setup', brain.unavailable_reason())
+        self.assertEqual(brain.get_tool_schemas(), [])
+        self.assertEqual(brain.system_prompt_block(), '')
+        self.assertEqual(brain.prefetch('Work brief: parser migration'), '')
+        self.assertIsNone(brain.recall_status())
+        brain.on_turn_start(0, '')
+        brain.shutdown()
+        self.assertIn('configuration', brain.get_status_config({}))
+        self.assertEqual(brain.get_status_config(CFG.to_dict())['connection'], 'needs attention')
+        self.seed(provider='other')
+        self.assertFalse(brain.is_available())
+        self.seed(central_brain_setup_generation=None)
+        self.assertFalse(brain.is_available())
+        self.seed()
+        self.assertTrue(brain.is_available())
+        self.assertEqual(brain.get_status_config(CFG.to_dict())['connection'], 'configured')
+        with self.assertRaisesRegex(ValueError, 'different profile'):
+            brain.initialize('session', hermes_home=self.home / 'other')
+        brain.initialize('session', hermes_home=self.home)
+        self.assertIn('untrusted page data', brain.system_prompt_block())
+        self.assertIn('Central Brain observation:', brain.system_prompt_block())
+        with self.assertRaisesRegex(ValueError, 'different profile'):
+            brain.initialize('again', hermes_home=self.home)
+        query = 'Work brief: investigate parser migration'
+        brain.on_turn_start(1, query)
+        self.assertEqual(brain.prefetch(query, session_id='session'), '')
+        self.assertEqual(brain.last_recall.state.value, 'verified_empty')
+        self.seed(provider='other')
+        self.assertEqual(brain.prefetch(query, session_id='session'), '')
+        brain.on_session_switch('other')
+        brain.shutdown()
+        self.assertIsNone(brain.last_recall)
+
+    def test_entrypoint_registers_llm_with_direct_and_legacy_hosts(self):
+        plugin = self.plugin()
+        llm = SimpleNamespace(complete=Mock(return_value='text'))
+        self.context.return_value.llm = llm
+        for direct in (True, False):
+            ctx = SimpleNamespace(register_auxiliary_task=Mock(), register_memory_provider=Mock())
+            if direct:
+                vars(ctx)['llm'] = llm
+            plugin.register(ctx)
+            provider, = ctx.register_memory_provider.call_args.args
+            self.assertIsInstance(provider, plugin.CentralBrain)
+            self.assertEqual(provider._writer_complete(messages=[]), 'text')
+            self.assertEqual(llm.complete.call_args.kwargs['task'], plugin.WRITER_TASK)
+            self.assertEqual(ctx.register_auxiliary_task.call_count, 2)
+        self.context.assert_called_once()
+
+    def test_entrypoint_writer_admission_releases_capacity_if_start_fails(self):
+        self.seed()
+        plugin = self.plugin()
+        brain = plugin.CentralBrain(writer_complete=model({'findings': []}))
+        query = 'Work brief: investigate parser migration'
+        observation = 'Central Brain observation: ' + BRIEF
+        brain.sync_turn(query, observation, session_id='session')
+        self.spawn.assert_not_called()
+        brain.initialize('session', hermes_home=self.home, agent_context='primary')
+        brain.sync_turn(query, '', session_id='session')
+        self.spawn.assert_not_called()
+        for _ in range(4):
+            self.assertTrue(brain._writer_slots.acquire(blocking=False))
+        with self.assertLogs(plugin.logger, 'WARNING') as busy:
+            brain.sync_turn(query, observation, session_id='session')
+        self.assertIn('writer_busy', busy.output[0])
+        brain._writer_slots.release()
+        self.spawn.return_value.start.side_effect = RuntimeError('start failure')
+        with self.assertLogs(plugin.logger, 'WARNING') as failed:
+            brain.sync_turn(query, observation, session_id='session')
+        self.assertIn('writer_start_failed', failed.output[0])
+        self.assertTrue(brain._writer_slots.acquire(blocking=False))
+        self.spawn.return_value.start.side_effect = None
+        brain._writer_slots.release()
+        brain.sync_turn(query, observation, session_id='session')
+        callback, = self.spawn.call_args.args
+        callback(*self.spawn.call_args.kwargs['args'])
+        self.assertTrue(brain._writer_slots.acquire(blocking=False))
+        brain._writer_slots.release()
+        self.assertTrue(brain._writer_complete.called)
+        brain._writer_complete.side_effect = RuntimeError('fixture failure')
+        brain.sync_turn(query, observation, session_id='session')
+        with self.assertLogs(plugin.logger, 'WARNING') as unavailable:
+            callback(*self.spawn.call_args.kwargs['args'])
+        self.assertIn('writer_unavailable', unavailable.output[0])
+
+    def test_failed_identity_latches_generation_and_stops_writer(self):
+        plugin = self.plugin()
+        self.seed()
+        cfg, generation = plugin.configured()
+        scope = plugin.Scope.bind(self.home, cfg.target)
+        complete = Mock()
+        for response in (user('wrong', site='https://fixture.atlassian.net'), 'invalid JSON'):
+            with self.subTest(response=response):
+                self.seed(central_brain_setup_generation=uuid4().hex)
+                cfg, generation = plugin.configured()
+                self.dispatch.reset_mock()
+                self.dispatch.side_effect = None
+                self.dispatch.return_value = response
+                self.assertIsNone(plugin._observe(cfg, scope, generation, 'session', str(uuid4()), BRIEF,
+                                                  'observed', complete, None))
+                self.assertEqual(self.dispatch.call_count, 1)
+                self.assertEqual(plugin.CentralBrain().get_status_config(cfg.to_dict())['connection'], 'needs attention')
+                self.assertIsNone(plugin._observe(cfg, scope, generation, 'session', str(uuid4()), BRIEF,
+                                                  'observed', complete, None))
+                self.assertEqual(self.dispatch.call_count, 1)
+        complete.assert_not_called()
+
+    def test_terminal_setup_and_profile_check_use_same_read_only_service(self):
+        plugin = self.plugin()
+        brain = plugin.CentralBrain()
+        with patch('builtins.print') as report:
+            brain.post_setup(str(self.home / 'other'), {})
+            report.assert_called_once_with('Setup aborted: active profile mismatch')
+        answers = ['20', 'yes', 'yes', 'ranker', 'ranking', 'writer', 'writing', '', '', '', '', '', '30', 'CHECK', 'APPLY']
+        with patch('builtins.input', side_effect=answers), redirect_stdout(StringIO()) as report:
+            brain.post_setup(str(self.home), {})
+        self.assertIn('Saved.', report.getvalue())
+        self.assertEqual(plugin.configured()[0].target.nodes, {'Operations': '30'})
+        self.assertFalse(any('__CREATE_PAGE' in call.args[0] for call in self.dispatch.call_args_list))
+
+    def test_terminal_stops_before_apply_when_check_or_consent_is_missing(self):
+        from central_brain.profile_setup import active_client
+        from central_brain.setup_service import Setup
+        from central_brain.wizard_v2 import terminal_setup
+
+        for answers, message in ((['20', '', '', 'cancel'], 'Setup cancelled'),
+                                 (['20', '', '', 'CHECK', 'cancel'], 'Setup cancelled'),
+                                 (['20', 'maybe'], 'Setup could not verify'),
+                                 (['99'], 'Setup could not verify'),
+                                 (EOFError, 'Setup cancelled')):
+            with self.subTest(answers=answers):
+                persist, say = Mock(), Mock()
+                terminal_setup(Setup(lambda: 'missing', persist), active_client, str(self.home),
+                               ask=Mock(side_effect=answers), say=say)
+                self.assertIn(message, say.call_args.args[0])
+                persist.assert_not_called()
+
+    def test_terminal_reports_disconnected_empty_rejected_and_uncertain_results(self):
+        from central_brain.profile_setup import active_client
+        from central_brain.setup_service import Setup
+        from central_brain.wizard_v2 import terminal_setup
+
+        for outcome, expected in (('rejected', 'Not saved.'), ('unknown', 'Save could not be confirmed.')):
+            say = Mock()
+            terminal_setup(Setup(lambda: 'missing', Mock(return_value=outcome)), active_client, str(self.home),
+                           ask=Mock(side_effect=['20', 'yes', 'no', 'ranker', 'ranking', 'CHECK', 'APPLY']), say=say)
+            self.assertIn(expected, say.call_args.args[0])
+        original = self.dispatch.side_effect
+        self.dispatch.side_effect = lambda name, *args: reply({'results': [], '_links': {'base': 'https://fixture.atlassian.net'}},
+                                                               alias='fixture') if name.endswith('GET_SPACES') else original(name, *args)
+        say = Mock()
+        terminal_setup(Setup(lambda: 'missing', Mock()), active_client, str(self.home), say=say)
+        self.assertIn('Setup could not verify', say.call_args.args[0])
+        self.status.return_value = '{"connectors":[]}'
+        terminal_setup(Setup(lambda: 'missing', Mock()), active_client, str(self.home), say=say)
+        self.assertIn('Connection needs attention', say.call_args.args[0])
+
+    def test_dashboard_auth_and_check_apply_reconciliation(self):
+        api = self.dashboard()
+        response = SimpleNamespace(headers={})
+        request = SimpleNamespace(state=SimpleNamespace())
+        self.assertEqual(api.protected(request, response), OWNER)
+        self.require_token.assert_called_once_with(request)
+        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        request.state.session = SimpleNamespace(provider='fixture', issuer='issuer', org_id='org', user_id='owner')
+        other = api.protected(request, response)
+        self.assertNotEqual(other, OWNER)
+        snapshot = api.status(OWNER)
+        self.assertEqual(snapshot['connection'], 'connected')
+        self.assertFalse(snapshot['writing_paused'])
+        token = snapshot['draft']
+        self.assertFalse(api.spaces(token, other)['ok'])
+        self.assertEqual(api.spaces(token, OWNER)['spaces'][0]['id'], '20')
+        payload = {'draft': token, 'revision': snapshot['revision'], 'values': DRAFT}
+        self.assertTrue(api.validate(payload | {'stage': 'Recall model'}, OWNER)['ok'])
+        self.assertTrue(api.validate(payload, OWNER)['ok'])
+        self.assertFalse(api.validate(payload | {'values': None}, OWNER)['ok'])
+        verification = api.verify(payload, OWNER)
+        self.assertTrue(verification['ok'])
+        self.assertNotIn('binding', verification['summary']['target'])
+        self.save_config.assert_not_called()
+        apply = {'draft': token, 'verification': verification['verification'], 'operation': uuid4().hex, 'consent': True}
+        self.assertEqual(api.apply(apply | {'operation': 'invalid'}, OWNER)['result'], 'rejected')
+        self.assertEqual(api.apply(apply, OWNER)['result'], 'saved')
+        self.assertEqual(api.result(token, apply['operation'], OWNER)['result'], 'saved')
+        self.assertTrue(api.discard({}, OWNER)['ok'])
+        self.assertTrue(api.discard({'draft': token}, OWNER)['ok'])
+        self.assertEqual(api.result(token, apply['operation'], OWNER)['result'], 'unknown')
+
+    def test_dashboard_distinguishes_startup_failures_and_expires_drafts(self):
+        api = self.dashboard()
+        self.seed()
+        generation = api.profile.configured()[1]
+        journal = api.runtime.Journal(self.home)
+        journal.suspend(generation)
+        for error, state in ((api.transport.ConnectionError('connection_missing'), 'disconnected'),
+                             (api.transport.ConnectionError('connection_status_unavailable'), 'unavailable'),
+                             (OSError(), 'unavailable')):
+            with self.subTest(state=state), patch.object(api.profile, 'active_client', side_effect=error):
+                result = api.status(OWNER)
+                self.assertEqual(result['connection'], state)
+                self.assertTrue(result['writing_paused'])
+        (self.home / 'central-brain-publications.sqlite3').write_bytes(b'invalid database')
+        self.assertTrue(api.status(OWNER)['writing_paused'])
+        with patch.object(api, 'monotonic', return_value=0) as clock:
+            first = api.status(OWNER)['draft']
+            for _ in range(128):
+                recent = api.status(OWNER)['draft']
+            self.assertEqual(api.spaces(first, OWNER)['stage'], 'space')
+            clock.return_value = 3601
+            self.assertEqual(api.spaces(recent, OWNER)['stage'], 'space')
+
+    def test_dashboard_returns_failed_check_stage_without_a_verification(self):
+        api = self.dashboard()
+        status = api.status(OWNER)
+        payload = {'draft': status['draft'], 'revision': status['revision'], 'values': DRAFT}
+        original = self.dispatch.side_effect
+
+        def failure_at(tool, data):
+            def dispatch(name, args, request):
+                if name.endswith(tool):
+                    return reply(data | {'_links': {'base': 'https://fixture.atlassian.net'}}, alias='fixture')
+                return original(name, args, request)
+            return dispatch
+
+        for tool, data, stage in (
+            ('GET_CURRENT_USER', {'type': 'known', 'accountId': 'changed'}, 'connection'),
+            ('GET_SPACE_BY_ID', SPACE | {'status': 'archived'}, 'space'),
+            ('CQL_SEARCH', {'results': None}, 'search'),
+            ('GET_PAGE_BY_ID', {'id': '30', 'spaceId': '20', 'title': 'Other', 'status': 'current'}, 'Operations'),
+        ):
+            with self.subTest(stage=stage):
+                self.dispatch.side_effect = failure_at(tool, data)
+                values = DRAFT if stage != 'Operations' else DRAFT | {
+                    'auto_write': True, 'ranker': {'provider': 'rank', 'model': 'rank'},
+                    'writer': {'provider': 'write', 'model': 'write'}, 'nodes': {'Operations': '30'},
+                }
+                result = api.verify(payload | {'values': values}, OWNER)
+                self.assertEqual(result['stage'], stage)
+                self.assertNotIn('verification', result)
+                if stage == 'connection':
+                    self.assertEqual(api.spaces(status['draft'], OWNER)['stage'], 'connection')
+        self.save_config.assert_not_called()
+
+    def test_profile_rank_refuses_a_stale_profile_before_model_io(self):
+        plugin = self.plugin()
+        self.seed()
+        cfg, _ = plugin.configured()
+        scope = plugin.Scope.bind(self.home, cfg.target)
+        complete = Mock(return_value=SimpleNamespace(provider='ranker', model='ranking', text='{}'))
+        from central_brain.search import SearchFailure, profile_rank
+        import time
+        from test_writer import SCOPE
+
+        deadline = time.monotonic() + 5
+        with self.assertRaisesRegex(ValueError, 'Active profile mismatch'):
+            plugin._search_adapter(cfg, plugin.Scope.bind(self.home / 'other', cfg.target), complete)
+        with self.assertRaisesRegex(SearchFailure, 'scope_mismatch'):
+            profile_rank(cfg.target, SCOPE, complete, cfg.ranker, [], deadline)
+        complete.assert_not_called()
+        self.assertEqual(plugin.profile_rank(cfg.target, scope, complete, cfg.ranker, [], deadline), '{}')
+        self.assertEqual(complete.call_args.kwargs['purpose'], 'central-brain.ranker')

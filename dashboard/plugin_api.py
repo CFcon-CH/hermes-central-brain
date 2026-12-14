@@ -1,0 +1,180 @@
+"""Authenticated, profile-aware backend for the Central Brain Settings page."""
+
+from importlib import import_module
+from pathlib import Path
+import sys
+from threading import Lock
+from time import monotonic
+from types import ModuleType
+from typing import Annotated
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, Request, Response
+
+from hermes_constants import get_hermes_home
+
+# Hermes loads the dashboard as a standalone module. Scope sibling imports to this plugin copy.
+_package = f'{__name__}._core'
+_namespace = ModuleType(_package)
+_namespace.__path__ = [str(Path(__file__).resolve().parents[1] / 'central_brain')]
+sys.modules[_package] = _namespace
+profile = import_module('.profile_setup', _package)
+checks = import_module('.setup_service', _package)
+setup = import_module('.setup_v2', _package)
+contracts = import_module('.onboarding', _package)
+models = import_module('.contracts', _package)
+transport = import_module('.transport', _package)
+runtime = import_module('.observation_runtime', _package)
+
+
+def protected(request: Request, response: Response):
+    # Import after route mounting: importing the server while its mount lock is held deadlocks.
+    from hermes_cli.web_server import _require_token
+    _require_token(request)
+    response.headers['Cache-Control'] = 'no-store'
+    session = getattr(request.state, 'session', None)
+    if session is not None:
+        return ('interactive', session.provider, session.issuer, session.org_id, session.user_id)
+    # A native/loopback admission is same-owner. The random draft capability
+    # further separates windows under that owner. Hosted IPC carries admission only.
+    return ('owner',)
+
+
+Owner = Annotated[tuple, Depends(protected)]
+router = APIRouter(prefix='/setup')
+service = checks.Setup(profile.revision, profile.persist)
+_lock = Lock()
+_drafts = {}
+
+
+def _key(token, owner):
+    return (str(get_hermes_home().resolve()), (owner, token))
+
+
+def _validate_uuid(token):
+    if not isinstance(token, str) or len(token) != 32 or UUID(token).hex != token:
+        raise ValueError
+    return token
+
+
+def _draft(token, owner):
+    key = _key(_validate_uuid(token), owner)
+    with _lock:
+        row = _drafts.get(key)
+        if row is None or row[2] <= monotonic():
+            _drafts.pop(key, None)
+            raise ValueError
+        _drafts[key] = (row[0], row[1], monotonic() + 3600)
+        return key, row[0], row[1]
+
+
+def _error(stage, message):
+    return {'ok': False, 'stage': stage, 'message': message}
+
+
+def _writing_paused():
+    try:
+        config, generation = profile.configured()
+    except contracts.SetupError:
+        return False
+    try:
+        return config.features.auto_write and runtime.Journal(get_hermes_home()).suspended(generation)
+    except contracts.SetupError:
+        return True
+
+
+@router.get('/status')
+def status(owner: Owner):
+    paused = _writing_paused()
+    try:
+        client = profile.active_client()
+        binding = client.identity()
+        revision = profile.revision()
+    except transport.ConnectionError as error:
+        state = 'disconnected' if str(error) == 'connection_missing' else 'unavailable'
+        return {'connection': state, 'nodes': contracts.NODES, 'writing_paused': paused}
+    except (OSError, transport.ConnectorError):
+        return {'connection': 'unavailable', 'nodes': contracts.NODES, 'writing_paused': paused}
+    token = uuid4().hex
+    with _lock:
+        if len(_drafts) >= 128:
+            _drafts.pop(next(iter(_drafts)))
+        _drafts[_key(token, owner)] = (client, binding, monotonic() + 3600)
+    return {'connection': 'connected', 'alias': binding.alias, 'draft': token, 'revision': revision,
+            'nodes': contracts.NODES, 'writing_paused': paused}
+
+
+@router.get('/spaces')
+def spaces(draft: str, owner: Owner):
+    try:
+        _, client, binding = _draft(draft, owner)
+        return {'ok': True, 'spaces': setup.discover_spaces(client, binding)}
+    except transport.ConnectionError:
+        return _error('connection', 'Connection changed. Refresh in the Connection step.')
+    except ValueError:
+        return _error('space', 'Could not list all current spaces. Refresh or retry.')
+
+
+@router.post('/validate')
+def validate(payload: dict, owner: Owner):
+    try:
+        _, _, binding = _draft(payload.get('draft'), owner)
+        values = contracts.obj(payload.get('values'))
+        if payload.get('stage') == 'Recall model':
+            setup.model_targets(values, models.FeatureFlags(values.get('recall'), values.get('auto_write')))
+        else:
+            setup.draft_config(binding, values)
+        return {'ok': True}
+    except ValueError:
+        return _error('draft', 'Complete the destination, model targets, and mapped parents before continuing.')
+
+
+@router.post('/check')
+def verify(payload: dict, owner: Owner):
+    progress = {}
+    try:
+        key, client, binding = _draft(payload.get('draft'), owner)
+        checked = service.verify(*key, client, binding, payload.get('values'), payload.get('revision'),
+                                 progress=progress.__setitem__)
+        config = checked.config
+        summary = config.to_dict()
+        del summary['target']['binding']
+        return {'ok': True, 'verification': checked.id, 'summary': summary, 'stages': progress}
+    except transport.ConnectionError:
+        failure = _error('connection', 'Connection needs attention. Refresh and check again.')
+    except (OSError, ValueError):
+        stage = next((name for name, outcome in progress.items() if outcome == 'failed'), None)
+        if stage is None:
+            stage = 'search' if 'space' in progress else 'space'
+        failure = _error(stage, 'Read-only check failed. Correct the selection or retry.')
+    return failure | {'stages': progress}
+
+
+@router.post('/apply')
+def apply(payload: dict, owner: Owner):
+    try:
+        key, _, _ = _draft(payload.get('draft'), owner)
+        operation = _validate_uuid(payload.get('operation'))
+        verification = _validate_uuid(payload.get('verification'))
+    except ValueError:
+        return {'result': 'rejected'}
+    return {'result': service.apply(*key, verification, operation, payload.get('consent'))}
+
+
+@router.get('/result')
+def result(draft: str, operation: str, owner: Owner):
+    try:
+        key, _, _ = _draft(draft, owner)
+        return {'result': service.result(*key, _validate_uuid(operation))}
+    except ValueError:
+        return {'result': 'unknown'}
+
+
+@router.post('/discard')
+def discard(payload: dict, owner: Owner):
+    key = _key(payload.get('draft'), owner) if isinstance(payload.get('draft'), str) else None
+    if key is not None:
+        with _lock:
+            _drafts.pop(key, None)
+        service.discard(*key)
+    return {'ok': True}

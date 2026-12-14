@@ -1,55 +1,134 @@
-"""The one bounded JSON-over-HTTPS exchange shared by setup, search and publication."""
+"""Allowlisted Hermes Confluence operations and a per-write connection guard."""
 from __future__ import annotations
 
-import base64
 import json
 import re
 from dataclasses import dataclass
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from typing import Protocol
+from uuid import uuid4
 
-Credentials = tuple[str, str]
-_NEXT_LINK = re.compile(r'<([^>]+)>\s*;\s*rel\s*=\s*"?next"?(?=\s*(?:[,;]|$))')
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+_SITE = re.compile(r'https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.atlassian\.net')
+_READS = frozenset({'GET_CURRENT_USER', 'GET_SPACES', 'GET_SPACE_BY_ID', 'CQL_SEARCH',
+                    'GET_PAGE_BY_ID', 'GET_LABELS_FOR_PAGE'})
+_WRITES = frozenset({'CREATE_PAGE', 'UPDATE_PAGE', 'ADD_CONTENT_LABEL'})
 
 
-class ResponseTooLarge(ValueError):
-    """The body exceeded the caller's limit; it was not parsed."""
+class ConnectorError(ValueError):
+    """Safe diagnostic only; never include a connector response or request payload."""
+
+
+class ConnectionError(ConnectorError):
+    """The chosen connection needs attention before publishing."""
+
+
+class Dispatch(Protocol):
+    def __call__(self, name: str, arguments: dict, request_id: str, /) -> str: ...
+
+
+def hermes_dispatch(name: str, arguments: dict, request_id: str) -> str:
+    # Private Hermes seam; verified off-turn in the plugin hook and dashboard backend.
+    from tools.connectors import dispatch_connector_call
+    return dispatch_connector_call(name, arguments, request_id)
+
+
+def response_site(data: dict) -> str:
+    try:
+        base = data['_links']['base'].removesuffix('/').removesuffix('/wiki')
+    except (AttributeError, KeyError, TypeError):
+        raise ConnectionError('connection_site_unverified') from None
+    if not _SITE.fullmatch(base):
+        raise ConnectionError('connection_site_unverified')
+    return base
 
 
 @dataclass(frozen=True)
-class Reply:
-    status: int
-    content_type: str
-    body: bytes
-    links: str  # All Link header values, comma-joined.
+class Binding:
+    alias: str | None
+    account_id: str
+    site: str
 
-    @property
-    def next_links(self) -> list[str]:
-        return _NEXT_LINK.findall(self.links)
+    def __post_init__(self):
+        if self.alias is not None and (not isinstance(self.alias, str) or
+                                       not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}', self.alias)):
+            raise ConnectionError('invalid_connection_alias')
+        if not isinstance(self.account_id, str) or not re.fullmatch(r'[a-zA-Z0-9:_-]{1,256}', self.account_id):
+            raise ConnectionError('connection_identity_unverified')
+        if not isinstance(self.site, str) or not _SITE.fullmatch(self.site):
+            raise ConnectionError('connection_site_unverified')
 
 
-def exchange(method: str, url: str, auth: Credentials | None, payload=None, *,
-             timeout: float, limit: int) -> Reply:
-    """Send one request without redirects and read at most ``limit`` bytes.
+class Confluence:
+    def __init__(self, dispatch: Dispatch = hermes_dispatch, *, alias=None, suspend=None, is_current=None):
+        self.dispatch = dispatch
+        self.alias = alias
+        self.suspend = suspend
+        self.is_current = is_current
+        self.suspended = False
 
-    Transport and HTTP errors propagate unchanged so each caller maps them to its own stable codes.
-    """
-    headers = {'Accept': 'application/json'}
-    if auth is not None:
-        headers['Authorization'] = 'Basic ' + base64.b64encode(':'.join(auth).encode()).decode('ascii')
-    data = None
-    if payload is not None:
-        headers['Content-Type'] = 'application/json'
-        data = json.dumps(payload).encode('utf-8')
-    request = Request(url, data=data, headers=headers, method=method)
-    with build_opener(NoRedirect()).open(request, timeout=timeout) as response:
-        body = response.read(limit + 1)
-        reply = Reply(response.status, response.headers.get_content_type(), body,
-                      ','.join(response.headers.get_all('Link', [])))
-    if len(body) > limit:
-        raise ResponseTooLarge('Response exceeded size limit')
-    return reply
+    def _call(self, operation: str, args: dict) -> dict:
+        if 'connector_alias' in args:
+            raise ConnectorError('connector_alias_override')
+        params = args if self.alias is None else args | {'connector_alias': self.alias}
+        try:
+            raw = self.dispatch('connectors__confluence__' + operation, params, str(uuid4()))
+            if not isinstance(raw, str) or len(raw) > 2_000_000:
+                raise ValueError
+            wire = json.loads(raw)
+            if 'error' in wire:
+                code = wire['error'].get('code') if isinstance(wire['error'], dict) else None
+                if code in ('ALIAS_UNKNOWN', 'CONNECTION_REQUIRED', 'CONNECTION_REVOKED'):
+                    raise ConnectionError('connection_needs_attention')
+                raise ConnectorError('connector_call_failed')
+            response = wire['response']
+            if response['successful'] is not True:
+                raise ConnectorError('connector_call_failed')
+            if self.alias is not None and wire.get('account') != self.alias:
+                raise ConnectionError('connection_alias_mismatch')
+            data = response['data']
+            if not isinstance(data, dict):
+                raise ValueError
+            return data
+        except ConnectorError:
+            raise
+        except Exception:
+            raise ConnectorError('connector_response_unavailable') from None
+
+    def read(self, operation: str, args: dict, *, site: str | None = None) -> dict:
+        if operation not in _READS:
+            raise ConnectorError('unknown_connector_read')
+        data = self._call(operation, args)
+        if site is not None and response_site(data) != site:
+            raise ConnectionError('connection_site_mismatch')
+        return data
+
+    def identity(self) -> Binding:
+        data = self.read('GET_CURRENT_USER', {})
+        account = data.get('accountId')
+        if data.get('type') != 'known' or not isinstance(account, str):
+            raise ConnectionError('connection_identity_unverified')
+        return Binding(self.alias, account, response_site(data))
+
+    def write(self, expected: Binding, operation: str, args: dict) -> dict:
+        if operation not in _WRITES:
+            raise ConnectorError('unknown_connector_write')
+        if self.suspended:
+            raise ConnectionError('connection_needs_attention')
+        try:
+            if self.identity() != expected:
+                raise ConnectionError('connection_binding_mismatch')
+        except ConnectorError:
+            self._hold()
+            raise ConnectionError('connection_needs_attention') from None
+        if self.is_current is not None and not self.is_current():
+            raise ConnectorError('auto_write_disabled_or_reconfigured')
+        # Selector resolution is not atomic with the identity probe; documented in the setup spec.
+        try:
+            return self._call(operation, args)
+        except ConnectionError:
+            self._hold()
+            raise
+
+    def _hold(self):
+        self.suspended = True
+        if self.suspend is not None:
+            self.suspend()

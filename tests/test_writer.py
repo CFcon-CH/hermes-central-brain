@@ -6,12 +6,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from central_brain.contracts import Candidate, ConfigV1, FeatureFlags, ModelTarget, Scope, TurnEvidence
-from central_brain.onboarding import VerifiedTarget
+from central_brain.contracts import Candidate, ConfigV2, ConnectorTarget, FeatureFlags, ModelTarget, Scope, TurnEvidence
+from central_brain.transport import Binding
 
-TARGET = VerifiedTarget('https://fixture.atlassian.net', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
-                        '20', 'TEST', {'Operations': '30'}, 'reader', 'publisher')
-CFG = ConfigV1(TARGET, features=FeatureFlags(True, True), ranker=ModelTarget('ranker', 'ranking'),
+TARGET = ConnectorTarget(Binding('fixture', 'publisher', 'https://fixture.atlassian.net'),
+                         '20', 'TEST', {'Operations': '30'})
+CFG = ConfigV2(TARGET, features=FeatureFlags(True, True), ranker=ModelTarget('ranker', 'ranking'),
                writer=ModelTarget('writer', 'writing'))
 SCOPE = Scope.bind(Path.cwd(), TARGET)
 BRIEF = 'The parser accepts an empty list without a fallback.'
@@ -142,3 +142,40 @@ class WriterTests(unittest.TestCase):
         complete.return_value.provider = 'different'
         with self.assertRaises(ObservationError):
             ObservationWriter(CFG, SCOPE, complete).extract(TURN, deadline=deadline())
+
+    def test_writer_rejects_invalid_turn_metadata_before_model_io(self):
+        from central_brain.observation_writer import ObservationError, ObservationWriter, marked_brief
+        complete = Mock()
+        self.assertIsNone(marked_brief('x' * 32_769))
+        with self.assertRaisesRegex(ObservationError, 'scope_mismatch'):
+            ObservationWriter(CFG, replace(SCOPE, space_id='99'), complete)
+        for config, evidence, cutoff, reason in (
+            (CFG, replace(TURN, measured=1), deadline(), 'invalid_evidence'),
+            (CFG, replace(TURN, session_id='unlabelable session'), deadline(), 'session_label_unavailable'),
+            (replace(CFG, features=FeatureFlags(), ranker=None, writer=None, target=replace(TARGET, nodes={})),
+             TURN, deadline(), 'writer_not_configured'),
+            (CFG, TURN, 0, 'deadline_exceeded'),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ObservationError, reason):
+                ObservationWriter(config, SCOPE, complete).extract(evidence, deadline=cutoff)
+        complete.assert_not_called()
+
+    def test_writer_handles_invalid_json_and_model_failure_without_private_details(self):
+        from central_brain.observation_writer import ObservationError, ObservationWriter
+        for raw in ('{"findings":[],"findings":[]}', '{', None):
+            complete = model({'findings': []})
+            complete.return_value.text = raw
+            with self.subTest(raw=raw), self.assertRaisesRegex(ObservationError, '^invalid_model_schema$'):
+                ObservationWriter(CFG, SCOPE, complete).extract(TURN, deadline=deadline())
+        with self.assertRaisesRegex(ObservationError, '^writer_model_unavailable$'):
+            ObservationWriter(CFG, SCOPE, Mock(side_effect=RuntimeError('private fixture'))).extract(TURN, deadline=deadline())
+
+    def test_uncited_or_invalid_publication_metadata_is_rejected(self):
+        from central_brain.observation_writer import ObservationError, ObservationWriter, valid_finding
+        payload = {'findings': [{'quote': BRIEF, 'node': 'Operations', 'replace_page_id': '41'}]}
+        with self.assertRaisesRegex(ObservationError, 'ungrounded_replacement'):
+            ObservationWriter(CFG, SCOPE, model(payload)).extract(replace(TURN, related_pages=(RELATED,)), deadline=deadline())
+        finding, = ObservationWriter(CFG, SCOPE, model(FOUND)).extract(TURN, deadline=deadline())
+        for change in ({'revisions': ('bad',)}, {'revisions': []}, {'turn_id': 'bad'}):
+            with self.subTest(change=change):
+                self.assertFalse(valid_finding(replace(finding, **change), TARGET.nodes))

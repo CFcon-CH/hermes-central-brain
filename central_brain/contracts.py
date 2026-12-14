@@ -1,4 +1,4 @@
-"""Central Brain public configuration and adapter contracts, version 1."""
+"""Central Brain v2 settings and scoped adapter contracts."""
 from __future__ import annotations
 
 import os
@@ -8,13 +8,14 @@ from enum import Enum
 from pathlib import Path
 from typing import Literal, Protocol
 
-from .onboarding import SetupError, VerifiedTarget, cloud_uuid, node_map, numeric_id, site_origin
+from .onboarding import SetupError, node_map, numeric_id
+from .transport import Binding, ConnectorError
 
-CONFIG_VERSION = 1
+CONFIG_VERSION = 2
 ADAPTER_VERSION = 1
 # Kherep evidence axis: every value is readable; an observation run writes only confirmed or assumed.
 EVIDENCE_LABELS = frozenset({'evidence-confirmed', 'evidence-assumed', 'evidence-refuted', 'evidence-superseded'})
-QUARANTINE_LABEL = 'status-pending-deletion'
+
 
 
 @dataclass(frozen=True)
@@ -40,82 +41,72 @@ class FeatureFlags:
             raise SetupError('Recall and Auto-Write require boolean flags')
 
 
-def _check_target(target: VerifiedTarget) -> None:
-    if target.site != site_origin(target.site) or target.space_id != numeric_id(target.space_id):
-        raise SetupError('Non-canonical target binding')
-    cloud_uuid(target.cloud_id)
-    if target.nodes != node_map(target.nodes):
-        raise SetupError('Non-canonical node binding')
-    if (not isinstance(target.space_key, str) or not 0 < len(target.space_key) <= 255 or
-            not target.space_key.isprintable()):
-        raise SetupError('Invalid space key')
-    accounts = [target.reader_account_id]
-    if target.publisher_account_id is not None:
-        accounts.append(target.publisher_account_id)
-    if any(not isinstance(a, str) or not re.fullmatch(r'[a-zA-Z0-9:_-]{1,256}', a) for a in accounts):
-        raise SetupError('Invalid Atlassian account ID')
+@dataclass(frozen=True)
+class ConnectorTarget:
+    binding: Binding
+    space_id: str
+    space_key: str
+    nodes: dict[str, str]
+
+    def __post_init__(self):
+        if self.space_id != numeric_id(self.space_id) or self.nodes != node_map(self.nodes):
+            raise SetupError('Non-canonical Central Brain destination')
+        if not isinstance(self.space_key, str) or not re.fullmatch(r'~?[a-zA-Z0-9_-]{1,128}', self.space_key):
+            raise SetupError('Invalid space key')
+
+    @property
+    def site(self):
+        return self.binding.site
 
 
 @dataclass(frozen=True)
-class ConfigV1:
-    target: VerifiedTarget
-    search_backend: Literal['model', 'twg'] = 'model'
-    features: FeatureFlags = FeatureFlags()
+class ConfigV2:
+    target: ConnectorTarget
+    features: FeatureFlags
     ranker: ModelTarget | None = None
     writer: ModelTarget | None = None
 
     def __post_init__(self):
-        _check_target(self.target)
-        if self.search_backend not in ('model', 'twg'):
-            raise SetupError('Choose model or twg as the search backend')
-        searching = self.features.recall or self.features.auto_write  # Auto-Write searches before writing.
-        if searching and self.search_backend == 'model' and self.ranker is None:
-            raise SetupError('Model search requires an explicit ranker')
-        if not self.features.auto_write:
-            return
-        if self.target.publisher_account_id is None:
-            raise SetupError('Auto-Write requires a verified publisher')
-        if self.writer is None:
-            raise SetupError('Auto-Write requires an explicit writer model')
-        if not self.target.nodes:
-            raise SetupError('Auto-Write requires at least one mapped space node')
+        if bool(self.ranker) != (self.features.recall or self.features.auto_write):
+            raise SetupError('An explicit ranker is required when automation is enabled')
+        if bool(self.writer) != self.features.auto_write or bool(self.target.nodes) != self.features.auto_write:
+            raise SetupError('Auto-Write requires an explicit writer and mapped nodes')
 
-    def to_dict(self) -> dict:
-        data = {key: value for key, value in asdict(self).items() if value is not None}
-        data['target'] = {key: value for key, value in data['target'].items() if value is not None}
-        return {'schema_version': CONFIG_VERSION, **data}
+    def to_dict(self):
+        data = asdict(self)
+        return {'schema_version': CONFIG_VERSION, **{key: value for key, value in data.items() if value is not None}}
 
     @classmethod
-    def from_dict(cls, data: dict) -> ConfigV1:
-        if not isinstance(data, dict) or type(data.get('schema_version')) is not int or data['schema_version'] != CONFIG_VERSION:
-            raise SetupError('Unsupported Central Brain configuration version')
-        required = {'schema_version', 'target', 'search_backend', 'features'}
-        if not required <= data.keys() <= required | {'ranker', 'writer'}:
-            raise SetupError('Invalid Central Brain configuration fields')
+    def from_dict(cls, data):
         try:
+            if type(data['schema_version']) is not int or data['schema_version'] != CONFIG_VERSION:
+                raise SetupError('Run Central Brain setup to replace legacy settings')
+            if set(data) - {'schema_version', 'target', 'features', 'ranker', 'writer'}:
+                raise SetupError('Invalid Central Brain configuration fields')
+            target = dict(data['target'])
+            binding = Binding(**({'alias': None} | target.pop('binding')))
+            target.setdefault('nodes', {})
             flags = data['features']
-            if not isinstance(flags, dict) or flags.keys() != {'recall', 'auto_write'}:
+            if flags.keys() != {'recall', 'auto_write'}:
                 raise SetupError('Both Central Brain feature flags must be specified')
-            return cls(
-                target=VerifiedTarget(**({'nodes': {}, 'publisher_account_id': None} | data['target'])),
-                search_backend=data['search_backend'],
-                features=FeatureFlags(**flags),
-                ranker=None if data.get('ranker') is None else ModelTarget(**data['ranker']),
-                writer=None if data.get('writer') is None else ModelTarget(**data['writer']),
-            )
-        except (TypeError, AttributeError):
-            raise SetupError('Invalid Central Brain configuration values') from None
+            ranker = data.get('ranker')
+            writer = data.get('writer')
+            return cls(ConnectorTarget(binding=binding, **target), FeatureFlags(**flags),
+                       None if ranker is None else ModelTarget(**ranker),
+                       None if writer is None else ModelTarget(**writer))
+        except (TypeError, KeyError, AttributeError, ConnectorError):
+            raise SetupError('Invalid Central Brain v2 configuration; run setup') from None
 
 
 @dataclass(frozen=True)
 class Scope:
-    cloud_id: str
+    site_id: str
     space_id: str
     profile_home: str   # Local-only; do not serialize to Confluence or model requests.
 
     @classmethod
-    def bind(cls, home: Path, target: VerifiedTarget) -> Scope:
-        return cls(cloud_uuid(target.cloud_id), numeric_id(target.space_id), os.path.normcase(str(home.resolve())))
+    def bind(cls, home: Path, target: ConnectorTarget) -> Scope:
+        return cls(target.site, target.space_id, os.path.normcase(str(home.resolve())))
 
 
 @dataclass(frozen=True)
@@ -184,6 +175,7 @@ class TurnEvidence:
     captured_at: str  # UTC timestamp fixed when the turn was admitted.
     measured: bool = False  # Only a trusted local collector may attest direct measurement.
     related_pages: tuple[Candidate, ...] = ()  # Search-before-write locators and titles, never placement.
+    disposition: Literal['observed', 'withdrawn', 'reconfirmed'] = 'observed'
 
 
 @dataclass(frozen=True)
@@ -198,6 +190,9 @@ class Finding:
     writer: str  # Hermes provider/model that extracted the finding.
     revisions: tuple[str, ...] = ()
     related_page_ids: tuple[str, ...] = ()
+    replace_page_id: str | None = None
+    outdated: bool = False
+    reconfirmed: bool = False
 
 
 class WriterAdapterV1(Protocol):

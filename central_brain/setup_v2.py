@@ -1,0 +1,177 @@
+"""Shared setup validation and site/space-bound Confluence reads."""
+from functools import partial
+from urllib.parse import parse_qs, urlsplit
+
+from .contracts import ConfigV2, ConnectorTarget, FeatureFlags, ModelTarget
+from .onboarding import NODES, SetupError, cql_string, node_map, numeric_id, obj, records
+from .transport import ConnectionError
+
+
+def _text(value):
+    if not isinstance(value, str) or not value.strip() or len(value) > 255 or not value.isprintable():
+        raise SetupError('Invalid Confluence text field')
+    return value.strip()
+
+
+def _model(value):
+    if not isinstance(value, dict) or set(value) != {'provider', 'model'}:
+        raise SetupError('Enter both provider and model')
+    return ModelTarget(_text(value['provider']), _text(value['model']))
+
+
+def model_targets(draft, flags):
+    ranker = _model(draft.get('ranker')) if flags.recall or flags.auto_write else None
+    writer = _model(draft.get('writer')) if flags.auto_write else None
+    return ranker, writer
+
+
+def draft_config(binding, draft):
+    draft = obj(draft)
+    fields = {'space_id', 'space_key', 'recall', 'auto_write'}
+    if not fields <= draft.keys() <= fields | {'ranker', 'writer', 'nodes'}:
+        raise SetupError('Incomplete or invalid setup draft')
+    flags = FeatureFlags(draft['recall'], draft['auto_write'])
+    raw_nodes = obj(draft.get('nodes', {})) if flags.auto_write else {}
+    if set(raw_nodes) - set(NODES) or any(not isinstance(value, str) for value in raw_nodes.values()):
+        raise SetupError('Invalid space node mapping')
+    nodes = node_map({key: value.strip() for key, value in raw_nodes.items() if value.strip()})
+    if not isinstance(draft['space_id'], str):
+        raise SetupError('Select a space')
+    target = ConnectorTarget(binding, numeric_id(draft['space_id']), _text(draft['space_key']), nodes)
+    ranker, writer = model_targets(draft, flags)
+    return ConfigV2(target, flags, ranker, writer)
+
+
+def site_read(client, site, operation, **args):
+    return client.read(operation, args, site=site)
+
+
+def _space_info(row):
+    if row.get('status') != 'current':
+        raise SetupError('Confluence space is not current')
+    return {'id': numeric_id(row.get('id')), 'key': _text(row.get('key')), 'name': _text(row.get('name'))}
+
+
+def cursor(data, site, path):
+    link = obj(data.get('_links', {})).get('next')
+    if link is None:
+        return None
+    try:
+        if not isinstance(link, str) or len(link) > 8192 or not link.isprintable():
+            raise ValueError
+        parsed = urlsplit(link)
+        origin = f'{parsed.scheme}://{parsed.netloc}' if parsed.scheme or parsed.netloc else ''
+        values = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=32).get('cursor', [])
+        if (origin in ('', site) and parsed.path in (path, '/wiki' + path) and not parsed.fragment
+                and len(values) == 1 and 0 < len(values[0]) <= 4096 and values[0].isprintable()):
+            return values[0]
+    except ValueError:
+        pass
+    raise SetupError('Invalid pagination cursor')
+
+
+def listing(read, operation, path, site, **filters):
+    seen = set()
+    for _ in range(20):
+        data = read(operation, **filters, limit=100)
+        rows = records(data)
+        token = cursor(data, site, path)
+        if len(rows) > 100 or token is not None and (not rows or token in seen):
+            raise SetupError('Inconsistent Confluence pagination')
+        yield from rows
+        if token is None:
+            return
+        filters = filters | {'cursor': token}
+        seen.add(token)
+    raise SetupError('Confluence pagination limit exceeded')
+
+
+def discover_spaces(client, binding):
+    if client.identity() != binding:
+        raise ConnectionError('connection_binding_mismatch')
+    read = partial(site_read, client, binding.site)
+    choices = {}
+    for row in listing(read, 'GET_SPACES', '/api/v2/spaces', binding.site, status='current'):
+        info = _space_info(row)
+        if info['id'] in choices:
+            raise SetupError('Inconsistent space listing')
+        choices[info['id']] = info
+    return sorted(choices.values(), key=lambda row: (row['name'].casefold(), row['key'], row['id']))
+
+
+class Destination:
+    """All reads are scoped by site response and current space ID; no alternate transport."""
+
+    def __init__(self, client, target):
+        self.target = target
+        self.read = partial(site_read, client, target.site)
+        self.space = self.read('GET_SPACE_BY_ID', id=target.space_id)
+        info = _space_info(self.space)
+        if info['id'] != target.space_id or info['key'] != target.space_key:
+            raise SetupError('Confluence space binding mismatch')
+
+    def page(self, page_id):
+        page = self.read('GET_PAGE_BY_ID', id=numeric_id(page_id))
+        if (numeric_id(page.get('id')) != page_id or numeric_id(page.get('spaceId')) != self.target.space_id
+                or page.get('status') != 'current'):
+            raise SetupError('Target is not a current page in the selected space')
+        return page
+
+    def node(self, name, page_id):
+        seen = {numeric_id(self.space.get('homepageId'))}
+        page = None
+        for component in reversed(name.split('/')):
+            if page is not None:
+                page_id = numeric_id(page.get('parentId'))
+            if page_id in seen:
+                raise SetupError('A mapped parent must not be the space homepage or have cyclic ancestry')
+            seen.add(page_id)
+            page = self.page(page_id)
+            if _text(page.get('title')).casefold() != component.casefold():
+                raise SetupError('Space node title does not match its node name')
+
+    def search(self, condition='', *, limit=25, start=0):
+        cql = f'type = page AND space = {cql_string(self.target.space_key)}' + condition
+        data = self.read('CQL_SEARCH', cql=cql, limit=limit, start=start, expand='content.space')
+        rows = records(data)
+        total = data.get('totalSize')
+        next_link = obj(data.get('_links', {})).get('next')
+        more = next_link is not None
+        if (type(total) is not int or total < start + len(rows) or data.get('size') != len(rows)
+                or data.get('start') != start or len(rows) > limit
+                or more != (total > start + len(rows)) or (more and (not rows or not isinstance(next_link, str)))):
+            raise SetupError('Incomplete or inconsistent CQL results')
+        for row in rows:
+            content = obj(row.get('content'))
+            space = obj(content.get('space'))
+            if (numeric_id(space.get('id')) != self.target.space_id or space.get('key') != self.target.space_key
+                    or content.get('type') != 'page' or content.get('status') != 'current'):
+                raise SetupError('CQL returned a page outside the bound current space')
+            numeric_id(content.get('id'))
+        return rows, more
+
+    def labels(self, page_id):
+        path = '/api/v2/pages/' + numeric_id(page_id) + '/labels'
+        return {(_text(row.get('prefix')), _text(row.get('name'))) for row in
+                listing(self.read, 'GET_LABELS_FOR_PAGE', path, self.target.site, id=page_id)}
+
+
+def check(client, draft, expected=None, progress=lambda stage, state: None):
+    # A Check is read-only. The result is consumed exclusively by explicit Apply.
+    binding = client.identity()
+    if expected is not None and binding != expected:
+        raise ConnectionError('connection_binding_mismatch')
+    progress('connection', 'passed')
+    config = draft_config(binding, draft)
+    destination = Destination(client, config.target)
+    progress('space', 'passed')
+    destination.search(limit=1)
+    progress('search', 'passed')
+    for name, page_id in config.target.nodes.items():
+        try:
+            destination.node(name, page_id)
+        except ValueError:
+            progress(name, 'failed')
+            raise
+        progress(name, 'passed')
+    return config

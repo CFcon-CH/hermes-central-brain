@@ -8,6 +8,7 @@ relative_files = True
 include =
     ./__init__.py
     ./central_brain/*
+    ./dashboard/plugin_api.py
 omit =
     ./tests/*
 

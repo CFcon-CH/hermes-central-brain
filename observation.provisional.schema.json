@@ -35,6 +35,10 @@
               "Operations"
             ]
           },
+          "replace_page_id": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,31}$"
+          },
           "related_page_ids": {
             "type": "array",
             "maxItems": 3,
