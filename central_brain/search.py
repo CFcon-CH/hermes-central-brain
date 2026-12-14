@@ -7,6 +7,7 @@ import threading
 from concurrent.futures import Future
 from contextvars import copy_context
 from dataclasses import replace
+from functools import partial
 from math import isfinite
 from pathlib import Path
 from time import monotonic
@@ -229,24 +230,33 @@ class BoundSearch:
         return value
 
 
+def profile_rank(bound_target, bound_scope: Scope, complete, target, messages, deadline):
+    """Rank only for the bound Hermes profile and only through the plugin LLM gate."""
+    from hermes_constants import get_hermes_home
+
+    from .search_model import gated_rank
+
+    if Scope.bind(get_hermes_home(), bound_target) != bound_scope:
+        raise SearchFailure('scope_mismatch')
+    return gated_rank(complete, target, messages, deadline)
+
+
 def build_search_adapter(config: ConfigV1, profile_home: Path, reader_auth: Credentials | None, *,
-                         transport=get_search_json, rank=None, twg_run=None, twg_find=None,
+                         transport=get_search_json, complete=None, rank=None, twg_run=None, twg_find=None,
                          twg_profile='default', with_evidence=False) -> SearchAdapterV1:
-    """Build the selected backend once; no cross-backend recovery path."""
-    from .search_model import ModelSearch, hermes_rank
+    """Build the selected backend once; no cross-backend recovery path.
+
+    complete is the host plugin LLM call bound to the registered ranker task. Without it
+    the model backend reports ranker_unavailable; rank replaces the whole ranker in tests.
+    """
+    from .search_model import ModelSearch
     from .search_twg import TwgSearch
 
     def twg():
         overrides = {k: v for k, v in {'run': twg_run, 'find': twg_find}.items() if v is not None}
         return TwgSearch(profile=twg_profile, **overrides)
 
-    def profile_rank(target, messages, deadline):
-        from hermes_constants import get_hermes_home
-
-        if Scope.bind(get_hermes_home(), config.target) != bound_scope:
-            raise SearchFailure('scope_mismatch')
-        return hermes_rank(target, messages, deadline)
-
-    bound_scope = Scope.bind(profile_home, config.target)
-    factories = {'model': lambda: ModelSearch(config.ranker, rank if rank is not None else profile_rank), 'twg': twg}
+    if rank is None and complete is not None:
+        rank = partial(profile_rank, config.target, Scope.bind(profile_home, config.target), complete)
+    factories = {'model': lambda: ModelSearch(config.ranker, rank), 'twg': twg}
     return BoundSearch(config, profile_home, reader_auth, transport, factories[config.search_backend](), with_evidence)

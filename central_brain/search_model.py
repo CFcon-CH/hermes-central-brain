@@ -158,40 +158,39 @@ def selections(raw, pool):
         raise SearchFailure('ranker_invalid_response') from None
 
 
-def hermes_rank(target, messages, deadline):
-    # Use the pinned resolver and call that client once. call_llm() has a
-    # configured recovery ladder and can dispatch to a different provider.
-    from agent.auxiliary_client import _normalize_aux_provider, resolve_provider_client
-    from hermes_cli.auth import PROVIDER_REGISTRY
+RANKER_PURPOSE = 'central-brain.ranker'
+RANKER_STATUS = {401: 'ranker_auth_required', 403: 'ranker_forbidden', 429: 'ranker_rate_limited'}
 
-    provider = target.provider.casefold()
-    standalone = {'openrouter', 'nous', 'openai-codex', 'xai-oauth'}
-    configured = PROVIDER_REGISTRY.get(provider)
-    if (_normalize_aux_provider(provider) != provider or
-            (provider not in standalone and getattr(configured, 'auth_type', None) != 'api_key')):
-        # Bare custom/main/auto and virtual/local aliases can pick another lane.
-        raise SearchFailure('ranker_unavailable')
-    remaining(deadline)
-    client, model = resolve_provider_client(provider, model=target.model)
-    if (client is None or model != target.model
-            or any(getattr(client, tag, None) not in (None, '', provider) for tag in
-                   ('_hermes_aux_effective_provider', '_hermes_aux_backend_provider'))):
-        raise SearchFailure('ranker_unavailable')
-    response = client.chat.completions.create(model=model, messages=messages, max_tokens=512,
-                                              timeout=min(15.0, remaining(deadline)), stream=False)
-    if len(response.choices) != 1:
-        raise SearchFailure('ranker_invalid_response')
-    choice = response.choices[0]
-    if (choice.finish_reason != 'stop' or getattr(choice.message, 'tool_calls', None)
-            or getattr(choice.message, 'refusal', None) or getattr(choice.message, 'function_call', None)):
-        raise SearchFailure('ranker_invalid_response')
-    return choice.message.content
+
+def gated_rank(complete, target, messages, deadline):
+    """Rank once through the host plugin LLM facade and its plugins.entries.<id>.llm gate."""
+    result = complete(messages=messages, provider=target.provider, model=target.model, max_tokens=512,
+                      timeout=min(15.0, remaining(deadline)), purpose=RANKER_PURPOSE)
+    if (getattr(result, 'provider', None), getattr(result, 'model', None)) != (target.provider, target.model):
+        raise SearchFailure('ranker_route_mismatch')
+    return getattr(result, 'text', None)
+
+
+def no_ranker(target, messages, deadline):
+    raise SearchFailure('ranker_unavailable')
+
+
+def ranker_failure(error):
+    status = getattr(error, 'status_code', None)
+    if status in RANKER_STATUS:
+        return RANKER_STATUS[status]
+    if isinstance(error, PermissionError):  # The host trust gate refused provider, model or task.
+        return 'ranker_not_authorized'
+    if isinstance(error, TimeoutError) or type(error).__name__ == 'APITimeoutError':
+        return 'timeout'
+    return 'ranker_unavailable'
+
 
 
 class ModelSearch:
     def __init__(self, target, rank=None):
         self.target = target
-        self.rank = hermes_rank if rank is None else rank
+        self.rank = no_ranker if rank is None else rank
 
     def __call__(self, reader, query, limit, deadline):
         if self.target is None:
@@ -218,11 +217,7 @@ class ModelSearch:
             except SearchFailure:
                 raise
             except Exception as error:
-                status = getattr(error, 'status_code', None)
-                raise SearchFailure({401: 'ranker_auth_required', 403: 'ranker_forbidden',
-                                     429: 'ranker_rate_limited'}.get(status, 'timeout' if
-                                     isinstance(error, TimeoutError) or type(error).__name__ == 'APITimeoutError'
-                                     else 'ranker_unavailable')) from None
+                raise SearchFailure(ranker_failure(error)) from None
             remaining(deadline)
             chosen = selections(answer, candidates)
         return finish(chosen, limit=limit, incomplete=title_cut or cql_cut)

@@ -186,24 +186,31 @@ class BoundSearchTests(unittest.TestCase):
         self.assertEqual(fixture.calls, [])
         self.assertEqual(self.invoke(adapter).state, SearchState.VERIFIED_EMPTY)
 
-    def test_default_ranker_uses_calling_profile_context(self):
+    def test_gated_ranker_uses_calling_profile_context(self):
         profile = ContextVar('test_profile')
         constants = SimpleNamespace(get_hermes_home=profile.get)
         fixture = Fixture({PAGES: {'results': [page(1)]}})
-        with patch.dict(sys.modules, {'hermes_constants': constants}), patch.object(
-                search_model, 'hermes_rank', return_value='{"selections":[1]}') as rank:
-            adapter = self.build(fixture)
+        complete = Mock(return_value=SimpleNamespace(text='{"selections":[1]}', provider=RANKER.provider,
+                                                     model=RANKER.model))
+        with patch.dict(sys.modules, {'hermes_constants': constants}):
+            adapter = self.build(fixture, complete=complete)
             token = profile.set(HOME / 'foreign')
             try:
                 self.assertEqual(self.invoke(adapter).reason, 'scope_mismatch')
-                rank.assert_not_called()
+                complete.assert_not_called()
                 profile.set(HOME)
                 result = self.invoke(adapter)
             finally:
                 profile.reset(token)
         self.assertEqual([item.page_id for item in result.hits], ['1'])
-        rank.assert_called_once()
-        self.assertEqual(rank.call_args.args[0], RANKER)
+        complete.assert_called_once()
+        self.assertEqual(complete.call_args.kwargs['provider'], RANKER.provider)
+        self.assertEqual(complete.call_args.kwargs['model'], RANKER.model)
+        self.assertEqual(complete.call_args.kwargs['purpose'], search_model.RANKER_PURPOSE)
+
+    def test_model_backend_without_plugin_llm_reports_ranker_unavailable(self):
+        fixture = Fixture({PAGES: {'results': [page(1)]}})
+        self.assertEqual(self.invoke(self.build(fixture)).reason, 'ranker_unavailable')
 
 
 class ModelSearchEdgeTests(unittest.TestCase):
@@ -292,23 +299,6 @@ class ModelSearchEdgeTests(unittest.TestCase):
                                    answer=search.SearchFailure('ranker_forbidden'))
         self.assertEqual(result, SearchResult(SearchState.UNAVAILABLE, reason='ranker_forbidden'))
         rank.assert_called_once()
-
-    def test_hermes_rank_requires_exactly_one_completion_choice(self):
-        choice = SimpleNamespace(finish_reason='stop', message=SimpleNamespace(content='{"selections":[]}'))
-        create = Mock()
-        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
-        resolver = SimpleNamespace(_normalize_aux_provider=lambda provider: provider,
-                                   resolve_provider_client=lambda provider, model: (client, model))
-        auth = SimpleNamespace(PROVIDER_REGISTRY={})
-        target = replace(RANKER, provider='openrouter')
-        with patch.dict(sys.modules, {'agent.auxiliary_client': resolver, 'hermes_cli.auth': auth}):
-            for choices in ([], [choice, choice]):
-                with self.subTest(count=len(choices)):
-                    create.reset_mock()
-                    create.return_value = SimpleNamespace(choices=choices)
-                    with self.assertRaisesRegex(search.SearchFailure, '^ranker_invalid_response$'):
-                        search_model.hermes_rank(target, [], monotonic() + 5)
-                    create.assert_called_once()
 
 
 class TwgEdgeTests(unittest.TestCase):
