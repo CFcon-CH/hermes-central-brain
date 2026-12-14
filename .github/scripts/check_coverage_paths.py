@@ -3,8 +3,8 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-# The plugin entry point and its package, relative to the repository root.
-SOURCES = (Path('__init__.py'), Path('central_brain'))
+# Runtime source paths, relative to the repository root.
+SOURCES = (Path('__init__.py'), Path('central_brain'), Path('dashboard/plugin_api.py'))
 
 
 def expected_sources(root: Path) -> set[str]:

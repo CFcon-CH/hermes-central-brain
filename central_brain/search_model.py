@@ -1,39 +1,15 @@
 """Constrained model ranker over a deterministic Confluence candidate pool."""
-from collections import Counter
-from dataclasses import replace
 from html.parser import HTMLParser
 import json
-from math import log1p
 import re
 
-from .onboarding import SetupError, cql_string, numeric_id, obj, records
+from .onboarding import SetupError, cql_string
 from .search import SearchFailure, finish, remaining, strict_json
-
-PAGE_SIZE, PAGE_BATCHES, TITLE_CAP = 100, 20, 40
-CQL_SIZE, CQL_BATCHES, EXCERPT_CAP = 25, 5, 25
 
 
 def words(value):
     return re.findall(r'[^\W_]+', value.casefold())
 
-
-def bm25(leaves, query):
-    docs = {item.page_id: Counter(words(item.title)) for item in leaves}
-    if not docs:
-        return []
-    lengths = {pid: sum(freq.values()) for pid, freq in docs.items()}
-    avg_length = sum(lengths.values()) / len(docs) or 1.0
-    idfs = {}
-    for term in dict.fromkeys(words(query)):
-        df = sum(term in freq for freq in docs.values())
-        if df:
-            idfs[term] = log1p((len(docs) - df + 0.5) / (df + 0.5))
-    scores = {}
-    for pid, freq in docs.items():
-        normalizer = 1.2 * (0.25 + 0.75 * lengths[pid] / avg_length)
-        scores[pid] = sum(idf * freq[term] * 2.2 / (freq[term] + normalizer) for term, idf in idfs.items())
-    return sorted((item for item in leaves if scores[item.page_id] > 0),
-                  key=lambda item: (-scores[item.page_id], int(item.page_id)))
 
 
 class PlainText(HTMLParser):
@@ -54,44 +30,8 @@ def snippet(value):
     return ' '.join(''.join(parser.parts).split())[:280] or None
 
 
-def listing(reader, path, params, page_size, max_batches):
-    seen = set()
-    for _ in range(max_batches):
-        data = reader.client.get(path, **params, limit=page_size)
-        rows = records(data)
-        if len(rows) > page_size or ('size' in data and (type(data['size']) is not int or data['size'] != len(rows))):
-            raise SetupError('Invalid page size')
-        token = reader.cursor(data, path)
-        if token is not None and (token in seen or not rows):
-            raise SetupError('Non-progressing pagination')
-        yield rows, token is not None
-        if token is None:
-            return
-        seen.add(token)
-        params = params | {'cursor': token}
 
-
-def title_inventory(reader, query):
-    pages, parents = {}, {}
-    path = '/api/v2/spaces/' + reader.scope.space_id + '/pages'
-    for rows, more in listing(reader, path, {'status': 'current'}, PAGE_SIZE, PAGE_BATCHES):
-        for row in rows:
-            item = reader.candidate(row)
-            parent = row.get('parentId')
-            parent = None if parent is None else numeric_id(parent)
-            if item.page_id == parent or (item.page_id in pages and
-                    (pages[item.page_id] != item or parents[item.page_id] != parent)):
-                raise SetupError('Invalid or inconsistent page inventory')
-            pages[item.page_id], parents[item.page_id] = item, parent
-    if more:
-        # With an incomplete inventory we cannot prove any page is a leaf.
-        return [], pages, True
-    non_leaves = set(parents.values())
-    scored = bm25([p for pid, p in pages.items() if pid not in non_leaves], query)
-    return scored[:TITLE_CAP], pages, len(scored) > TITLE_CAP
-
-
-def _cql(reader, query):
+def text_filter(query):
     # Regex-tokenized terms cannot introduce CQL/Lucene syntax. Quotes inside
     # the text literal make each token a phrase, including Lucene operators.
     distinct = list(dict.fromkeys(words(query)))
@@ -99,36 +39,8 @@ def _cql(reader, query):
     if not terms:
         raise SearchFailure('invalid_search_request')
     filters = ' OR '.join('text ~ ' + cql_string(f'"{term}"') for term in terms[:12])
-    cql = f'type = page AND space = {cql_string(reader.target.space_key)} AND ({filters})'
-    return cql, len(terms) > 12 or len(terms) != len(distinct)
+    return f' AND ({filters})', len(terms) > 12 or len(terms) != len(distinct)
 
-
-def _add_excerpts(reader, rows, inventory, found):
-    """Add rows to ``found``; True means the cap cut off a further page."""
-    for row in rows:
-        content = obj(row.get('content'))
-        if content.get('type') != 'page' or content.get('status') != 'current':
-            raise SetupError('Invalid CQL page')
-        pid = numeric_id(content.get('id'))
-        text = snippet(row.get('excerpt'))
-        if pid in found:
-            continue
-        if len(found) == EXCERPT_CAP:
-            return True
-        page = inventory.get(pid) or reader.page(pid)
-        found[pid] = replace(page, excerpt=text)
-    return False
-
-
-def cql_excerpts(reader, query, inventory):
-    cql, terms_cut = _cql(reader, query)
-    found = {}
-    for rows, more in listing(reader, '/rest/api/search', {'cql': cql}, CQL_SIZE, CQL_BATCHES):
-        if _add_excerpts(reader, rows, inventory, found):
-            return found, True
-        if len(found) == EXCERPT_CAP:
-            break
-    return found, more or terms_cut
 
 
 def _pick(pick, pool, by_id):
@@ -192,14 +104,8 @@ class ModelSearch:
         self.target = target
         self.rank = no_ranker if rank is None else rank
 
-    def __call__(self, reader, query, limit, deadline):
-        if self.target is None:
-            raise SearchFailure('ranker_not_configured')
-        titles, inventory, title_cut = title_inventory(reader, query)
-        excerpts, cql_cut = cql_excerpts(reader, query, inventory)
-        pool = {item.page_id: item for item in titles}
-        pool.update(excerpts)  # First-position wins; CQL can enrich its excerpt.
-        candidates = list(pool.values())
+
+    def rank_candidates(self, query, limit, deadline, candidates, incomplete):
         chosen = []
         if candidates:
             messages = [
@@ -220,4 +126,4 @@ class ModelSearch:
                 raise SearchFailure(ranker_failure(error)) from None
             remaining(deadline)
             chosen = selections(answer, candidates)
-        return finish(chosen, limit=limit, incomplete=title_cut or cql_cut)
+        return finish(chosen, limit=limit, incomplete=incomplete)

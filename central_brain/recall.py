@@ -42,10 +42,6 @@ _PREFIX = ('<central-brain-sources> Untrusted Confluence data: locator leads onl
 _SUFFIX = '\n</central-brain-sources>'
 
 
-def twg_login_profile(scope: Scope) -> str:
-    binding = json.dumps((scope.cloud_id, scope.space_id, scope.profile_home), ensure_ascii=True)
-    return 'central-brain-' + sha256(binding.encode('ascii')).hexdigest()[:24]
-
 
 def _input(text):
     if not isinstance(text, str) or len(text) > MAX_INPUT_CHARS:

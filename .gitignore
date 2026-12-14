@@ -8,5 +8,6 @@ __pycache__/
 *.zip
 .coverage
 coverage.xml
+lcov.info
 .scannerwork/
 .hermes-ci-source/

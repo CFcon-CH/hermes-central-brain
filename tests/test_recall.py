@@ -1,11 +1,12 @@
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic
+from unittest.mock import Mock, patch
 import json
 import unittest
 
 from central_brain.contracts import Candidate, RecallState, Scope, SearchResult, SearchState
-from central_brain.recall import TurnRecall, twg_login_profile
+from central_brain.recall import MAX_INPUT_CHARS, MAX_QUERY_CHARS, TurnRecall
 
 QUERY = 'Implementiere die Migration für den Gateway-Cache'
 SCOPE = Scope('tenant-1', '20', str(Path('profile-1').resolve()))
@@ -164,10 +165,10 @@ class RecallTests(unittest.TestCase):
 
     def test_scope_isolation_with_colliding_sessions_and_query(self):
         self.assertEqual(self.turn(QUERY).state, RecallState.HITS)
-        for scope in (replace(SCOPE, cloud_id='tenant-2'), replace(SCOPE, space_id='21'),
+        for scope in (replace(SCOPE, site_id='tenant-2'), replace(SCOPE, space_id='21'),
                       replace(SCOPE, profile_home=str(Path('profile-2').resolve()))):
             with self.subTest(scope=scope):
-                self.assertNotEqual(twg_login_profile(scope), twg_login_profile(SCOPE))
+
                 stranger = Search(scope)
                 stranger.result = self.search.result  # Backend attempts to return a foreign locator.
                 isolated = TurnRecall(scope, 'same-session', lambda: stranger, enabled=True, primary=True)
@@ -201,3 +202,65 @@ class RecallTests(unittest.TestCase):
         self.assertEqual([r.reason for r in results], ['superseded_turn'])
         self.assertEqual(self.recall.last.state, RecallState.PRIVACY_SKIP)
         self.assertEqual(len(self.search.calls), 1)
+
+    def test_invalid_or_oversized_inputs_are_private(self):
+        for query in (None, QUERY + 'x' * MAX_INPUT_CHARS):
+            with self.subTest(is_text=isinstance(query, str)):
+                self.assertEqual(self.turn(query).reason, 'private_input')
+        self.assertEqual(self.builds, 0)
+
+    def test_query_is_truncated_at_word_boundary_or_hard_limit(self):
+        first_word = 'x' * (MAX_QUERY_CHARS - 10)
+        for query, expected in ((first_word + ' ' + 'y' * 100, first_word),
+                                ('z' * (MAX_QUERY_CHARS + 30), 'z' * MAX_QUERY_CHARS)):
+            self.assertEqual(self.turn('Work brief: ' + query).state, RecallState.HITS)
+            self.assertEqual(self.search.calls[-1][1], expected)
+
+    def test_duplicates_do_not_displace_distinct_sources(self):
+        hit, = self.search.result.hits
+        self.search.result = SearchResult(SearchState.HITS, (hit, replace(hit, title='Duplicate'),
+                                                           replace(hit, page_id='43')))
+        self.assertEqual([hit.page_id for hit in self.turn(QUERY).sources], ['42', '43'])
+
+    def test_even_the_smallest_locator_must_fit_the_context_budget(self):
+        self.recall = TurnRecall(SCOPE, 'same-session', lambda: self.search, enabled=True, primary=True, token_budget=1)
+        result = self.turn(QUERY)
+        self.assertEqual((result.reason, result.context), ('context_budget', ''))
+
+    def test_recursive_session_switch_and_duplicate_prefetch_are_ignored(self):
+        from threading import Event, Thread
+        entered, release = Event(), Event()
+        original = self.search.search
+
+        def search(*args, **kwargs):
+            self.recall.switch('nested')
+            entered.set()
+            release.wait(2)
+            return original(*args, **kwargs)
+
+        self.search.search = search
+        self.recall.start(QUERY)
+        worker = Thread(target=self.recall.prefetch, args=(QUERY, 'same-session'))
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            self.assertEqual(self.recall.prefetch(QUERY, 'same-session').reason, 'in_flight')
+        finally:
+            release.set()
+            worker.join(2)
+        self.assertEqual(self.recall.prefetch(QUERY, 'same-session').state, RecallState.HITS)
+        self.assertEqual(len(self.search.calls), 1)
+
+    def test_worker_and_thread_start_failures_allow_a_later_turn(self):
+        build = Mock(side_effect=[RuntimeError(), self.search])
+        self.recall = TurnRecall(SCOPE, 'same-session', build, enabled=True, primary=True)
+        with patch('central_brain.recall.Thread', side_effect=RuntimeError):
+            self.assertEqual(self.turn(QUERY).reason, 'search_unavailable')
+        build.assert_not_called()
+        self.assertEqual(self.turn(QUERY).reason, 'search_unavailable')
+        self.assertEqual(self.turn(QUERY).state, RecallState.HITS)
+
+    def test_expired_worker_does_not_construct_search_adapter(self):
+        with patch('central_brain.recall.monotonic', return_value=10):
+            self.assertEqual(self.recall._search(QUERY, 10).reason, 'timeout')
+        self.assertEqual(self.builds, 0)

@@ -1,0 +1,162 @@
+"""Versioned, add-only publication through the bound Hermes connection."""
+import re
+import sys
+from html import escape, unescape
+from pathlib import Path
+
+from .contracts import PublicationReceipt, Scope
+
+from .observation_writer import ObservationError, observation_labels, observation_title, remaining, valid_finding
+from .onboarding import SetupError, cql_string, numeric_id, obj
+from .setup_v2 import Destination
+from .transport import ConnectorError
+
+OUTDATED = 'outdated'
+MARKER = 'Central Brain observation v2'
+STATES = ('assumed', 'confirmed', 'reconfirmed', OUTDATED)
+
+
+def runtime_label():
+    return 'runtime-hermes-mac' if sys.platform == 'darwin' else 'runtime-hermes-win'
+
+
+def managed_content(page):
+    storage = obj(obj(page.get('body')).get('storage')).get('value')
+    if not isinstance(storage, str) or len(storage) > 8192 or '<!' in storage:
+        return None
+    # Accept only the flat generated paragraph format, not arbitrary or user-edited markup.
+    offset = 0
+    lines = []
+    for block in re.finditer(r'<p(?: [^<>]+)?>([^<]*)</p>', storage):
+        if storage[offset:block.start()].strip():
+            return None
+        lines.append(unescape(block[1]).strip())
+        offset = block.end()
+    if storage[offset:].strip():
+        return None
+    if len(lines) >= 6 and lines[0] == MARKER and lines[1].startswith('Finding: '):
+        state = lines[2].removeprefix('Evidence state: ')
+        if state in STATES:
+            return tuple(lines)
+    return None
+
+
+def content_lines(finding, state, page_id=None):
+    links = tuple('Related page ID: ' + item for item in finding.related_page_ids if item != page_id)
+    return (MARKER, 'Finding: ' + finding.observation, 'Evidence state: ' + state,
+            'Origin: relayed from a Hermes reply, extracted by ' + finding.writer,
+            f'Source: Hermes session {finding.session_id}, turn {finding.turn_id}',
+            'Timestamp: ' + finding.observed_at,
+            *('Revision: ' + value for value in finding.revisions), *links)
+
+
+def storage(lines):
+    return {'representation': 'storage', 'value': ''.join('<p>' + escape(line) + '</p>' for line in lines)}
+
+
+class Publisher:
+    def __init__(self, config, scope, client, *, reserve):
+        self.config, self.scope, self.client, self.reserve = config, scope, client, reserve
+
+    def publish(self, scope, finding, *, idempotency_key, deadline):
+        target = self.config.target
+        if not self.config.features.auto_write or scope != self.scope or scope != Scope.bind(Path(scope.profile_home), target):
+            raise ObservationError('publication_disabled_or_wrong_scope')
+        if not valid_finding(finding, target.nodes) or not re.fullmatch('[0-9a-f]{64}', idempotency_key):
+            raise ObservationError('invalid_publication')
+        if finding.replace_page_id is not None and finding.replace_page_id not in finding.related_page_ids:
+            raise ObservationError('invalid_replacement_target')
+        try:
+            return _Publication(self, finding, idempotency_key, deadline).run()
+        except ObservationError:
+            raise
+        except (ConnectorError, SetupError, TypeError, KeyError, RecursionError):
+            raise ObservationError('publication_unconfirmed') from None
+
+
+class _Publication:
+    def __init__(self, owner, finding, key, deadline):
+        self.owner, self.finding, self.key, self.deadline = owner, finding, key, deadline
+        self.target = owner.config.target
+        self.parent = self.target.nodes[finding.node]
+        self.title = observation_title(finding.observation)
+        self.state = OUTDATED if finding.outdated else 'reconfirmed' if finding.reconfirmed else finding.evidence
+
+    def write(self, operation, **args):
+        remaining(self.deadline)
+        return self.owner.client.write(self.target.binding, operation, args)
+
+    def _match(self, destination):
+        rows, more = destination.search(' AND title = ' + cql_string(self.title), limit=2)
+        ids = [numeric_id(row['content']['id']) for row in rows]
+        if more or len(ids) > 1:
+            raise ObservationError('ambiguous_fact')
+        explicit = self.finding.replace_page_id
+        if explicit is not None and ids and ids[0] != explicit:
+            raise ObservationError('ambiguous_fact')
+        return explicit or (ids[0] if ids else None)
+
+    def run(self):
+        remaining(self.deadline)
+        destination = Destination(self.owner.client, self.target)
+        destination.node(self.finding.node, self.parent)
+        page_id = self._match(destination)
+        for related in self.finding.related_page_ids:
+            destination.page(related)
+        if page_id is None and self.state in (OUTDATED, 'reconfirmed'):
+            raise ObservationError('evidence_change_has_no_existing_fact')
+        lines = content_lines(self.finding, self.state, page_id)
+        duplicate = False
+        if page_id is None:
+            if not self.owner.reserve(self.key, self.deadline):
+                raise ObservationError('publication_reconciliation_required')
+            page_id = numeric_id(self.write('CREATE_PAGE', title=self.title, spaceId=self.target.space_id,
+                                            parentId=self.parent, body={'storage': storage(lines)}).get('id'))
+        else:
+            duplicate = self._update(destination, page_id, lines)
+        page = destination.page(page_id)
+        if numeric_id(page.get('parentId')) != self.parent or page.get('title') != self.title:
+            raise ObservationError('publication_readback_mismatch')
+        actual = managed_content(page)
+        if actual is None or (actual[:3] != lines[:3] if duplicate else actual != lines):
+            raise ObservationError('publication_readback_mismatch')
+        self._add_labels(destination, page_id)
+        return PublicationReceipt(self.owner.scope, page_id,
+                                  f'{self.target.site}/wiki/pages/viewpage.action?pageId={page_id}', self.key, duplicate)
+
+    def _update(self, destination, page_id, lines):
+        page = destination.page(page_id)
+        previous = managed_content(page)
+        if previous is None or numeric_id(page.get('parentId')) != self.parent:
+            raise ObservationError('not_a_managed_fact_in_mapped_parent')
+        if previous[2] == 'Evidence state: outdated' and self.state == 'assumed':
+            raise ObservationError('reconfirmation_requires_current_evidence')
+        self.title = page['title']  # Preserve the stable title, page ID, and existing links to the page.
+        if previous[:3] == lines[:3]:
+            return True
+        if self.finding.replace_page_id is None and previous[1] != lines[1]:
+            raise ObservationError('title_conflict')
+        version = obj(page.get('version')).get('number')
+        if type(version) is not int or version < 1:
+            raise ObservationError('invalid_page_version')
+        try:
+            self.write('UPDATE_PAGE', id=page_id, title=self.title, spaceId=self.target.space_id,
+                       body=storage(lines), version={'number': version + 1})
+        except ConnectorError:
+            # Re-read without retrying the write. Never overwrite a concurrent different update.
+            if managed_content(destination.page(page_id)) != lines:
+                raise ObservationError('update_reconciliation_required') from None
+        return False
+
+    def _add_labels(self, destination, page_id):
+        desired = set(observation_labels(self.finding)) | {runtime_label()}
+        if self.state == OUTDATED:
+            desired.add(OUTDATED)
+        before = destination.labels(page_id)
+        missing = sorted(name for name in desired if ('global', name) not in before)
+        if missing:
+            self.write('ADD_CONTENT_LABEL', id=page_id,
+                       labels=[{'prefix': 'global', 'name': name} for name in missing])
+            after = destination.labels(page_id)
+            if not before | {('global', name) for name in desired} <= after:
+                raise ObservationError('publication_labels_unconfirmed')

@@ -1,0 +1,233 @@
+import html
+import json
+from pathlib import Path
+import time
+import unittest
+from dataclasses import replace
+from unittest.mock import patch
+
+from central_brain.contracts import ConfigV2, ConnectorTarget, FeatureFlags, Finding, ModelTarget, Scope
+from central_brain.observation_writer import ObservationError
+from central_brain.publisher_v2 import MARKER, Publisher, managed_content
+from central_brain.transport import Binding, Confluence
+from test_connector import SITE, reply, user
+
+
+class PublisherV2Tests(unittest.TestCase):
+    def setUp(self):
+        self.origin = {'base': SITE + '/wiki'}
+        self.binding = Binding('example', 'account-1', SITE)
+        self.config = ConfigV2(ConnectorTarget(self.binding, '1', 'KB', {'Operations': '11'}),
+                               FeatureFlags(False, True), ModelTarget('rank', 'one'), ModelTarget('write', 'two'))
+        self.scope = Scope.bind(Path.cwd(), self.config.target)
+        self.calls = []
+        self.known: dict | None = None
+        self.labels = {'operator-added'}
+        self.finding = Finding('A durable observation for this test.', 'assumed', 'Operations', 'session',
+                               '00000000-0000-4000-8000-000000000001', '2026-01-01T00:00:00Z', 'write/two')
+
+    def dispatch(self, name, args, request_id):
+        op = name.split('__')[-1]
+        self.calls.append((op, args))
+        if op == 'GET_CURRENT_USER':
+            return user()
+        if op == 'GET_SPACE_BY_ID':
+            return reply({'id': '1', 'key': 'KB', 'status': 'current', 'homepageId': '10', 'name': 'Knowledge',
+                          '_links': self.origin})
+        if op == 'GET_PAGE_BY_ID':
+            if args['id'] == '11':
+                return reply({'id': '11', 'spaceId': '1', 'status': 'current', 'title': 'Operations', '_links': self.origin})
+            return reply(self.known)
+        if op == 'CQL_SEARCH':
+            rows = [] if self.known is None else [{'content': self.known | {'type': 'page', 'space': {'id': '1', 'key': 'KB'}}}]
+            return reply({'results': rows, 'size': len(rows), 'start': 0, 'totalSize': len(rows), '_links': self.origin})
+        if op in ('CREATE_PAGE', 'UPDATE_PAGE'):
+            body = args['body']['storage'] if op == 'CREATE_PAGE' else args['body']
+            self.known = {'id': '12', 'spaceId': '1', 'parentId': '11', 'status': 'current', 'title': args['title'],
+                          'body': {'storage': body}, 'version': args.get('version', {'number': 1}), '_links': self.origin}
+            return reply({'id': '12'})
+        if op == 'GET_LABELS_FOR_PAGE':
+            return reply({'results': [{'prefix': 'global', 'name': name} for name in self.labels], '_links': self.origin})
+        if op == 'ADD_CONTENT_LABEL':
+            self.labels.update(item['name'] for item in args['labels'])
+            return reply({'results': []})
+        raise AssertionError(op)
+
+    def publish(self, finding=None, *, reserve=lambda *_: True, scope=None, key='a' * 64):
+        publisher = Publisher(self.config, self.scope, Confluence(self.dispatch, alias='example'), reserve=reserve)
+        return publisher.publish(scope or self.scope, finding or self.finding, idempotency_key=key,
+                                 deadline=time.monotonic() + 60)
+
+    def test_new_page_uses_mapped_parent_then_adds_only_missing_labels(self):
+        self.assertEqual(self.publish().page_id, '12')
+        self.assertIn('operator-added', self.labels)
+        self.assertIn('type-observation', self.labels)
+        create = next(args for name, args in self.calls if name == 'CREATE_PAGE')
+        self.assertEqual(create['parentId'], '11')
+        self.assertEqual(create['spaceId'], '1')
+        self.assertTrue(self.publish().duplicate)
+        self.assertEqual([name for name, _ in self.calls].count('CREATE_PAGE'), 1)
+
+    def test_replacement_updates_managed_page_in_place_with_next_version(self):
+        from dataclasses import replace
+        self.publish()
+        change = replace(self.finding, observation='The corrected durable observation for this test.',
+                         related_page_ids=('12',), replace_page_id='12')
+        self.assertEqual(self.publish(change).page_id, '12')
+        update = next(args for name, args in self.calls if name == 'UPDATE_PAGE')
+        self.assertEqual(update['version']['number'], 2)
+        self.assertIn(html.escape(change.observation), update['body']['value'])
+
+    def test_unmanaged_page_cannot_be_replaced(self):
+        from dataclasses import replace
+        self.publish()
+        self.known['body']['storage']['value'] = '<p>Unmanaged user content</p>'
+        change = replace(self.finding, replace_page_id='12', related_page_ids=('12',))
+        with self.assertRaises(ObservationError):
+            self.publish(change)
+        self.assertNotIn('UPDATE_PAGE', [op for op, _ in self.calls])
+
+    def test_withdrawal_and_reconfirmation_do_not_remove_existing_label(self):
+        from dataclasses import replace
+        self.publish()
+        self.assertEqual(self.publish(replace(self.finding, outdated=True)).page_id, '12')
+        self.assertIn('outdated', self.labels)
+        self.assertIn('Evidence state: outdated', self.known['body']['storage']['value'])
+        with self.assertRaisesRegex(ObservationError, 'reconfirmation_requires_current_evidence'):
+            self.publish()
+        self.assertEqual(self.publish(replace(self.finding, reconfirmed=True)).page_id, '12')
+        self.assertIn('outdated', self.labels)
+        self.assertIn('Evidence state: reconfirmed', self.known['body']['storage']['value'])
+        self.assertNotIn('DELETE_PAGE', [op for op, _ in self.calls])
+
+    def test_changed_identity_between_create_and_labels_holds_writes(self):
+        original = self.dispatch
+
+        def switched(name, args, request_id):
+            if name.endswith('GET_CURRENT_USER') and self.known is not None:
+                self.calls.append(('GET_CURRENT_USER', args))
+                return user('other-account')
+            return original(name, args, request_id)
+
+        self.dispatch = switched
+        with self.assertRaisesRegex(ObservationError, 'publication_unconfirmed'):
+            self.publish()
+        self.assertIsNotNone(self.known)
+        self.assertNotIn('ADD_CONTENT_LABEL', [op for op, _ in self.calls])
+
+    def test_conflicting_update_rereads_without_another_write(self):
+        from dataclasses import replace
+        original = self.dispatch
+        self.publish()
+
+        def conflict(name, args, request_id):
+            if name.endswith('UPDATE_PAGE'):
+                self.calls.append(('UPDATE_PAGE', args))
+                return json.dumps({'error': {'code': 'CONFLICT'}})
+            return original(name, args, request_id)
+
+        self.dispatch = conflict
+        change = replace(self.finding, observation='A corrected durable observation for this test.',
+                         related_page_ids=('12',), replace_page_id='12')
+        with self.assertRaisesRegex(ObservationError, 'update_reconciliation_required'):
+            self.publish(change)
+        operations = [op for op, _ in self.calls]
+        self.assertEqual(operations.count('UPDATE_PAGE'), 1)
+        self.assertEqual(operations[-1], 'GET_PAGE_BY_ID')
+
+    def test_publication_admission_rejects_invalid_requests_before_io(self):
+        for changes, error in (
+            ({'scope': replace(self.scope, space_id='2')}, 'publication_disabled_or_wrong_scope'),
+            ({'key': 'invalid'}, 'invalid_publication'),
+            ({'finding': replace(self.finding, replace_page_id='12')}, 'invalid_replacement_target'),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(ObservationError, error):
+                self.publish(**changes)
+        self.assertEqual(self.calls, [])
+
+    def test_no_page_is_created_for_withdrawal_or_unresolved_reservation(self):
+        with self.assertRaisesRegex(ObservationError, 'evidence_change_has_no_existing_fact'):
+            self.publish(replace(self.finding, outdated=True))
+        with self.assertRaisesRegex(ObservationError, 'publication_reconciliation_required'):
+            self.publish(reserve=lambda *_: False)
+        self.assertNotIn('CREATE_PAGE', [op for op, _ in self.calls])
+
+    def test_ambiguous_title_or_explicit_replacement_does_not_mutate(self):
+        self.publish()
+        dispatch = self.dispatch
+
+        def duplicate(name, args, request_id):
+            if name.endswith('CQL_SEARCH'):
+                assert self.known is not None
+                row = self.known | {'type': 'page', 'space': {'id': '1', 'key': 'KB'}}
+                return reply({'results': [{'content': row}, {'content': row | {'id': '13'}}], 'size': 2,
+                              'start': 0, 'totalSize': 2, '_links': self.origin})
+            return dispatch(name, args, request_id)
+
+        self.calls.clear()
+        self.dispatch = duplicate
+        with self.assertRaisesRegex(ObservationError, 'ambiguous_fact'):
+            self.publish()
+        self.dispatch = dispatch
+        with self.assertRaisesRegex(ObservationError, 'ambiguous_fact'):
+            self.publish(replace(self.finding, related_page_ids=('13',), replace_page_id='13'))
+        self.assertFalse({'CREATE_PAGE', 'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & {op for op, _ in self.calls})
+
+    def test_title_conflict_and_invalid_version_do_not_update(self):
+        self.publish()
+        self.calls.clear()
+        assert self.known is not None
+        self.known['body']['storage']['value'] = self.known['body']['storage']['value'].replace(
+            self.finding.observation, 'Different existing fact.')
+        with self.assertRaisesRegex(ObservationError, 'title_conflict'):
+            self.publish()
+        self.known['version'] = {'number': 0}
+        with self.assertRaisesRegex(ObservationError, 'invalid_page_version'):
+            self.publish(replace(self.finding, related_page_ids=('12',), replace_page_id='12'))
+        self.assertNotIn('UPDATE_PAGE', [op for op, _ in self.calls])
+
+    def test_ambiguous_update_with_matching_readback_succeeds_without_retry(self):
+        self.publish()
+        dispatch = self.dispatch
+
+        def lost_response(name, args, request_id):
+            result = dispatch(name, args, request_id)
+            return 'invalid JSON' if name.endswith('UPDATE_PAGE') else result
+
+        self.dispatch = lost_response
+        change = replace(self.finding, observation='A replacement observation for this test.',
+                         related_page_ids=('12',), replace_page_id='12')
+        self.assertEqual(self.publish(change).page_id, '12')
+        self.assertEqual([op for op, _ in self.calls].count('UPDATE_PAGE'), 1)
+
+    def test_create_readback_and_labels_must_be_confirmed(self):
+        dispatch = self.dispatch
+
+        for alteration, error in (({'parentId': '99'}, 'publication_readback_mismatch'),
+                                  ({'body': {'storage': {'value': '<p>Other</p>'}}}, 'publication_readback_mismatch'),
+                                  ({}, 'publication_labels_unconfirmed')):
+            def mismatch(name, args, request_id, changes=alteration):
+                if name.endswith('ADD_CONTENT_LABEL'):
+                    return reply({'results': []})
+                result = dispatch(name, args, request_id)
+                if name.endswith('CREATE_PAGE'):
+                    assert self.known is not None
+                    self.known.update(changes)
+                return result
+
+            with self.subTest(alteration=alteration), self.assertRaisesRegex(ObservationError, error):
+                self.known = None
+                self.dispatch = mismatch
+                self.publish()
+
+    def test_managed_body_rejects_foreign_markup_and_invalid_state(self):
+        template = '<p>' + MARKER + '</p><p>Finding: example</p><p>Evidence state: unknown</p>' + '<p>extra</p>' * 3
+        for value in (False, '<div>before</div><p>Fact</p>', '<p>Fact</p><div>after</div>', template):
+            with self.subTest(value=value):
+                self.assertIsNone(managed_content({'body': {'storage': {'value': value}}}))
+
+    def test_runtime_label_uses_the_platform_at_publication_time(self):
+        for platform, expected in (('darwin', 'runtime-hermes-mac'), ('win32', 'runtime-hermes-win')):
+            with self.subTest(platform=platform), patch('central_brain.publisher_v2.sys.platform', platform):
+                self.publish()
+                self.assertIn(expected, self.labels)

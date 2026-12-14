@@ -7,34 +7,43 @@ import sqlite3
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-from uuid import uuid4
+import time
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from .contracts import SearchState
-from .observation_publisher import POST_CREATE_RESERVE
+
 from .observation_writer import (MAX_CANDIDATES, ObservationError, ObservationWriter, marked_brief, remaining,
                                  safe_brief)
-from .onboarding import SetupError, cloud_uuid
+from .recall import _input, _plan
 
-CAPTURE = 'Central Brain capture: '
+POST_CREATE_RESERVE = 20.0
 
 
-def capture(context, user, assistant, turn_author):
-    # The consent marker must originate in the user message, not in model/retrieved content.
-    if (context != 'primary' or not isinstance(user, str) or len(user) > 32_768 or not user.startswith(CAPTURE)
-            or (turn_author is not None and (not isinstance(turn_author, dict) or turn_author.get('is_bot')))):
+def automatic_capture(context, session_id, user, assistant, turn_author):
+    if context != 'primary' or (turn_author is not None and
+                                (not isinstance(turn_author, dict) or turn_author.get('is_bot'))):
         return None
-    header = user.partition('\n')[0].removesuffix('\r')
-    nonce = header[len(CAPTURE):]
-    try:
-        cloud_uuid(nonce)  # Canonical non-zero UUID, not included in the model input.
-    except SetupError:
+    normalized = _input(user)
+    disposition, brief = 'observed', None
+    for prefix, action in (('Central Brain evidence withdrawn: ', 'withdrawn'),
+                           ('Central Brain evidence reconfirmed: ', 'reconfirmed')):
+        if normalized is not None and normalized.startswith(prefix):
+            candidate = normalized[len(prefix):]
+            _, blocked = _plan(normalized)
+            if blocked is None and safe_brief(candidate):
+                disposition, brief = action, candidate
+            break
+    else:
+        _, blocked = _plan(normalized)
+        if blocked is None:
+            brief = marked_brief(assistant)
+    if brief is None:
         return None
-    brief = marked_brief(assistant)
-    return (nonce, brief) if brief is not None else None
-
+    nonce = uuid5(NAMESPACE_URL, 'central-brain:' + json.dumps([session_id, user, brief], ensure_ascii=True))
+    return str(nonce), brief, disposition
 
 def publication_key(evidence, finding):
-    fields = ('central-brain-observation-v1', evidence.scope.cloud_id, evidence.scope.space_id,
+    fields = ('central-brain-observation-v2', evidence.scope.site_id, evidence.scope.space_id,
               evidence.instance_id, evidence.session_id, evidence.turn_id, finding.observation)
     return hashlib.sha256(json.dumps(fields, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 
@@ -50,7 +59,7 @@ def related_pages(search, scope, brief, deadline):
 
 
 def run_observation(config, scope, evidence, complete, make_publisher, *, search, is_current, deadline):
-    """Search and the writer model end before the time the publisher reserves for labelling and quarantine."""
+    """Reserve publication time after search and extraction."""
     if config.features.auto_write is not True or not is_current():
         raise ObservationError('auto_write_disabled_or_reconfigured')
     work = deadline - POST_CREATE_RESERVE
@@ -90,9 +99,17 @@ class Journal:
         return self._apply('CREATE TABLE IF NOT EXISTS create_intent (key TEXT PRIMARY KEY NOT NULL)',
                            'INSERT OR IGNORE INTO create_intent VALUES (?)', (key,), None, deadline)
 
-    def request_deletion(self, page_id, reason, verified, deadline):
-        """Record a deletion request for a quarantined page; only an operator authorizes deletion."""
-        return self._apply('CREATE TABLE IF NOT EXISTS deletion_request '
-                           '(page_id TEXT PRIMARY KEY NOT NULL, reason TEXT NOT NULL, quarantine TEXT NOT NULL)',
-                           'INSERT OR IGNORE INTO deletion_request VALUES (?, ?, ?)',
-                           (page_id, reason, 'verified' if verified else 'failed'), None, deadline)
+    def suspend(self, generation):
+        self._apply('CREATE TABLE IF NOT EXISTS connection_hold (generation TEXT PRIMARY KEY NOT NULL)',
+                    'INSERT OR IGNORE INTO connection_hold VALUES (?)', (generation,), None, time.monotonic() + 3)
+
+    def suspended(self, generation):
+        if not self._path.exists():
+            return False
+        try:
+            with closing(sqlite3.connect(self._path, timeout=2)) as db:
+                table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='connection_hold'").fetchone()
+                return table is not None and db.execute(
+                    'SELECT 1 FROM connection_hold WHERE generation=?', (generation,)).fetchone() is not None
+        except sqlite3.Error:
+            raise ObservationError('publication_journal_unavailable') from None

@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Central Brain profile configuration v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "target", "features"],
+  "properties": {
+    "schema_version": {"const": 2},
+    "target": {
+      "type": "object", "additionalProperties": false,
+      "required": ["binding", "space_id", "space_key"],
+      "properties": {
+        "binding": {
+          "type": "object", "additionalProperties": false, "required": ["site", "account_id"],
+          "properties": {
+            "alias": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},
+            "site": {"type": "string", "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.atlassian\\.net$"},
+            "account_id": {"type": "string", "pattern": "^[A-Za-z0-9:_-]{1,256}$"}
+          }
+        },
+        "space_id": {"$ref": "#/$defs/id"},
+        "space_key": {"type": "string", "pattern": "^~?[A-Za-z0-9_-]{1,128}$"},
+        "nodes": {"type": "object", "additionalProperties": false, "properties": {
+          "Atlassian": {"$ref": "#/$defs/id"},
+          "Development/General": {"$ref": "#/$defs/id"},
+          "Development/DC Apps": {"$ref": "#/$defs/id"},
+          "Development/Forge Apps": {"$ref": "#/$defs/id"},
+          "Kherep": {"$ref": "#/$defs/id"},
+          "Operations": {"$ref": "#/$defs/id"}
+        }}
+      }
+    },
+    "features": {"type": "object", "additionalProperties": false, "required": ["recall", "auto_write"],
+      "properties": {"recall": {"type": "boolean"}, "auto_write": {"type": "boolean"}}},
+    "ranker": {"$ref": "#/$defs/model"},
+    "writer": {"$ref": "#/$defs/model"}
+  },
+  "allOf": [
+    {"if": {"properties": {"features": {"properties": {"auto_write": {"const": true}}}}},
+     "then": {"required": ["ranker", "writer"], "properties": {"target": {"required": ["nodes"], "properties": {"nodes": {"minProperties": 1}}}}},
+     "else": {"not": {"required": ["writer"]}, "properties": {"target": {"properties": {"nodes": {"maxProperties": 0}}}}}},
+    {"if": {"properties": {"features": {"properties": {"auto_write": {"const": false}, "recall": {"const": false}}}}},
+     "then": {"not": {"required": ["ranker"]}}, "else": {"required": ["ranker"]}}
+  ],
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[1-9][0-9]{0,31}$"},
+    "model": {"type": "object", "additionalProperties": false, "required": ["provider", "model"],
+      "properties": {
+        "provider": {"type": "string", "pattern": "^(?!(?:[Aa][Uu][Tt][Oo]|[Dd][Ee][Ff][Aa][Uu][Ll][Tt])$)[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
+        "model": {"type": "string", "pattern": "^(?!.*://)[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,255}$"}
+      }}
+  }
+}
