@@ -21,17 +21,19 @@ from .central_brain.wizard import PUBLISHER, READER, read_credentials, run_setup
 
 NAME = 'central-brain'
 WRITER_TASK = 'central_brain_observation_writer'
+RANKER_TASK = 'central_brain_ranker'
 logger = logging.getLogger(__name__)
 
 
 class CentralBrain(MemoryProvider):
     name = NAME
 
-    def __init__(self, writer_complete=None):
+    def __init__(self, writer_complete=None, ranker_complete=None):
         self.config: ConfigV1 | None = None
         self.scope: Scope | None = None
         self._agent_context = None
         self._writer_complete = writer_complete
+        self._ranker_complete = ranker_complete
         self._writer_slots = BoundedSemaphore(4)
         self._recall: TurnRecall | None = None
 
@@ -60,7 +62,7 @@ class CentralBrain(MemoryProvider):
         self.scope = scope
         self.config = config
         self._agent_context = kwargs.get('agent_context')
-        self._recall = TurnRecall(scope, session_id, partial(_search_adapter, config, home, scope),
+        self._recall = TurnRecall(scope, session_id, partial(_search_adapter, config, home, scope, self._ranker_complete),
                                   enabled=config.features.recall,
                                   primary=kwargs.get('agent_context', 'primary') == 'primary', site=config.target.site)
 
@@ -85,7 +87,7 @@ class CentralBrain(MemoryProvider):
 
     def _run_writer(self, config, scope, session_id, turn_id, brief):
         try:
-            _observe(config, scope, session_id, turn_id, brief, self._writer_complete)
+            _observe(config, scope, session_id, turn_id, brief, self._writer_complete, self._ranker_complete)
         except QuarantineError as error:
             logger.warning('Central Brain observation: %s', error)
             _request_deletion(error)
@@ -175,12 +177,13 @@ class CentralBrain(MemoryProvider):
                   verify_target=partial(verify, get_json), persist=persist)
 
 
-def _search_adapter(config, home, scope):
+def _search_adapter(config, home, scope, ranker_complete):
     """The pinned search binding for recall and for the search before writing."""
     if home != get_hermes_home().resolve():
         raise SetupError('Active profile mismatch')
     auth = read_credentials(build_profile_secret_scope(home).get, READER)
-    return build_search_adapter(config, home, auth, with_evidence=True, twg_profile=twg_login_profile(scope))
+    return build_search_adapter(config, home, auth, complete=ranker_complete, with_evidence=True,
+                                twg_profile=twg_login_profile(scope))
 
 
 def _is_current(config, scope):
@@ -197,7 +200,7 @@ def _utc_now():
     return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def _observe(config, scope, session_id, turn_id, brief, complete):
+def _observe(config, scope, session_id, turn_id, brief, complete, ranker_complete):
     deadline = time.monotonic() + 30
     home = get_hermes_home().resolve()
     is_current = partial(_is_current, config, scope)
@@ -218,7 +221,7 @@ def _observe(config, scope, session_id, turn_id, brief, complete):
     journal = Journal(home)
     evidence = TurnEvidence(scope, journal.instance_id(deadline), session_id, turn_id, brief, _utc_now())
     return run_observation(config, scope, evidence, complete, make_publisher,
-                           search=_search_adapter(config, home, scope), is_current=is_current, deadline=deadline)
+                           search=_search_adapter(config, home, scope, ranker_complete), is_current=is_current, deadline=deadline)
 
 
 def _request_deletion(error):
@@ -240,4 +243,7 @@ def register(ctx):
         llm = PluginContext(PluginManifest(name=NAME, key=NAME), get_plugin_manager()).llm
     ctx.register_auxiliary_task(WRITER_TASK, display_name='Central Brain observation writer',
                                 description='Extract one observation from a bounded evidence brief.')
-    ctx.register_memory_provider(CentralBrain(partial(llm.complete, task=WRITER_TASK)))
+    ctx.register_auxiliary_task(RANKER_TASK, display_name='Central Brain search ranker',
+                                description='Order bounded Confluence locators for one recall or search.')
+    ctx.register_memory_provider(CentralBrain(partial(llm.complete, task=WRITER_TASK),
+                                              partial(llm.complete, task=RANKER_TASK)))

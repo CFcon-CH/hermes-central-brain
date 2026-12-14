@@ -9,7 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from central_brain.contracts import SearchState
 from test_observation_runtime import searching
@@ -75,6 +75,7 @@ class ProviderTests(unittest.TestCase):
         self.transport = self.patch_plugin('request_json', side_effect=AssertionError('unexpected publication'))
         self.verify = self.patch_plugin('verify', side_effect=AssertionError('unexpected target verification'))
         self.complete = model(FOUND)
+        self.ranker = Mock(name='ranker_complete')
 
     def patch_plugin(self, name, **kwargs):
         return self.enterContext(patch.object(self.plugin, name, **kwargs))
@@ -85,7 +86,7 @@ class ProviderTests(unittest.TestCase):
 
     def initialized(self, *, config=CFG, writer=True):
         self.load.return_value = self.memory(config)
-        provider = self.plugin.CentralBrain(self.complete if writer else None)
+        provider = self.plugin.CentralBrain(self.complete if writer else None, self.ranker)
         provider.initialize(SESSION, hermes_home=self.home, agent_context='primary')
         return provider
 
@@ -145,7 +146,7 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(provider.recall_status(), Status('Central Brain', 1))
         self.secret_scope.assert_called_once_with(self.home)
         self.build_search.assert_called_once_with(
-            provider.config, self.home, READER, with_evidence=True,
+            provider.config, self.home, READER, complete=self.ranker, with_evidence=True,
             twg_profile=self.plugin.twg_login_profile(provider.scope),
         )
         provider.on_session_switch('new-session')
@@ -267,7 +268,7 @@ class ProviderTests(unittest.TestCase):
         self.assertTrue(all(auth == PUBLISHER for _, path, auth, _ in api.calls if path != '/_edge/tenant_info'))
         self.assertEqual(self.complete.call_count, 2)
         self.assertEqual(search.search.call_count, 2)
-        self.build_search.assert_called_with(provider.config, self.home, READER, with_evidence=True,
+        self.build_search.assert_called_with(provider.config, self.home, READER, complete=self.ranker, with_evidence=True,
                                              twg_profile=self.plugin.twg_login_profile(provider.scope))
 
     def test_writer_rechecks_opt_in_after_reads_before_post(self):
@@ -426,13 +427,17 @@ class ProviderTests(unittest.TestCase):
                     self.manifest.assert_called_once_with(name=self.plugin.NAME, key=self.plugin.NAME)
                     self.manager.assert_called_once_with()
                     self.context.assert_called_once_with(self.manifest.return_value, self.manager.return_value)
-                task = self.plugin.WRITER_TASK
-                ctx.register_auxiliary_task.assert_called_once_with(
-                    task, display_name='Central Brain observation writer',
-                    description='Extract one observation from a bounded evidence brief.',
-                )
+                writer, ranker = self.plugin.WRITER_TASK, self.plugin.RANKER_TASK
+                self.assertEqual(ctx.register_auxiliary_task.call_args_list, [
+                    call(writer, display_name='Central Brain observation writer',
+                         description='Extract one observation from a bounded evidence brief.'),
+                    call(ranker, display_name='Central Brain search ranker',
+                         description='Order bounded Confluence locators for one recall or search.'),
+                ])
                 ctx.register_memory_provider.assert_called_once()
                 provider, = ctx.register_memory_provider.call_args.args
                 self.assertIsInstance(provider, self.plugin.CentralBrain)
                 self.assertEqual(provider._writer_complete(messages=[]), 'fixture completion')
-                llm.complete.assert_called_once_with(messages=[], task=task)
+                self.assertEqual(provider._ranker_complete(messages=[]), 'fixture completion')
+                self.assertEqual(llm.complete.call_args_list, [call(messages=[], task=writer),
+                                                               call(messages=[], task=ranker)])

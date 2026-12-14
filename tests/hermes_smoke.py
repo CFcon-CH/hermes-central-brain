@@ -204,7 +204,6 @@ def recall_hooks(site, home):
     agent = SimpleNamespace(_memory_manager=manager, _user_turn_count=1, session_id=SESSION,
                             _emit_status=lambda message: None)
     pkg = sys.modules[type(provider).__module__]
-    model = import_module(pkg.__name__ + '.central_brain.search_model')
     twg = import_module(pkg.__name__ + '.central_brain.search_twg')
     rank_calls, cli_calls = [], []
     site.mode = 'hits'
@@ -213,12 +212,15 @@ def recall_hooks(site, home):
         agent._user_turn_count += 1
         return _memory_turn_start_and_prefetch(agent, text, author, '')
 
-    def rank(target, messages, deadline):
-        rank_calls.append(target)
+    def rank(**kw):
+        # Reached only through the host plugin LLM facade and its plugins.entries gate.
+        assert (kw['task'], kw['provider'], kw['model']) == ('central_brain_ranker', 'fixture', 'fixture')
+        rank_calls.append(kw['task'])
+        messages = kw['messages']
         assert json.loads(messages[1]['content'])['query'] == 'Investigate gateway migration'
         assert 'untrusted data' in messages[0]['content']
         assert not provider.prefetch(QUERY, session_id=SESSION)  # Recursive attempt from the actual rank worker.
-        return '{"selections":[1]}'
+        return completion(kw, '{"selections":[1]}')
 
     def cli(argv, deadline):
         cli_calls.append(argv)
@@ -239,7 +241,7 @@ def recall_hooks(site, home):
 
     twg_class = twg.TwgSearch
     no_network, confluence = site.offline()
-    with no_network, confluence, patch.object(model, 'hermes_rank', new=rank), \
+    with no_network, confluence, patch('agent.auxiliary_client.call_llm', side_effect=rank), \
             patch.object(twg, 'TwgSearch', side_effect=lambda **kw: twg_class(
                 **kw, run=cli, find=lambda _: str(home / 'twg.exe'))):
         before = len(site.calls)
