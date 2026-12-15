@@ -9,7 +9,7 @@ from urllib.parse import urlencode, urlsplit
 
 from .onboarding import cursor_link, numeric_id
 from .service_account import WireError, https_request
-from .transport import (ConnectionNeedsAttention, ConnectorError, LabelConflict, ServiceBinding,
+from .transport import (ConnectionNeedsAttention, ConnectorError, ServiceBinding,
                         _READS, _WRITES, validate_account, validate_cloud, validate_site)
 
 API_ORIGIN = 'https://api.atlassian.com'
@@ -141,14 +141,16 @@ class ServiceConfluence:
             raise ConnectionNeedsAttention(_BINDING_MISMATCH)
         return cloud
 
-    def _gateway(self, method, path, *, cloud, token, deadline, params=None, body=None):
+    def _gateway(self, method, path, *, cloud, token, deadline, params=None, body=None, dispatched=None):
         base = API_ORIGIN + '/ex/confluence/' + cloud
         url = base + path + ('?' + urlencode(params) if params else '')
         headers = {'Authorization': 'Bearer ' + token.value}
         if body is not None:
             headers['Content-Type'] = 'application/json'
-        reply = self._request(method, url, headers=headers, body=None if body is None else json.dumps(body).encode(),
-                              deadline=deadline)
+        payload = None if body is None else json.dumps(body).encode()
+        if dispatched is not None:
+            dispatched()
+        reply = self._request(method, url, headers=headers, body=payload, deadline=deadline)
         if method == 'POST' and isinstance(reply, list) and path.endswith('/label'):
             return {'results': reply}
         create = method == 'POST' and path == _V2 + '/pages'
@@ -157,9 +159,11 @@ class ServiceConfluence:
             if create:
                 numeric_id(result.get('id'))
             return result
+        except ConnectionNeedsAttention:
+            raise
         except ValueError:
             if create:
-                self.pause('publication_author_unverified')
+                raise ConnectionNeedsAttention('publication_author_unverified') from None
             raise
 
     def _account_at(self, cloud, token, deadline):
@@ -198,24 +202,51 @@ class ServiceConfluence:
             token, PUBLISH_SCOPES if auto_write else RECALL_SCOPES))
 
     def read(self, operation, args, *, site=None):
+        return self._read(operation, args, site, retry=True)
+
+    def _read(self, operation, args, site, *, retry):
         if operation not in _READS or (site is not None and site != self._site):
             raise ConnectorError('read_unavailable')
         deadline = self._until()
         path, params = _read_route(operation, args)
         if operation == 'GET_CURRENT_USER':
-            binding = self.identity()
+            binding = self._read_authenticated(deadline, lambda binding, _token: binding, retry=retry)
             return {'type': 'known', 'accountId': binding.account_id, '_links': {'base': binding.site}}
 
         def read_bound(binding, token):
             _scopes(token, SCOPES[operation])
             return self._gateway('GET', path, cloud=binding.cloud_id, token=token, deadline=deadline, params=params)
 
-        data = self._read_authenticated(deadline, read_bound)
+        data = self._read_authenticated(deadline, read_bound, retry=retry)
         if operation == 'CQL_SEARCH':
             return {'start': 0} | data  # Cursor-based first page; a contradictory start is still rejected.
         return data
 
-    def write(self, expected, operation, args):
+    def publication_read(self, operation, args, *, site):
+        try:
+            return self._read(operation, args, site, retry=False)
+        except ConnectionNeedsAttention as error:
+            self.pause(str(error))
+
+    @contextmanager
+    def proof(self, *, pending=True):
+        """Latch any failed proof of a dispatched or previously attempted mutation."""
+        def mark_dispatched():
+            nonlocal pending
+            self._require_current()
+            pending = True
+
+        try:
+            yield mark_dispatched
+        except BaseException as error:
+            if pending:
+                self._latch()
+                if isinstance(error, Exception):
+                    reason = str(error) if isinstance(error, ConnectionNeedsAttention) else 'publication_reconciliation_required'
+                    raise ConnectionNeedsAttention(reason) from None
+            raise
+
+    def write(self, expected, operation, args, *, verify):
         if operation not in _WRITES:
             raise ConnectorError('unknown_service_account_write')
         deadline = self._until()
@@ -224,7 +255,12 @@ class ServiceConfluence:
         try:
             self._require_current()
             method, path, body = _write_route(operation, args)
-            return self._mutate(operation, method, path, body, deadline, expected)
+            with self.proof(pending=False) as dispatched:
+                result = verify(self._mutate(operation, method, path, body, deadline, expected, dispatched))
+                if result is None:
+                    raise ConnectionNeedsAttention('publication_reconciliation_required')
+                self._require_current()
+                return result
         finally:
             self._mutations.release()
 
@@ -251,13 +287,13 @@ class ServiceConfluence:
             pass
         self.pause(_NEEDS_ATTENTION)
 
-    def _mutate(self, operation, method, path, body, deadline, expected):
+    def _mutate(self, operation, method, path, body, deadline, expected, dispatched):
         for _ in range(2):
             cloud, token = self._guard(expected, deadline)
 
             def dispatch(cloud=cloud, token=token):
-                self._require_current()
-                return self._gateway(method, path, deadline=deadline, body=body, cloud=cloud, token=token)
+                return self._gateway(method, path, deadline=deadline, body=body, cloud=cloud, token=token,
+                                     dispatched=dispatched)
 
             try:
                 response = self._session.use_if_current(token, deadline, dispatch)
@@ -271,18 +307,25 @@ class ServiceConfluence:
         if status in (401, 403):
             if status == 401:
                 self._session.reject(token, deadline)
-            self.pause(_NEEDS_ATTENTION)
+            raise ConnectionNeedsAttention(_NEEDS_ATTENTION) from None
         if operation == 'CREATE_PAGE' and 200 <= status < 300:
             # The create was acknowledged, but its page cannot be located for readback.
-            self.pause('publication_author_unverified')
+            raise ConnectionNeedsAttention('publication_author_unverified') from None
         if operation == 'ADD_CONTENT_LABEL' and status == 409:
-            raise LabelConflict('publication_label_conflict') from None
-        raise ConnectorError('publication_reconciliation_required') from None
+            raise ConnectionNeedsAttention('publication_label_conflict') from None
+        raise ConnectionNeedsAttention('publication_reconciliation_required') from None
+
+    def _latch(self):
+        if not self._hold:
+            self._hold = True
+            # The callback is bound to the originating profile and generation, even
+            # if the provider shut down or the operator has since applied another setup.
+            if self._suspend is not None:
+                self._suspend()
 
     def pause(self, reason) -> NoReturn:
-        self._hold = True
-        if self._is_current is not None and self._is_current() and self._suspend is not None:
-            self._suspend()
+        if self._is_current is not None and self._is_current():
+            self._latch()
         raise ConnectionNeedsAttention(reason) from None
 
 

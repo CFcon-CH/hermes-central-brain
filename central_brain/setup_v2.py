@@ -103,9 +103,10 @@ def discover_spaces(client, binding):
 class Destination:
     """All reads are scoped by site response and current space ID; no alternate transport."""
 
-    def __init__(self, client, target):
+    def __init__(self, client, target, *, publication=False):
         self.target = target
-        self.read = partial(site_read, client, target.site)
+        reader = client.publication_read if publication and isinstance(client, ServiceConfluence) else client.read
+        self.read = lambda operation, **args: reader(operation, args, site=target.site)
         self.space = self.read('GET_SPACE_BY_ID', id=target.space_id)
         info = _space_info(self.space)
         if info['id'] != target.space_id or info['key'] != target.space_key:

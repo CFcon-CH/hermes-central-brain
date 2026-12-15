@@ -1,4 +1,6 @@
 """Versioned, add-only publication through the bound Hermes connection."""
+from contextlib import nullcontext
+from functools import partial
 import re
 import sys
 from html import escape, unescape
@@ -136,7 +138,18 @@ class Publisher:
         return _Publication(self, finding, idempotency_key, deadline)
 
     def readback(self, destination, page_id, number, *, created=False):
-        """Read independently; a missing or mismatched body revision holds the connection."""
+        """Prove a previously attempted body mutation before resuming publication."""
+        with self.proof():
+            return self.authored_page(destination, page_id, number, created=created)
+
+    def proof(self):
+        return self.client.proof() if isinstance(self.client, ServiceConfluence) else nullcontext()
+
+    def proof_error(self, reason):
+        error = ConnectionNeedsAttention if isinstance(self.client, ServiceConfluence) else ObservationError
+        return error(reason)
+
+    def authored_page(self, destination, page_id, number, *, created=False):
         if not isinstance(self.client, ServiceConfluence):
             return destination.page(page_id)
         try:
@@ -144,9 +157,11 @@ class Publisher:
             author = page.get('authorId') if created else obj(page.get('version')).get('authorId')
             if author == self.config.target.binding.account_id and page_version(page) == number:
                 return page
+        except ConnectionNeedsAttention:
+            raise
         except (ValueError, TimeoutError):
             pass
-        return self.client.pause(AUTHOR_UNVERIFIED)
+        raise ConnectionNeedsAttention(AUTHOR_UNVERIFIED)
 
 
 class _Publication:
@@ -162,9 +177,12 @@ class _Publication:
         self.reconfirmation_version: int | None = None
         self.update_version: int | None = None
 
-    def write(self, operation, **args):
+    def write(self, operation, verify, **args):
         remaining(self.deadline)
-        return self.owner.client.write(self.target.binding, operation, args)
+        client = self.owner.client
+        if isinstance(client, ServiceConfluence):
+            return client.write(self.target.binding, operation, args, verify=verify)
+        return verify(client.write(self.target.binding, operation, args))
 
     def _match(self, destination):
         rows, more = destination.search(' AND title = ' + cql_string(self.title), limit=2)
@@ -178,7 +196,7 @@ class _Publication:
 
     def run(self):
         remaining(self.deadline)
-        destination = Destination(self.owner.client, self.target)
+        destination = Destination(self.owner.client, self.target, publication=True)
         destination.node(self.finding.node, self.parent)
         page_id = self._match(destination)
         for related in self.finding.related_page_ids:
@@ -193,15 +211,25 @@ class _Publication:
         if sequence is not None:
             lines = (*lines[:6], withdrawal_marker(sequence, page_version(expected) + 1), *lines[6:])
         duplicate = False
-        created = page_id is None
         if page_id is None:
             if not self.owner.reserve(self.key, self.deadline):
                 raise ObservationError('publication_reconciliation_required')
-            page_id = numeric_id(self.write('CREATE_PAGE', title=self.title, spaceId=self.target.space_id,
-                                            parentId=self.parent, body={'storage': storage(lines)}).get('id'))
+
+            def verify_create(response):
+                locator = numeric_id(response.get('id'))
+                return locator, self._verified_page(destination, locator, lines, created=True)
+
+            page_id, page = self.write('CREATE_PAGE', verify_create, title=self.title, spaceId=self.target.space_id,
+                                       parentId=self.parent, body={'storage': storage(lines)})
         else:
-            duplicate, lines = self._update(destination, page_id, lines, expected=expected, sequence=sequence)
-        page = self._publication_page(destination, page_id, created)
+            duplicate, page = self._update(destination, page_id, lines, expected=expected, sequence=sequence)
+        self._add_labels(destination, page_id, page, extra_labels=extra_labels, sequence=sequence)
+        return self.receipt(page_id, duplicate)
+
+    def _verified_page(self, destination, page_id, lines, *, created=False, duplicate=False, expected=None):
+        number = 1 if created else self.update_version
+        page = (destination.page(page_id) if number is None
+                else self.owner.authored_page(destination, page_id, number, created=created))
         if numeric_id(page.get('parentId')) != self.parent or page.get('title') != self.title:
             raise ObservationError('publication_readback_mismatch')
         if self.reconfirmation_version is not None and page_version(page) != self.reconfirmation_version:
@@ -210,8 +238,11 @@ class _Publication:
             raise ObservationError('publication_readback_mismatch')
         if expected is not None and page_version(page) != page_version(expected) + (not duplicate):
             raise ObservationError('publication_readback_mismatch')
-        self._add_labels(destination, page_id, page, extra_labels=extra_labels, sequence=sequence)
-        return self.receipt(page_id, duplicate)
+        return page
+
+    def _duplicate_page(self, destination, page_id, lines, expected):
+        with self.owner.proof() if self.update_version is not None else nullcontext():
+            return True, self._verified_page(destination, page_id, lines, duplicate=True, expected=expected)
 
     def receipt(self, page_id, duplicate):
         return PublicationReceipt(self.owner.scope, page_id,
@@ -235,14 +266,14 @@ class _Publication:
         if self.state != 'reconfirmed' and previous[:3] == lines[:3]:
             if self.state == OUTDATED and sequence is None:
                 self._bind_withdrawal_replay(previous, lines[4])
-            return True, previous
+            return self._duplicate_page(destination, page_id, previous, expected)
         if self.finding.replace_page_id is None and previous[1] != lines[1]:
             raise ObservationError('title_conflict')
         binding = self._event_binding(previous, lines[4]) if self.state == 'reconfirmed' else None
         if binding is not None:
             self.observed_state_number, self.reconfirmation_version = binding
             self.update_version = self.reconfirmation_version
-            return True, previous
+            return self._duplicate_page(destination, page_id, previous, expected)
         version = page_version(page)
         if self.state == 'reconfirmed':
             if state != OUTDATED:
@@ -255,23 +286,19 @@ class _Publication:
         elif self.state == OUTDATED and sequence is None:
             marker = f'{TERMINAL_WITHDRAWAL}{self.key} at version {version + 1}'
             lines = (*lines[:6], marker, *lines[6:])
+        self.update_version = version + 1
+        verify = partial(self._verified_page, destination, page_id, lines, expected=expected)
         try:
-            self.update_version = version + 1
-            self.write('UPDATE_PAGE', id=page_id, title=self.title, spaceId=self.target.space_id,
-                       body=storage(lines), version={'number': version + 1})
+            page = self.write('UPDATE_PAGE', lambda _: verify(), id=page_id, title=self.title,
+                              spaceId=self.target.space_id, body=storage(lines), version={'number': version + 1})
         except ConnectionNeedsAttention:
             raise
         except ConnectorError:
             # Re-read without retrying the write. Never overwrite a concurrent different update.
-            if managed_content(self._publication_page(destination, page_id, False)) != lines:
+            if managed_content(destination.page(page_id)) != lines:
                 raise ObservationError('update_reconciliation_required') from None
-        return False, lines
-
-    def _publication_page(self, destination, page_id, created):
-        # Keyed directive replay resumes an earlier body mutation, unlike an ordinary duplicate.
-        number = 1 if created else self.update_version
-        return (destination.page(page_id) if number is None
-                else self.owner.readback(destination, page_id, number, created=created))
+            page = verify()
+        return False, page
 
     def _bind_withdrawal_replay(self, content, source):
         marker = _TERMINAL_WITHDRAWAL.fullmatch(''.join(content[6:7]))
@@ -340,9 +367,11 @@ class _Publication:
             if advance:
                 missing.add(f'cb-state-{expected}-{state}')
             if not missing:
+                self._same_revision(destination, page_id, page)
                 return
             try:
-                self.write('ADD_CONTENT_LABEL', id=page_id,
+                self.write('ADD_CONTENT_LABEL', lambda _: self._verify_labels(
+                    destination, page_id, page, before, missing, (expected, state)), id=page_id,
                            labels=[{'prefix': 'global', 'name': name} for name in sorted(missing)])
             except LabelConflict:
                 if collided is not None or not advance:
@@ -350,18 +379,22 @@ class _Publication:
                 self._same_revision(destination, page_id, page)
                 collided = expected
                 continue
-            after = destination.labels(page_id)
-            if not before | {('global', name) for name in missing} <= after:
-                raise ObservationError('publication_labels_unconfirmed')
-            self._same_revision(destination, page_id, page)
-            if latest_state(global_labels(after)) == (expected, state):
-                return
-            raise ObservationError('publication_labels_unconfirmed')
+            return
 
-    @staticmethod
-    def _same_revision(destination, page_id, page):
+    def _verify_labels(self, destination, page_id, page, before, missing, state):
+        after = destination.labels(page_id)
+        if not before | {('global', name) for name in missing} <= after:
+            raise self.owner.proof_error('publication_labels_unconfirmed')
+        self._same_revision(destination, page_id, page, proof=True)
+        if latest_state(global_labels(after)) != state:
+            raise self.owner.proof_error('publication_labels_unconfirmed')
+        return after
+
+    def _same_revision(self, destination, page_id, page, *, proof=False):
         current = destination.page(page_id)
         if not _matching_revision(current, page):
+            if proof:
+                raise self.owner.proof_error('publication_readback_mismatch')
             raise ObservationError('publication_readback_mismatch')
 
 

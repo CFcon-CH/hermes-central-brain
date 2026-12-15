@@ -651,6 +651,24 @@ class HostTests(unittest.TestCase):
         self.dispatch.side_effect = api.dispatch
         api.calls.clear()
         self.deliver_lifecycle(brain, 'reconfirmed', [dict(row) for row in later])
+        self.assertFalse({'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & {op for op, _ in api.calls})
+        self.assertEqual(search.query(api).state.value, 'verified_empty')
+        plugin = sys.modules[type(brain).__module__]
+        config, old_generation = plugin.configured()
+        data = config.to_dict()
+        target = config.target
+        draft = data['features'] | {'space_id': target.space_id, 'space_key': target.space_key,
+                                    'nodes': target.nodes, 'ranker': data['ranker'], 'writer': data['writer']}
+        setup = plugin.Setup(plugin.revision, plugin.persist)
+        caller = 'fixture'
+        checked = setup.verify(self.home, caller, plugin.profile_client(target.binding), target.binding,
+                               draft, plugin.revision())
+        self.assertEqual(plugin.configured()[1], old_generation, 'CHECK alone must not resume writes')
+        self.assertEqual(setup.apply(self.home, caller, checked.id, uuid4().hex, True), 'saved')
+        self.assertNotEqual(plugin.configured()[1], old_generation)
+        brain = type(brain)(writer_complete=model(FOUND))
+        brain.initialize('session', hermes_home=self.home, agent_context='primary')
+        self.deliver_lifecycle(brain, 'reconfirmed', [dict(row) for row in later])
         self.assertNotIn('UPDATE_PAGE', [op for op, _ in api.calls])
         self.assertIn('cb-state-5-confirmed', api.labels)
         self.assertEqual(search.query(api).state.value, 'hits')

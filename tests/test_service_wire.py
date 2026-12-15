@@ -10,7 +10,7 @@ from urllib.error import HTTPError
 from central_brain.service_account import Credentials, Session, TOKEN_ENDPOINT, WireError, https_request
 from central_brain.service_transport import PUBLISH_SCOPES, ServiceConfluence
 from central_brain.setup_v2 import discover_spaces
-from central_brain.transport import ConnectionNeedsAttention, ConnectorError, LabelConflict, ServiceBinding
+from central_brain.transport import ConnectionNeedsAttention, ConnectorError, ServiceBinding
 
 SITE = 'https://fixture.atlassian.net'
 ACCOUNT = 'fixture-account'
@@ -103,8 +103,8 @@ class OAuthFixture:
     def guard_url(self):
         return 'https://api.atlassian.com/ex/confluence/' + CLOUD + '/wiki/rest/api/user/current'
 
-    def mutate(self):
-        return self.client.write(self.binding, 'ADD_CONTENT_LABEL', LABEL)
+    def mutate(self, verify=lambda response: response):
+        return self.client.write(self.binding, 'ADD_CONTENT_LABEL', LABEL, verify=verify)
 
 
 class TransportTests(TestCase):
@@ -236,24 +236,72 @@ class TransportTests(TestCase):
                     fixture.response = response
                 args = {'title': 'Fixture', 'spaceId': '1', 'parentId': '2', 'body': {'storage': {}}}
                 with self.assertRaisesRegex(ConnectionNeedsAttention, '^publication_author_unverified$'):
-                    fixture.client.write(fixture.binding, 'CREATE_PAGE', args)
+                    fixture.client.write(fixture.binding, 'CREATE_PAGE', args, verify=self.fail)
                 self.assertEqual(fixture.holds, [True])
                 self.assertEqual([url for method, url, _ in fixture.calls if method == 'POST' and url != TOKEN_ENDPOINT],
                                  [path])
 
     def test_no_mutation_replay_for_auth_failures_conflict_or_uncertainty(self):
-        for status, error, reason in ((401, ConnectionNeedsAttention, 'connection_needs_attention'),
-                                      (403, ConnectionNeedsAttention, 'connection_needs_attention'),
-                                      (409, LabelConflict, 'publication_label_conflict'),
-                                      (500, ConnectorError, 'publication_reconciliation_required')):
+        for status, reason in ((401, 'connection_needs_attention'), (403, 'connection_needs_attention'),
+                               (409, 'publication_label_conflict'), (500, 'publication_reconciliation_required')):
             fixture = OAuthFixture()
             fixture.mutate()
             fixture.failure[fixture.last] = [status]
             count = len(fixture.calls)
-            with self.assertRaisesRegex(error, reason):
+            with self.assertRaisesRegex(ConnectionNeedsAttention, reason):
                 fixture.mutate()
             self.assertEqual([url for method, url, _ in fixture.calls[count:] if method == 'POST'], [fixture.last])
-            self.assertEqual(bool(fixture.holds), status in (401, 403))
+            self.assertEqual(fixture.holds, [True])
+
+    def test_missing_proof_latches_but_recall_stays_independent(self):
+        fixture = OAuthFixture()
+        with self.assertRaisesRegex(ConnectionNeedsAttention, '^publication_reconciliation_required$'):
+            fixture.mutate(lambda _: None)
+        self.assertEqual(fixture.holds, [True])
+        fixture.failure[fixture.guard_url()] = [403]
+        with self.assertRaises(ConnectionNeedsAttention):
+            fixture.client.read('GET_SPACES', {})
+        self.assertEqual(fixture.client.identity(), fixture.binding)
+        self.assertEqual(fixture.holds, [True])
+        with self.assertRaisesRegex(ConnectionNeedsAttention, '^connection_needs_attention$'):
+            fixture.mutate()
+
+    def test_proof_from_a_superseded_generation_cannot_suspend_its_replacement(self):
+        fixture = OAuthFixture()
+
+        def supersede(response):
+            fixture.current = False
+            return response
+
+        with self.assertRaisesRegex(ConnectionNeedsAttention, '^auto_write_disabled_or_reconfigured$'):
+            fixture.mutate(supersede)
+        self.assertEqual(fixture.holds, [True])  # Only the original generation's callback ran.
+        replacement = OAuthFixture()
+        self.assertFalse(replacement.holds)
+        replacement.mutate()
+
+    def test_interrupt_after_dispatch_latches_and_preserves_the_interrupt(self):
+        fixture = OAuthFixture()
+        with self.assertRaises(KeyboardInterrupt):
+            fixture.mutate(Mock(side_effect=KeyboardInterrupt))
+        self.assertEqual(fixture.holds, [True])
+
+    def test_client_without_a_persistent_sink_still_latches_in_process(self):
+        fixture = OAuthFixture()
+        client = ServiceConfluence('codex', ACCOUNT, SITE, fixture.session, cloud=CLOUD, request=fixture.request,
+                                   is_current=lambda: True)
+        with self.assertRaisesRegex(ConnectionNeedsAttention, '^publication_reconciliation_required$'):
+            client.write(fixture.binding, 'ADD_CONTENT_LABEL', LABEL, verify=lambda _: None)
+        with self.assertRaisesRegex(ConnectionNeedsAttention, '^connection_needs_attention$'):
+            client.write(fixture.binding, 'ADD_CONTENT_LABEL', LABEL, verify=self.fail)
+
+    def test_invalid_pre_dispatch_arguments_leave_writes_enabled(self):
+        fixture = OAuthFixture()
+        with self.assertRaises(ValueError):
+            fixture.client.write(fixture.binding, 'ADD_CONTENT_LABEL', {}, verify=self.fail)
+        self.assertFalse(fixture.calls)
+        self.assertFalse(fixture.holds)
+        self.assertEqual(fixture.mutate()['_links']['base'], SITE)
 
     def test_refuses_requests_outside_allowlist_or_after_provisioning_change(self):
         fixture = OAuthFixture()
@@ -262,7 +310,7 @@ class TransportTests(TestCase):
             with self.assertRaisesRegex(ConnectorError, 'read_unavailable'):
                 fixture.client.read(operation, args, site=site)
         with self.assertRaisesRegex(ConnectorError, 'unknown_service_account_write'):
-            fixture.client.write(fixture.binding, 'GET_SPACES', {})
+            fixture.client.write(fixture.binding, 'GET_SPACES', {}, verify=self.fail)
         self.assertFalse(fixture.calls)
         fixture.provisioned = False
         with self.assertRaisesRegex(ConnectionNeedsAttention, 'service_account_unprovisioned'):
