@@ -1,11 +1,12 @@
 """Exercise plugin host seams with disposable config and offline connector responses."""
-from contextlib import nullcontext, redirect_stdout
+from contextlib import closing, nullcontext, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import replace
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 from io import StringIO
 from pathlib import Path
+import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
@@ -27,6 +28,7 @@ LEGACY_CFG = replace(WRITER_CFG, schema_version=2)
 SERVICE = ServiceBinding('codex', WRITER_CFG.target.binding.account_id, WRITER_CFG.target.site, 'fixture-cloud')
 CFG = replace(WRITER_CFG, target=replace(WRITER_CFG.target, binding=SERVICE))
 OWNER = ('owner', None, None, None, None)
+FOREGROUND_MEMORY = {'session_id': 'session', 'write_origin': 'assistant_tool', 'execution_context': 'foreground'}
 ACCOUNTS = [{'status': 'active', 'active': True, 'alias': 'fixture'},
             {'status': 'active', 'active': False, 'alias': 'second-fixture'}]
 
@@ -461,7 +463,86 @@ class HostTests(unittest.TestCase):
         brain.sync_turn(query, observation, session_id='session')
         with self.assertLogs(plugin.logger, 'WARNING') as unavailable:
             callback(*self.spawn.call_args.kwargs['args'])
-        self.assertIn('writer_unavailable', unavailable.output[0])
+        self.assertEqual(unavailable.records[0].getMessage(),
+                         'Central Brain observation: writer_unavailable: writer_model_unavailable')
+
+    def test_writer_diagnostics_use_codes_and_report_privacy_at_info(self):
+        self.seed()
+        plugin = self.plugin()
+        package = plugin.__package__ + '.central_brain.'
+        for error, level, diagnostic in (
+            (sys.modules[package + 'search'].SearchFailure('timeout'), 'WARNING', 'writer_unavailable: timeout'),
+            (sys.modules[package + 'observation_writer'].ObservationError('privacy_skip'), 'INFO', 'privacy_skip'),
+        ):
+            with (self.subTest(diagnostic=diagnostic), patch.object(plugin, '_observe', side_effect=error),
+                  self.assertLogs(plugin.logger, level) as logs):
+                brain = plugin.CentralBrain()
+                brain._writer_slots.acquire()
+                brain._run_writer(None, None, 'fixture-session', None, BRIEF, 'observed', None)
+            record, = logs.records
+            self.assertEqual((record.levelname, record.getMessage(), record.exc_info),
+                             (level, 'Central Brain observation: ' + diagnostic, None))
+
+    def test_memory_mirror_reports_incomplete_search_after_successful_ranker(self):
+        self.seed()
+        plugin = self.plugin()
+        writer = model({'findings': []})
+        target = CFG.ranker
+        assert target is not None
+        ranker = Mock(return_value=SimpleNamespace(provider=target.provider, model=target.model,
+                                                   text='{"selections":[]}'))
+        brain = plugin.CentralBrain(writer_complete=writer, ranker_complete=ranker)
+        page = {'id': '41', 'spaceId': '20', 'status': 'current', 'title': 'Ordinary fixture page',
+                'body': {'storage': {'value': '<p>Fixture-only body</p>'}}}
+        indexed = {'content': page | {'type': 'page', 'space': {'id': '20', 'key': 'TEST'}}}
+
+        def read(name, params, request_id):
+            if name.endswith('CQL_SEARCH'):
+                return reply({'results': [indexed], 'size': 1, 'start': 0, 'totalSize': 2,
+                              '_links': {'next': '/rest/api/search?cursor=fixture'}})
+            if name.endswith('GET_LABELS_FOR_PAGE'):
+                return reply({'results': []})
+            if name.endswith('GET_PAGE_BY_ID'):
+                return reply(page)
+            return self.connector(name, params, request_id)
+
+        self.dispatch.side_effect = read
+        brain.initialize('session', hermes_home=self.home, agent_context='primary')
+        brain.on_turn_start(1, 'Synthetic fixture turn')
+        brain.on_memory_write('add', 'memory', BRIEF, metadata=FOREGROUND_MEMORY)
+        with self.assertLogs(plugin.logger, 'WARNING') as logs:
+            self.spawn.call_args.args[0]()
+        ranker.assert_called_once()
+        writer.assert_not_called()
+        with closing(sqlite3.connect(self.home / 'central-brain-publications.sqlite3')) as db:
+            self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='create_intent'").fetchone())
+        self.assertTrue(all(call.args[0].split('__')[-1].startswith(('GET_', 'CQL_'))
+                            for call in self.dispatch.call_args_list))
+        record, = logs.records
+        self.assertEqual(record.getMessage(),
+                         'Central Brain memory mirror: writer_unavailable: related_search_unavailable: incomplete_search')
+
+    def test_foreground_privacy_rejections_are_logged_without_starting_a_writer(self):
+        plugin, brain = self.foreground_writer()
+        brief = 'Synthetic contact number +1 (202) 555-0147.'
+        with self.assertLogs(plugin.logger, 'INFO') as logs:
+            brain.on_memory_write('add', 'memory', brief, metadata=FOREGROUND_MEMORY)
+            brain.sync_turn('Work brief: investigate parser migration', 'Central Brain observation: ' + brief,
+                            session_id='session')
+        self.assertEqual([(record.levelname, record.getMessage()) for record in logs.records], [
+            ('INFO', 'Central Brain memory mirror: privacy_skip'), ('INFO', 'Central Brain observation: privacy_skip'),
+        ])
+        self.spawn.assert_not_called()
+
+    def test_dated_memory_reaches_writer_unchanged_after_verified_empty_search(self):
+        _, brain = self.foreground_writer()
+        brain._writer_complete = model({'findings': []})
+        brief = 'Fixture parser cutover completed on 15.12.2026.'
+        brain.on_memory_write('add', 'memory', brief, metadata=FOREGROUND_MEMORY)
+        self.spawn.call_args.args[0]()
+        brain._writer_complete.assert_called_once()
+        request = json.loads(brain._writer_complete.call_args.kwargs['messages'][-1]['content'])
+        self.assertEqual((request['evidence'], request['related_pages']), (brief, []))
 
     def lifecycle_fixture(self):
         from test_observation_runtime import searching
@@ -546,12 +627,16 @@ class HostTests(unittest.TestCase):
         self.assertEqual([op for op, _ in api.calls].count('CREATE_PAGE'), 1)
         self.assertEqual([op for op, _ in api.calls].count('UPDATE_PAGE'), 2)
 
-    def test_memory_mirror_queue_is_bounded_ordered_and_releases_writer_slots(self):
+    def foreground_writer(self):
         self.seed()
         plugin = self.plugin()
         brain = plugin.CentralBrain(writer_complete=model(FOUND))
         brain.initialize('session', hermes_home=self.home, agent_context='primary')
         brain.on_turn_start(1, 'Synthetic fixture turn')
+        return plugin, brain
+
+    def test_memory_mirror_queue_is_bounded_ordered_and_releases_writer_slots(self):
+        plugin, brain = self.foreground_writer()
         provenance = {'session_id': 'session', 'write_origin': 'assistant_tool', 'execution_context': 'foreground'}
         for _ in range(4):
             self.assertTrue(brain._writer_slots.acquire(blocking=False))
@@ -588,7 +673,8 @@ class HostTests(unittest.TestCase):
             self.assertEqual(received, [])
             with self.assertLogs(plugin.logger, 'WARNING') as unavailable:
                 self.spawn.call_args.args[0]()
-        self.assertIn('writer_unavailable', unavailable.output[0])
+        self.assertEqual(unavailable.records[0].getMessage(),
+                         'Central Brain memory mirror: writer_unavailable: RuntimeError')
         self.assertEqual(received, [('first', BRIEF), ('second', revised)])
         self.assertTrue(brain._writer_slots.acquire(blocking=False))
 

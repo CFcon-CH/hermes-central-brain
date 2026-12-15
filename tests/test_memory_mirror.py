@@ -689,12 +689,16 @@ class MirrorPublicationTests(unittest.TestCase):
         self.cloud.pages[page_id] = page
         self.assertFalse(journal.suspended(self.generation))
 
-    def test_replace_reconciles_same_page_after_failed_label_write(self):
+    def _start_pending_replacement(self):
         page_id = self.deliver().page_id
         retry = partial(self.deliver, 'replace', REVISED, prior=BRIEF)
         self.cloud.fail_next.add('ADD_CONTENT_LABEL')
         with self.assertRaises(ConnectorError):
             retry()
+        return page_id, retry
+
+    def test_replace_reconciles_same_page_after_failed_label_write(self):
+        page_id, retry = self._start_pending_replacement()
         self.generation = uuid4().hex
         with self.assertRaisesRegex(ObservationError, 'memory_binding_changed'):
             self.deliver('replace', 'A different synthetic replacement for this fact.', prior=BRIEF)
@@ -707,11 +711,7 @@ class MirrorPublicationTests(unittest.TestCase):
         self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
 
     def test_pending_replacement_requires_complete_proof_before_labels(self):
-        page_id = self.deliver().page_id
-        retry = partial(self.deliver, 'replace', REVISED, prior=BRIEF)
-        self.cloud.fail_next.add('ADD_CONTENT_LABEL')
-        with self.assertRaises(ConnectorError):
-            retry()
+        page_id, retry = self._start_pending_replacement()
         page = self.cloud.pages[page_id]
         body = managed_content(page)
         assert body is not None

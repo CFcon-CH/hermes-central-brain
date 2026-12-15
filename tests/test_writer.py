@@ -127,6 +127,22 @@ class WriterTests(unittest.TestCase):
             with self.subTest(brief=brief):
                 self.assertFalse(safe_brief(brief))
 
+    def test_privacy_filter_admits_standalone_calendar_dates(self):
+        from central_brain.observation_writer import safe_brief
+
+        for value in ('15.12.2026', '2026-12-15', '1.12.2026', '2026-02-28'):
+            with self.subTest(value=value):
+                self.assertTrue(safe_brief(f'The parser cutover is planned for ({value}).'))
+
+    def test_privacy_filter_does_not_mask_phone_numbers_or_other_private_content(self):
+        from central_brain.observation_writer import safe_brief
+
+        for value in ('+1 (202) 555-0147', '020 7946 0958', '2026-12-15 and +1 (202) 555-0147',
+                      '+2026-12-15', '+49 15.12.2026', '2026-12-15-1234', '2026-02-30',
+                      '15.12.2026@fixture.invalid', '/2026-12-15'):
+            with self.subTest(value=value):
+                self.assertFalse(safe_brief(f'The recorded cutover value is {value}.'))
+
     def test_title_is_first_sentence_bounded_at_word_boundary(self):
         from central_brain.observation_writer import observation_title
         self.assertEqual(observation_title(BRIEF), 'The parser accepts an empty list without a fallback')
