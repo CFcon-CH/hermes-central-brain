@@ -17,6 +17,7 @@ STATES = ('assumed', 'confirmed', 'reconfirmed', OUTDATED)
 STATE_PREFIX = 'cb-state-'
 MAX_STATE_NUMBER = 999_999_999
 RECONFIRMATION = 'Reconfirmed withdrawal sequence: '
+MIRROR_WITHDRAWAL = 'Mirror withdrawal sequence: '
 _STATE_LABEL = re.compile(STATE_PREFIX + r'([1-9][0-9]{0,8})-(assumed|confirmed|outdated)')
 _WITHDRAWAL = re.compile(
     RECONFIRMATION + r'(0|[1-9][0-9]{0,8}) for event ([0-9a-f]{64}) at version ([1-9][0-9]{0,18})'
@@ -74,10 +75,16 @@ def managed_content(page):
     return None
 
 
-def content_lines(finding, state, page_id=None):
+def content_lines(finding, state, page_id=None, *, memory=False, duplicate_cleanup=False):
     links = tuple('Related page ID: ' + item for item in finding.related_page_ids if item != page_id)
+    origin = 'a Hermes memory write' if memory else 'a Hermes reply'
+    provenance = 'Origin: relayed from ' + origin + ', extracted by ' + finding.writer
+    if duplicate_cleanup:
+        provenance = 'Origin: Central Brain duplicate reconciliation'
+    elif memory and finding.outdated:
+        provenance = 'Origin: relayed from a Hermes memory write; withdrawn by Central Brain'
     return (MARKER, 'Finding: ' + finding.observation, 'Evidence state: ' + state,
-            'Origin: relayed from a Hermes reply, extracted by ' + finding.writer,
+            provenance,
             source_line(finding.session_id, finding.turn_id),
             'Timestamp: ' + finding.observed_at,
             *('Revision: ' + value for value in finding.revisions), *links)
@@ -104,6 +111,15 @@ class Publisher:
         self.legacy_turn_id = legacy_turn_id
 
     def publish(self, scope, finding, *, idempotency_key, deadline):
+        publication = self.prepare(scope, finding, idempotency_key, deadline)
+        try:
+            return publication.run()
+        except (ObservationError, ConnectionNeedsAttention):
+            raise
+        except (ConnectorError, SetupError, TypeError, KeyError, RecursionError):
+            raise ObservationError('publication_unconfirmed') from None
+
+    def prepare(self, scope, finding, idempotency_key, deadline):
         target = self.config.target
         if not self.config.features.auto_write or scope != self.scope or scope != Scope.bind(Path(scope.profile_home), target):
             raise ObservationError('publication_disabled_or_wrong_scope')
@@ -111,12 +127,7 @@ class Publisher:
             raise ObservationError('invalid_publication')
         if finding.replace_page_id is not None and finding.replace_page_id not in finding.related_page_ids:
             raise ObservationError('invalid_replacement_target')
-        try:
-            return _Publication(self, finding, idempotency_key, deadline).run()
-        except (ObservationError, ConnectionNeedsAttention):
-            raise
-        except (ConnectorError, SetupError, TypeError, KeyError, RecursionError):
-            raise ObservationError('publication_unconfirmed') from None
+        return _Publication(self, finding, idempotency_key, deadline)
 
 
 class _Publication:
@@ -152,9 +163,15 @@ class _Publication:
         page_id = self._match(destination)
         for related in self.finding.related_page_ids:
             destination.page(related)
+        return self.commit(destination, page_id)
+
+    def commit(self, destination, page_id, *, memory=False, expected=None, sequence=None, extra_labels=(),
+               duplicate_cleanup=False):
         if page_id is None and self.state in (OUTDATED, 'reconfirmed'):
             raise ObservationError('evidence_change_has_no_existing_fact')
-        lines = content_lines(self.finding, self.state, page_id)
+        lines = content_lines(self.finding, self.state, page_id, memory=memory, duplicate_cleanup=duplicate_cleanup)
+        if sequence is not None:
+            lines = (*lines[:6], withdrawal_marker(sequence, page_version(expected) + 1), *lines[6:])
         duplicate = False
         if page_id is None:
             if not self.owner.reserve(self.key, self.deadline):
@@ -162,23 +179,32 @@ class _Publication:
             page_id = numeric_id(self.write('CREATE_PAGE', title=self.title, spaceId=self.target.space_id,
                                             parentId=self.parent, body={'storage': storage(lines)}).get('id'))
         else:
-            duplicate, lines = self._update(destination, page_id, lines)
+            duplicate, lines = self._update(destination, page_id, lines, expected=expected, sequence=sequence)
         page = destination.page(page_id)
         if numeric_id(page.get('parentId')) != self.parent or page.get('title') != self.title:
             raise ObservationError('publication_readback_mismatch')
         if (managed_content(page) != lines
                 or (self.reconfirmation_version is not None and page_version(page) != self.reconfirmation_version)):
             raise ObservationError('publication_readback_mismatch')
-        self._add_labels(destination, page_id, page)
+        if expected is not None and page_version(page) != page_version(expected) + (not duplicate):
+            raise ObservationError('publication_readback_mismatch')
+        self._add_labels(destination, page_id, page, extra_labels=extra_labels, sequence=sequence)
+        return self.receipt(page_id, duplicate)
+
+    def receipt(self, page_id, duplicate):
         return PublicationReceipt(self.owner.scope, page_id,
                                   f'{self.target.site}/wiki/pages/viewpage.action?pageId={page_id}', self.key, duplicate)
 
-    def _update(self, destination, page_id, lines):
+    def _update(self, destination, page_id, lines, *, expected=None, sequence=None):
         page = destination.page(page_id)
+        if expected is not None and not _matching_revision(page, expected):
+            raise ObservationError('publication_readback_mismatch')
         previous = managed_content(page)
         if previous is None or numeric_id(page.get('parentId')) != self.parent:
             raise ObservationError('not_a_managed_fact_in_mapped_parent')
         number, state = latest_state(global_labels(destination.labels(page_id)))
+        if sequence is not None and (number + 1 != sequence or state == OUTDATED):
+            raise ObservationError('publication_state_sequence_unavailable')
         self._check_sequence(number, advance=state != numbered_state(self.state))
         withdrawn = state == OUTDATED or previous[2] == 'Evidence state: outdated' or (number > 0 and state is None)
         if withdrawn and self.state not in (OUTDATED, 'reconfirmed'):
@@ -249,8 +275,8 @@ class _Publication:
         if (number, state) not in ((observed, OUTDATED), (observed + 1, 'confirmed')):
             raise ObservationError('publication_labels_unconfirmed')
 
-    def _add_labels(self, destination, page_id, page):
-        desired = set(observation_labels(self.finding)) | {runtime_label()}
+    def _add_labels(self, destination, page_id, page, *, extra_labels=(), sequence=None):
+        desired = set(observation_labels(self.finding)) | {runtime_label(), *extra_labels}
         state = numbered_state(self.state)
         collided = None
         while True:
@@ -268,6 +294,8 @@ class _Publication:
             advance = number == 0 or current != state or (collided is not None and self.state != 'reconfirmed')
             self._check_sequence(number, advance=advance)
             expected = number + advance
+            if sequence is not None and expected != sequence:
+                raise ObservationError('publication_state_sequence_unavailable')
             missing = desired - names
             if advance:
                 missing.add(f'cb-state-{expected}-{state}')
@@ -293,5 +321,13 @@ class _Publication:
     @staticmethod
     def _same_revision(destination, page_id, page):
         current = destination.page(page_id)
-        if any(current.get(key) != page.get(key) for key in ('version', 'body', 'parentId', 'title')):
+        if not _matching_revision(current, page):
             raise ObservationError('publication_readback_mismatch')
+
+
+def _matching_revision(current, expected):
+    return all(current.get(key) == expected.get(key) for key in ('version', 'body', 'parentId', 'title'))
+
+
+def withdrawal_marker(sequence, version):
+    return f'{MIRROR_WITHDRAWAL}{sequence} at version {version}'

@@ -1,4 +1,4 @@
-"""Native Hermes setup, recall, writer hook, and mounted API in two disposable homes."""
+"""Native Hermes setup, recall, writer, memory mirror, and API in two disposable homes."""
 from ipaddress import ip_address
 import json
 import os
@@ -136,6 +136,48 @@ def setup_cli(fixture):
             assert exc.code in (0, None), exc.code
 
 
+def native_memory_mirror(agent, provider):
+    from agent.background_review import build_memory_write_metadata
+    from agent.inline_tool_executors import InlineToolContext, resolve_invoke_tool_executor
+    from hermes_constants import get_hermes_home
+    from tools.memory_tool import MemoryStore
+
+    # Start at Hermes' dispatcher, not at the provider callback. Only replace
+    # publication: Hermes' store, provenance, and Central Brain admission are real.
+    agent._memory_store = MemoryStore()
+    agent._parent_session_id = None
+    agent.platform = 'cli'
+    agent._build_memory_write_metadata = lambda **kw: build_memory_write_metadata(agent, **kw)
+    execute = resolve_invoke_tool_executor(agent, 'memory')
+    assert execute is not None, 'Hermes did not resolve the built-in memory executor'
+    plugin = sys.modules[type(provider).__module__]
+    threads = []
+    spawn = plugin.spawn_context_thread
+
+    def capture_thread(*args, **kwargs):
+        thread = spawn(*args, **kwargs)
+        threads.append(thread)
+        return thread
+
+    with (patch.object(plugin, '_observe') as observe,
+          patch.object(plugin, 'spawn_context_thread', side_effect=capture_thread)):
+        for target, filename, fact in (
+            ('user', 'USER.md', 'The fixture uses blue markers in generated diagrams.'),
+            ('memory', 'MEMORY.md', BRIEF),
+        ):
+            context = InlineToolContext('fixture-task', tool_call_id=f'fixture-{target}')
+            result = json.loads(execute(agent, {'action': 'add', 'target': target, 'content': fact}, context))
+            assert result.get('success') is True and not result.get('staged'), result
+            persisted = get_hermes_home() / 'memories' / filename
+            assert persisted.read_text(encoding='utf-8').strip() == fact, persisted
+        for thread in threads:
+            thread.join(5)
+            assert not thread.is_alive(), 'Memory mirror worker did not finish'
+        assert observe.call_count == 1, 'Expected exactly one mirror delivery, for memory only'
+        event = observe.call_args.kwargs['mirror']
+        assert (event.session_id, event.brief, event.previous, event.withdraw) == (SESSION, BRIEF, None, False), event
+
+
 def native_hooks(fixture):
     from agent.memory_manager import MemoryManager
     from agent.message_metadata import stamp_message_uid
@@ -189,6 +231,7 @@ def native_hooks(fixture):
           patch.object(manager, 'queue_prefetch_all')):
         block = _memory_turn_start_and_prefetch(agent, QUERY, None, '')
         assert fixture.site in block and provider.recall_status().count == 1, provider.last_recall
+        native_memory_mirror(agent, provider)
         fixture.mode = 'empty'
         manager.sync_all(QUERY, 'Central Brain observation: ' + BRIEF, session_id=SESSION)
         assert done.wait(5), 'Hermes did not dispatch the writer hook'
@@ -212,10 +255,12 @@ def native_hooks(fixture):
 
 
 def child(index):
+    from hermes_constants import get_hermes_home
 
     home = Path(os.environ['HERMES_HOME']).resolve()
     assert home.name == f'profile-{index}' and home.parent.name.startswith('.hermes-smoke-')
     assert home.parent.parent == PACKAGE and (home / 'plugins' / 'central-brain').is_dir()
+    assert get_hermes_home().resolve() == home, 'Hermes resolved a different profile home'
     fixture = Fixture(index)
     with (patch('socket.socket.connect', new=loopback_connect),
           patch('tools.connectors.dispatch_connector_call', side_effect=fixture.dispatch),
@@ -225,7 +270,7 @@ def child(index):
         desktop(home, fixture)
         setup_cli(fixture)
         native_hooks(fixture)
-    print(f'Profile {index}: desktop auth, account selection, read-only Check, Apply, terminal setup, native recall and writer passed')
+    print(f'Profile {index}: setup, desktop API, native recall, writer, and memory mirror passed (no live writes)')
 
 
 def main():
@@ -235,10 +280,11 @@ def main():
             home = Path(temp) / f'profile-{index}'
             shutil.copytree(PACKAGE, home / 'plugins' / 'central-brain',
                             ignore=shutil.ignore_patterns('tests', 'docs', '.*', '__pycache__', 'coverage.xml'))
-            env = {key: os.environ[key] for key in ('PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PYTHONPATH',
-                   'LOCALAPPDATA', 'APPDATA') if key in os.environ}
+            env = {key: os.environ[key] for key in ('PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC')
+                   if key in os.environ}
             env.update(HERMES_HOME=str(home), HOME=str(home), USERPROFILE=str(home), HERMES_DISABLE_LAZY_INSTALLS='1',
-                       PYTHONDONTWRITEBYTECODE='1', PYTHONUTF8='1', TEMP=temp, TMP=temp)
+                       APPDATA=str(home), LOCALAPPDATA=str(home), PYTHONDONTWRITEBYTECODE='1', PYTHONUTF8='1',
+                       TEMP=temp, TMP=temp)
             futures.append(pool.submit(subprocess.run, [sys.executable, str(Path(__file__).resolve()), str(index)],
                                        check=True, env=env, cwd=temp, timeout=60))
         for future in futures:
