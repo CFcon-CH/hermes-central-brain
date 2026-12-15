@@ -1,5 +1,6 @@
 """Exercise plugin host seams with disposable config and offline connector responses."""
 from contextlib import nullcontext, redirect_stdout
+from contextvars import ContextVar
 from dataclasses import replace
 from importlib.util import module_from_spec, spec_from_file_location
 import json
@@ -371,6 +372,111 @@ class HostTests(unittest.TestCase):
         brain = plugin.CentralBrain(writer_complete=model(FOUND))
         brain.initialize('session', hermes_home=self.home, agent_context='primary')
         return api, brain
+
+    def test_memory_callback_only_admits_primary_foreground_memory_in_active_non_bot_turn(self):
+        self.seed()
+        brain = self.plugin().CentralBrain(writer_complete=model(FOUND))
+        provenance = {'session_id': 'session', 'write_origin': 'assistant_tool', 'execution_context': 'foreground'}
+        brain.on_memory_write('add', 'memory', BRIEF, metadata=provenance)
+        brain.initialize('session', hermes_home=self.home, agent_context='primary')
+        brain.on_memory_write('add', 'memory', BRIEF, metadata=provenance)
+        brain.on_turn_start(1, 'Synthetic fixture turn', author_is_bot=True)
+        brain.on_memory_write('add', 'memory', BRIEF, metadata=provenance)
+        brain.on_turn_start(2, 'Synthetic fixture turn')
+        for target in ('user', 'Memory', '', 'other'):
+            brain.on_memory_write('add', target, object(), metadata=object())
+        for wrong in (None, provenance | {'session_id': 'other'}, provenance | {'write_origin': 'background_review'},
+                      provenance | {'execution_context': 'background_review'}):
+            brain.on_memory_write('add', 'memory', BRIEF, metadata=wrong)
+        brain.on_session_switch('next-session')
+        brain.on_memory_write('add', 'memory', BRIEF, metadata=provenance | {'session_id': 'next-session'})
+        self.spawn.assert_not_called()
+        brain.on_turn_start(1, 'Synthetic fixture turn')
+        brain.on_memory_write('add', 'memory', BRIEF, metadata=provenance | {'session_id': 'next-session'})
+        self.spawn.assert_called_once()
+        brain.shutdown()
+        brain.on_turn_start(2, 'Synthetic fixture turn')
+        brain.on_memory_write('add', 'memory', BRIEF, metadata=provenance | {'session_id': 'next-session'})
+        self.spawn.assert_called_once()
+        self.dispatch.assert_not_called()
+
+    def test_memory_mirror_add_replace_remove_and_stale_replay(self):
+        from central_brain.publisher_v2 import managed_content
+
+        api, brain = self.lifecycle_fixture()
+        self.dispatch.side_effect = api.dispatch
+        brain.on_turn_start(1, 'Synthetic fixture turn')
+        provenance = {'session_id': 'session', 'write_origin': 'assistant_tool', 'execution_context': 'foreground'}
+
+        def send(action, brief, **metadata):
+            self.spawn.reset_mock()
+            brain.on_memory_write(action, 'memory', brief, metadata=provenance | metadata)
+            self.spawn.call_args.args[0]()
+
+        send('add', BRIEF)
+        title = api.known['title']
+        self.assertIn('relayed from a Hermes memory write', managed_content(api.known)[3])
+        replacement = 'The sample deployment uses a separate runner.'
+        brain._writer_complete = model({'findings': [{'quote': replacement, 'node': 'Operations'}]})
+        send('replace', replacement, previous_content=BRIEF, old_text='matches only a substring')
+        self.assertEqual(api.known['title'], title)
+        self.assertEqual(api.known['version']['number'], 2)
+        self.assertEqual(managed_content(api.known)[1], 'Finding: ' + replacement)
+        calls = brain._writer_complete.call_count
+        send('remove', '', previous_content=replacement)
+        self.assertEqual(brain._writer_complete.call_count, calls)
+        self.assertEqual(api.known['version']['number'], 3)
+        self.assertIn('cb-state-2-outdated', api.labels)
+        send('add', BRIEF)
+        send('add', replacement)
+        self.assertEqual([op for op, _ in api.calls].count('CREATE_PAGE'), 1)
+        self.assertEqual([op for op, _ in api.calls].count('UPDATE_PAGE'), 2)
+
+    def test_memory_mirror_queue_is_bounded_ordered_and_releases_writer_slots(self):
+        self.seed()
+        plugin = self.plugin()
+        brain = plugin.CentralBrain(writer_complete=model(FOUND))
+        brain.initialize('session', hermes_home=self.home, agent_context='primary')
+        brain.on_turn_start(1, 'Synthetic fixture turn')
+        provenance = {'session_id': 'session', 'write_origin': 'assistant_tool', 'execution_context': 'foreground'}
+        for _ in range(4):
+            self.assertTrue(brain._writer_slots.acquire(blocking=False))
+        with self.assertLogs(plugin.logger, 'WARNING') as busy:
+            brain.on_memory_write('add', 'memory', BRIEF, metadata=provenance)
+        self.assertIn('writer_busy', busy.output[0])
+        brain._writer_slots.release()
+        self.spawn.return_value.start.side_effect = RuntimeError('synthetic launch error')
+        with self.assertLogs(plugin.logger, 'WARNING') as failed:
+            brain.on_memory_write('add', 'memory', BRIEF, metadata=provenance)
+        self.assertIn('writer_start_failed', failed.output[0])
+        self.spawn.reset_mock(side_effect=True)
+        self.spawn.return_value.start.side_effect = None
+
+        context = ContextVar('fixture', default='not captured')
+        received = []
+
+        def observe(*args, mirror, **kwargs):
+            received.append((context.get(), mirror.brief))
+            if context.get() == 'first':
+                raise RuntimeError('synthetic processing error')
+
+        with (patch.object(plugin, 'MIRROR_QUEUE_LIMIT', 2), patch.object(plugin, '_observe', side_effect=observe)):
+            token = context.set('first')
+            brain.on_memory_write('add', 'memory', BRIEF, metadata=provenance)
+            context.set('second')
+            revised = 'A second safe synthetic project observation.'
+            brain.on_memory_write('replace', 'memory', revised, metadata=provenance | {'previous_content': BRIEF})
+            with self.assertLogs(plugin.logger, 'WARNING') as overflow:
+                brain.on_memory_write('remove', 'memory', '', metadata=provenance | {'previous_content': revised})
+            context.reset(token)
+            self.assertIn('queue_full', overflow.output[0])
+            self.spawn.assert_called_once()
+            self.assertEqual(received, [])
+            with self.assertLogs(plugin.logger, 'WARNING') as unavailable:
+                self.spawn.call_args.args[0]()
+        self.assertIn('writer_unavailable', unavailable.output[0])
+        self.assertEqual(received, [('first', BRIEF), ('second', revised)])
+        self.assertTrue(brain._writer_slots.acquire(blocking=False))
 
     def deliver_lifecycle(self, brain, verb, messages):
         self.spawn.reset_mock()

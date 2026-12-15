@@ -1,0 +1,587 @@
+"""Offline mirror tests: real journal and publisher, synthetic connector and model."""
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
+import unittest
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from central_brain.contracts import Candidate, Scope, SearchState, TurnEvidence
+from central_brain.fact_journal import Claim, FactJournal
+from central_brain.memory_mirror import admit_memory_write, brief_digest
+from central_brain.mirror_publication import TrackedPublication
+from central_brain.observation_runtime import Journal, run_observation
+from central_brain.observation_writer import ObservationError
+from central_brain.publisher_v2 import Publisher, managed_content, storage
+from central_brain.transport import Confluence, ConnectorError
+from test_connector import reply
+from test_observation_runtime import searching
+import test_publisher_v2 as publisher_tests
+from test_writer import BRIEF, CFG, model
+
+PROVENANCE = {'session_id': 'session', 'write_origin': 'assistant_tool', 'execution_context': 'foreground'}
+REVISED = 'The synthetic deployment uses a dedicated runner.'
+FILTERED = 'The synthetic password should not be published.'
+
+
+class CloudFixture:
+    def __init__(self):
+        self.base = publisher_tests.PublisherV2Tests()
+        self.base.setUp()
+        self.config = replace(self.base.config, writer=CFG.writer)
+        self.calls, self.origin = self.base.calls, self.base.origin
+        self.pages, self.tags = {}, defaultdict(set)
+        self.next_id = '100'
+        self.on_create = lambda page_id: None
+        self.fail_next = set()
+        self.fail_outdated_label = False
+
+    def dispatch(self, name, args, request_id):
+        op = name.split('__')[-1]
+        if op in ('GET_CURRENT_USER', 'GET_SPACE_BY_ID') or op == 'GET_PAGE_BY_ID' and args['id'] == '11':
+            return self.base.dispatch(name, args, request_id)
+        self.calls.append((op, args))
+        fail = op in self.fail_next
+        self.fail_next.discard(op)
+        page_id = args.get('id')
+        if op == 'GET_PAGE_BY_ID':
+            return reply(self.pages[page_id])
+        if op == 'CQL_SEARCH':
+            query = args['cql']
+            text = query.rsplit('"', 2)[1]
+            if ' AND label = ' in query:
+                matches = [page for ident, page in self.pages.items() if text in self.tags[ident]]
+            else:
+                matches = [page for page in self.pages.values() if page['title'] == text]
+            rows = [{'content': page | {'type': 'page', 'space': {'id': '1', 'key': 'KB'}}} for page in matches]
+            return reply({'results': rows, 'size': len(rows), 'start': 0, 'totalSize': len(rows), '_links': self.origin})
+        if op in ('CREATE_PAGE', 'UPDATE_PAGE'):
+            if op == 'CREATE_PAGE':
+                page_id = self.next_id
+                self.next_id = str(int(page_id) + 1)
+                parent = args['parentId']
+                body = args['body']
+                version = {'number': 1}
+            else:
+                old = self.pages[page_id]
+                parent, body, version = old['parentId'], {'storage': args['body']}, args['version']
+                assert version['number'] == old['version']['number'] + 1
+            self.pages[page_id] = {'id': page_id, 'spaceId': '1', 'parentId': parent, 'status': 'current',
+                                   'title': args['title'], 'body': body, 'version': version, '_links': self.origin}
+            if op == 'CREATE_PAGE':
+                self.on_create(page_id)
+            return '{"error":{"code":"UPSTREAM_ERROR"}}' if fail else reply({'id': page_id})
+        if op == 'GET_LABELS_FOR_PAGE':
+            return reply({'results': [{'prefix': 'global', 'name': tag} for tag in self.tags[page_id]],
+                          '_links': self.origin})
+        if op == 'ADD_CONTENT_LABEL':
+            if self.fail_outdated_label and any(item['name'].endswith('-outdated') for item in args['labels']):
+                self.fail_outdated_label = False
+                fail = True
+            if fail:
+                return '{"error":{"code":"UPSTREAM_ERROR"}}'
+            self.tags[page_id].update(item['name'] for item in args['labels'])
+            return reply({})
+        raise AssertionError(op)
+
+    def mutations(self, operation):
+        return [args for name, args in self.calls if name == operation]
+
+
+class MirrorPublicationTests(unittest.TestCase):
+    def setUp(self):
+        self.cloud = CloudFixture()
+        self.home = self.new_home()
+        self.deadline = time.monotonic() + 60
+
+    def new_home(self):
+        return Path(self.enterContext(TemporaryDirectory(dir=Path.cwd())))
+
+    def lower_id_competitor(self, page_id):
+        self.cloud.pages['99'] = self.cloud.pages[page_id] | {'id': '99'}
+        self.cloud.tags['99'].update({'cb-digest-' + brief_digest(BRIEF), 'cb-state-1-assumed'})
+
+    def deliver(self, action='add', brief=BRIEF, *, prior=None, home=None, writer=None, search=None, line=False):
+        home = home or self.home
+        config = self.cloud.config
+        scope = Scope.bind(home, config.target)
+        journal = Journal(home)
+        event = None if line else admit_memory_write('session', action, brief, PROVENANCE | {'previous_content': prior})
+        assert line or event is not None
+        evidence = TurnEvidence(scope, journal.instance_id(self.deadline), 'session',
+                                str(uuid4()) if event is None else event.turn_id,
+                                brief if event is None else event.brief, '2026-01-01T00:00:00Z')
+        client = Confluence(self.cloud.dispatch, alias='example', is_current=lambda: True)
+        publisher = Publisher(config, scope, client, reserve=journal.reserve)
+        tracked = TrackedPublication(publisher, FactJournal(journal, scope), evidence, event, self.deadline)
+        if writer is None:
+            writer = model({'findings': [{'quote': brief, 'node': 'Operations'}]})
+        return run_observation(config, scope, evidence, writer, lambda: publisher, search=search or searching(),
+                               is_current=lambda: True, deadline=self.deadline, tracked=tracked)
+
+    def test_reuses_digest_across_capture_paths_and_independent_hubs(self):
+        page_id = self.deliver(line=True).page_id
+        writer = Mock(side_effect=AssertionError('Replay must not call the writer'))
+        self.assertTrue(self.deliver(writer=writer).duplicate)
+        writer.assert_not_called()
+        self.assertEqual(self.deliver(home=self.new_home()).page_id, page_id)
+        self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
+        self.assertIn('cb-digest-' + brief_digest(BRIEF), self.cloud.tags[page_id])
+
+    def test_second_cql_keeps_numeric_smallest_and_marks_loser_outdated(self):
+        self.cloud.on_create = self.lower_id_competitor
+        receipt = self.deliver()
+        self.assertEqual(receipt.page_id, '99')
+        self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
+        self.assertEqual(managed_content(self.cloud.pages['100'])[2], 'Evidence state: outdated')
+        self.assertIn('cb-state-2-outdated', self.cloud.tags['100'])
+        self.assertEqual(self.deliver(home=self.new_home()).page_id, '99')
+        self.assertEqual(len(self.cloud.mutations('UPDATE_PAGE')), 1)
+
+    def test_remove_withdraws_only_the_winner_after_two_hub_deduplication(self):
+        self.assert_deduplicated_withdrawal('remove', '')
+
+    def test_filtered_replace_withdraws_only_the_winner_after_two_hub_deduplication(self):
+        self.assert_deduplicated_withdrawal('replace', FILTERED)
+        self.assertNotIn(FILTERED, str(self.cloud.calls))
+
+    def assert_deduplicated_withdrawal(self, action, brief):
+        self.cloud.on_create = self.lower_id_competitor
+        winner = self.deliver().page_id
+        self.assertEqual(winner, '99')
+        self.assertEqual(self.deliver(home=self.new_home()).page_id, winner)
+        loser = self.cloud.pages['100']
+        writer = Mock(side_effect=AssertionError('Withdrawal must not call the writer'))
+        self.assertEqual(self.deliver(action, brief, prior=BRIEF, writer=writer).page_id, winner)
+        writer.assert_not_called()
+        self.assertEqual(managed_content(self.cloud.pages[winner])[2], 'Evidence state: outdated')
+        self.assertIn('cb-state-2-outdated', self.cloud.tags[winner])
+        self.assertEqual(self.cloud.pages['100'], loser)
+        self.assertEqual([args['id'] for args in self.cloud.mutations('UPDATE_PAGE')], ['100', winner])
+        self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
+
+    def test_bound_mutations_reject_active_or_unproven_prior_digest_competitors(self):
+        for action, incoming in (('remove', ''), ('replace', FILTERED), ('replace', REVISED)):
+            self.cloud = CloudFixture()
+            home = self.new_home()
+            original = self.deliver(home=home).page_id
+            self.lower_id_competitor(original)
+            body = managed_content(self.cloud.pages['99'])
+            for competing_body in (body, (*body[:2], 'Evidence state: outdated', *body[3:]), ('Unmanaged fixture',)):
+                with self.subTest(state=competing_body[2:3], action=action, incoming=incoming):
+                    self.cloud.pages['99']['body'] = {'storage': storage(competing_body)}
+                    with self.assertRaisesRegex(ObservationError, 'ambiguous_fact'):
+                        self.deliver(action, incoming, prior=BRIEF, home=home)
+                    self.assertEqual(self.cloud.mutations('UPDATE_PAGE'), [])
+
+    def test_shared_adoption_ignores_a_lower_withdrawn_id(self):
+        self.deliver()
+        self.lower_id_competitor('100')
+        body = managed_content(self.cloud.pages['99'])
+        self.cloud.pages['99']['body'] = {'storage': storage((*body[:2], 'Evidence state: outdated', *body[3:]))}
+        self.cloud.tags['99'].add('cb-state-2-outdated')
+        self.assertEqual(self.deliver(home=self.new_home()).page_id, '100')
+        self.assertEqual(self.cloud.mutations('UPDATE_PAGE'), [])
+
+    def test_lost_duplicate_label_repairs_without_second_body_write(self):
+        self.cloud.on_create = self.lower_id_competitor
+        self.cloud.fail_outdated_label = True
+        with self.assertRaises(ConnectorError):
+            self.deliver()
+        self.assertNotIn('cb-state-2-outdated', self.cloud.tags['100'])
+        body = self.cloud.pages['100']
+        self.cloud.pages['100'] = body | {'version': {'number': 3}}
+        with self.assertRaisesRegex(ObservationError, 'publication_labels_unconfirmed'):
+            self.deliver()
+        self.cloud.pages['100'] = body
+        self.assertEqual(self.deliver().page_id, '99')
+        self.assertIn('cb-state-2-outdated', self.cloud.tags['100'])
+        self.assertEqual(len(self.cloud.mutations('UPDATE_PAGE')), 1)
+
+    def test_uncertain_create_is_verified_and_not_repeated(self):
+        self.cloud.fail_next.add('CREATE_PAGE')
+        with self.assertRaises(ConnectorError):
+            self.deliver()
+        unrelated = self.cloud.pages['100'] | {'id': '101', 'body': {'storage': storage(['Unmanaged fixture'])}}
+        self.cloud.pages['101'] = unrelated
+        receipt = self.deliver()
+        self.assertEqual(receipt.page_id, '100')
+        self.assertTrue(receipt.duplicate)
+        self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
+        self.assertIn('cb-digest-' + brief_digest(BRIEF), self.cloud.tags['100'])
+
+    def test_missing_pending_page_is_not_recreated(self):
+        self.cloud.fail_next.add('CREATE_PAGE')
+        with self.assertRaises(ConnectorError):
+            self.deliver()
+        self.cloud.pages.clear()
+        with self.assertRaisesRegex(ObservationError, 'publication_reconciliation_required'):
+            self.deliver()
+        self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
+
+    def test_privacy_rejected_replacement_only_withdraws_the_bound_fact(self):
+        self.deliver()
+        writer = Mock(side_effect=AssertionError('Withdrawal must not call the writer'))
+        self.deliver('replace', FILTERED, prior=BRIEF, writer=writer)
+        writer.assert_not_called()
+        self.assertEqual(managed_content(self.cloud.pages['100'])[2], 'Evidence state: outdated')
+        self.assertNotIn(FILTERED, str(self.cloud.calls))
+        self.assertIsNone(self.deliver())
+        self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
+
+    def test_pending_withdrawal_repairs_only_matching_revision(self):
+        self.deliver()
+        self.cloud.fail_next.add('ADD_CONTENT_LABEL')
+        with self.assertRaises(ConnectorError):
+            self.deliver('remove', '', prior=BRIEF)
+        page = self.cloud.pages['100']
+        self.cloud.pages['100'] = page | {'version': {'number': 3}}
+        with self.assertRaisesRegex(ObservationError, 'memory_binding_mismatch'):
+            self.deliver('remove', '', prior=BRIEF)
+        self.assertNotIn('cb-state-2-outdated', self.cloud.tags['100'])
+        self.cloud.pages['100'] = page
+        self.assertTrue(self.deliver('remove', '', prior=BRIEF).duplicate)
+        self.assertEqual(len(self.cloud.mutations('UPDATE_PAGE')), 1)
+        self.assertIn('cb-state-2-outdated', self.cloud.tags['100'])
+        self.assertNotIn('cb-state-3-outdated', self.cloud.tags['100'])
+
+    def test_replace_reconciles_same_page_after_failed_label_write(self):
+        self.deliver()
+        self.cloud.fail_next.add('ADD_CONTENT_LABEL')
+        with self.assertRaises(ConnectorError):
+            self.deliver('replace', REVISED, prior=BRIEF)
+        with self.assertRaisesRegex(ObservationError, 'memory_binding_changed'):
+            self.deliver('replace', 'A different synthetic replacement for this fact.', prior=BRIEF)
+        self.assertTrue(self.deliver('replace', REVISED, prior=BRIEF).duplicate)
+        self.assertEqual(len(self.cloud.mutations('UPDATE_PAGE')), 1)
+        self.assertIsNone(self.deliver())
+        self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
+
+    def test_replace_rejects_unknown_or_stale_previous_binding(self):
+        with self.assertRaisesRegex(ObservationError, 'memory_binding_missing'):
+            self.deliver('replace', REVISED, prior=BRIEF)
+        self.deliver()
+        self.cloud.pages['100']['version']['number'] += 1
+        with self.assertRaisesRegex(ObservationError, 'memory_binding_mismatch'):
+            self.deliver('replace', REVISED, prior=BRIEF)
+        self.assertEqual(self.cloud.mutations('UPDATE_PAGE'), [])
+
+    def test_replace_rejects_a_binding_with_conflicting_labels(self):
+        self.deliver()
+        self.cloud.tags['100'].add('cb-state-2-outdated')
+        self.assertIsNone(self.deliver())
+        with self.assertRaisesRegex(ObservationError, 'memory_binding_changed'):
+            self.deliver('replace', REVISED, prior=BRIEF)
+        self.assertEqual(self.cloud.mutations('UPDATE_PAGE'), [])
+
+    def test_model_cannot_override_replacement_binding_or_replace_on_add(self):
+        scope = Scope.bind(self.home, self.cloud.config.target)
+        self.deliver()
+        other = self.deliver(brief='The spare synthetic runner is disconnected.').page_id
+        candidate = Candidate(scope, other, 'https://example.invalid', 'Spare runner')
+        writer = model({'findings': [{'quote': REVISED, 'node': 'Operations',
+                                     'related_page_ids': [other], 'replace_page_id': other}]})
+        for action in ('replace', 'add'):
+            with (self.subTest(action=action), self.assertRaisesRegex(ObservationError, 'conflicting_memory_replacement')):
+                self.deliver(action, REVISED, prior=BRIEF, writer=writer, search=searching(candidate))
+        self.assertEqual(self.cloud.mutations('UPDATE_PAGE'), [])
+
+    def test_existing_title_is_adopted_after_full_body_verification(self):
+        self.deliver()
+        digest_label = 'cb-digest-' + brief_digest(BRIEF)
+        self.cloud.tags['100'].remove(digest_label)  # A page from the pre-digest writer.
+        receipt = self.deliver(home=self.new_home())
+        self.assertTrue(receipt.duplicate)
+        self.assertEqual(receipt.page_id, '100')
+        self.assertIn(digest_label, self.cloud.tags['100'])
+        self.assertEqual(self.cloud.mutations('UPDATE_PAGE'), [])
+
+    def test_ordinary_line_replacement_preserves_title_and_supersedes_previous_claim(self):
+        scope = Scope.bind(self.home, self.cloud.config.target)
+        self.deliver()
+        page = self.cloud.pages['100']
+        candidate = Candidate(scope, '100', 'https://example.invalid', page['title'])
+        writer = model({'findings': [{'quote': REVISED, 'node': 'Operations', 'related_page_ids': ['100'],
+                                     'replace_page_id': '100'}]})
+        changed = page | {'version': {'number': 2}}
+        self.cloud.pages['100'] = changed
+        with self.assertRaisesRegex(ObservationError, 'memory_binding_changed'):
+            self.deliver(brief=REVISED, line=True, writer=writer, search=searching(candidate))
+        self.cloud.pages['100'] = page
+        receipt = self.deliver(brief=REVISED, line=True, writer=writer, search=searching(candidate))
+        self.assertEqual(receipt.page_id, '100')
+        self.assertEqual(self.cloud.pages['100']['title'], page['title'])
+        self.assertIsNone(self.deliver())
+
+    def test_retained_stale_digest_label_stops_an_independent_hub(self):
+        self.deliver()
+        self.deliver('replace', REVISED, prior=BRIEF)
+        with self.assertRaisesRegex(ObservationError, 'memory_binding_mismatch'):
+            self.deliver(home=self.new_home())
+        self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
+
+    def test_pending_create_requires_matching_source_revision(self):
+        self.cloud.fail_next.add('CREATE_PAGE')
+        with self.assertRaises(ConnectorError):
+            self.deliver()
+        self.cloud.pages['101'] = self.cloud.pages.pop('100') | {'id': '101'}
+        self.cloud.pages['100'] = self.cloud.pages['101'] | {'id': '100'}
+        with self.assertRaisesRegex(ObservationError, 'publication_reconciliation_required'):
+            self.deliver()
+        self.assertEqual(self.cloud.mutations('ADD_CONTENT_LABEL'), [])
+
+    def test_pending_withdrawal_rejects_an_unrelated_outdated_body(self):
+        self.deliver()
+        self.cloud.fail_next.add('ADD_CONTENT_LABEL')
+        with self.assertRaises(ConnectorError):
+            self.deliver('remove', '', prior=BRIEF)
+        page = self.cloud.pages['100']
+        body = managed_content(page)
+        page['body'] = {'storage': storage((*body[:4], 'Source: unrelated fixture', *body[5:]))}
+        with self.assertRaisesRegex(ObservationError, 'publication_reconciliation_required'):
+            self.deliver('remove', '', prior=BRIEF)
+        self.assertEqual(len(self.cloud.mutations('UPDATE_PAGE')), 1)
+
+    def test_shared_lookup_disagreement_fails_closed_before_any_create(self):
+        self.deliver()
+        original = self.cloud.dispatch
+
+        def inconsistent(name, args, request_id):
+            if name.endswith('CQL_SEARCH') and ' AND label = ' in args['cql']:
+                results = [{'content': self.cloud.pages['100'] | {'type': 'page', 'space': {'id': '1', 'key': 'KB'}}}]
+                return reply({'results': results * 2, 'size': 2, 'start': 0, 'totalSize': 2, '_links': self.cloud.origin})
+            return original(name, args, request_id)
+
+        with patch.object(self.cloud, 'dispatch', side_effect=inconsistent), self.assertRaisesRegex(ObservationError, 'ambiguous_fact'):
+            self.deliver(home=self.new_home())
+        self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
+
+    def test_stale_index_label_cannot_authorize_reuse(self):
+        self.deliver()
+        original = self.cloud.dispatch
+
+        def stale_label(name, args, request_id):
+            if name.endswith('GET_LABELS_FOR_PAGE') and args['id'] == '100':
+                return reply({'results': [], '_links': self.cloud.origin})
+            return original(name, args, request_id)
+
+        with patch.object(self.cloud, 'dispatch', side_effect=stale_label), self.assertRaisesRegex(ObservationError, 'memory_binding_mismatch'):
+            self.deliver(home=self.new_home())
+        self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
+
+    def test_shared_outdated_page_is_not_reconfirmed_by_an_independent_hub(self):
+        self.deliver()
+        self.deliver('remove', '', prior=BRIEF)
+        new_home = self.new_home()
+        with self.assertRaisesRegex(ObservationError, 'reconfirmation_requires_current_evidence'):
+            self.deliver(home=new_home)
+        self.cloud.tags['100'].remove('cb-digest-' + brief_digest(BRIEF))
+        with self.assertRaisesRegex(ObservationError, 'publication_reconciliation_required'):
+            self.deliver(home=new_home)
+        with self.assertRaisesRegex(ObservationError, 'reconfirmation_requires_current_evidence'):
+            self.deliver(home=self.new_home())  # The title lookup also refuses an unlabeled withdrawal.
+        self.assertEqual(len(self.cloud.mutations('UPDATE_PAGE')), 1)
+
+    def test_replace_refuses_digest_owned_by_a_different_shared_page(self):
+        self.deliver()
+        self.deliver(brief=REVISED, home=self.new_home())
+        with self.assertRaisesRegex(ObservationError, 'ambiguous_fact'):
+            self.deliver('replace', REVISED, prior=BRIEF)
+        self.assertEqual(self.cloud.mutations('UPDATE_PAGE'), [])
+
+    def test_replace_does_not_republish_an_incoming_fact_withdrawn_by_another_hub(self):
+        original = self.deliver().page_id
+        other_home = self.new_home()
+        withdrawn = self.deliver(brief=REVISED, home=other_home).page_id
+        self.deliver('remove', '', prior=REVISED, home=other_home)
+
+        with self.assertRaisesRegex(ObservationError, 'reconfirmation_requires_current_evidence'):
+            self.deliver('replace', REVISED, prior=BRIEF)
+
+        self.assertEqual([args['id'] for args in self.cloud.mutations('UPDATE_PAGE')], [withdrawn])
+        self.assertEqual(self.deliver().page_id, original)  # The prior claim remains active.
+
+    def test_title_lookup_stops_instead_of_overwriting_a_different_finding(self):
+        self.deliver(brief=BRIEF + ' First fixture suffix.')
+        with self.assertRaisesRegex(ObservationError, 'title_conflict'):
+            self.deliver(brief=BRIEF + ' Second fixture suffix.')
+        self.assertEqual(self.cloud.mutations('UPDATE_PAGE'), [])
+
+    def test_line_and_mirror_racing_for_the_same_claim_only_create_once(self):
+        actual_begin = FactJournal.begin
+
+        def concurrent_claim(journal, digest, intent, deadline, **kwargs):
+            with patch.object(FactJournal, 'begin', actual_begin):
+                self.assertEqual(self.deliver().page_id, '100')
+                return actual_begin(journal, digest, intent, deadline, **kwargs)
+
+        with (patch.object(FactJournal, 'begin', autospec=True, side_effect=concurrent_claim),
+              self.assertRaisesRegex(ObservationError, 'publication_claim_changed')):
+            self.deliver(line=True)
+        self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
+
+    def test_candidate_at_the_existing_title_does_not_override_model_placement(self):
+        self.deliver()
+        target = self.cloud.config.target
+        self.cloud.config = replace(self.cloud.config, target=replace(target, nodes=target.nodes | {'Atlassian': '12'}))
+        self.cloud.pages['12'] = self.cloud.pages['100'] | {'id': '12', 'title': 'Atlassian', 'parentId': '10'}
+        self.cloud.tags['100'].remove('cb-digest-' + brief_digest(BRIEF))
+        writer = model({'findings': [{'quote': BRIEF, 'node': 'Atlassian'}]})
+        with self.assertRaisesRegex(ObservationError, 'placement_unresolved'):
+            self.deliver(home=self.new_home(), writer=writer)
+        self.assertEqual(self.cloud.mutations('UPDATE_PAGE'), [])
+
+    def test_unprovable_duplicate_state_is_not_overwritten(self):
+        self.deliver()
+        self.cloud.pages['101'] = self.cloud.pages['100'] | {'id': '101'}
+        self.cloud.tags['101'].update(self.cloud.tags['100'] | {'cb-state-1-confirmed'})
+        with self.assertRaisesRegex(ObservationError, 'memory_binding_changed'):
+            self.deliver(home=self.new_home())
+        self.assertEqual(self.cloud.mutations('UPDATE_PAGE'), [])
+
+    def seed_race_fixture(self):
+        self.cloud = CloudFixture()
+        home = self.new_home()
+        self.deliver(home=home)
+        return home, self.cloud.dispatch
+
+    def test_new_revision_is_checked_on_both_sides_of_a_replacement(self):
+        for stage in ('preflight', 'readback'):
+            with self.subTest(stage=stage):
+                home, call = self.seed_race_fixture()
+                selected_reads = 0
+
+                def concurrent_edit(name, args, request_id):
+                    nonlocal selected_reads
+                    page_id = args.get('id')
+                    if name.endswith('GET_PAGE_BY_ID') and page_id == '100':
+                        selected_reads += 1
+                        if stage == 'preflight' and selected_reads == 3:
+                            self.cloud.pages[page_id]['version'] = {'number': 2}
+                    result = call(name, args, request_id)
+                    if stage == 'readback' and name.endswith('UPDATE_PAGE'):
+                        self.cloud.pages[page_id]['version'] = {'number': 3}
+                    return result
+
+                with (patch.object(self.cloud, 'dispatch', side_effect=concurrent_edit),
+                      self.assertRaisesRegex(ObservationError, 'publication_readback_mismatch')):
+                    self.deliver('replace', REVISED, prior=BRIEF, home=home)
+                self.assertEqual(bool(self.cloud.mutations('UPDATE_PAGE')), stage == 'readback')
+
+    def test_numbered_withdrawal_refuses_label_sequence_drift_without_allocating_again(self):
+        for stage in ('preflight', 'readback'):
+            with self.subTest(stage=stage):
+                home, call = self.seed_race_fixture()
+                label_reads = 0
+
+                def concurrent_label(name, args, request_id):
+                    nonlocal label_reads
+                    if name.endswith('GET_LABELS_FOR_PAGE'):
+                        label_reads += 1
+                        if stage == 'preflight' and label_reads == 3:
+                            self.cloud.tags['100'].add('cb-state-2-assumed')
+                    result = call(name, args, request_id)
+                    if stage == 'readback' and name.endswith('UPDATE_PAGE'):
+                        self.cloud.tags['100'].add('cb-state-2-assumed')
+                    return result
+
+                with (patch.object(self.cloud, 'dispatch', side_effect=concurrent_label),
+                      self.assertRaisesRegex(ObservationError, 'publication_state_sequence_unavailable')):
+                    self.deliver('remove', '', prior=BRIEF, home=home)
+                self.assertNotIn('cb-state-3-outdated', self.cloud.tags['100'])
+
+    def test_replace_pins_verified_related_page_without_forwarding_previous_text(self):
+        self.cloud.on_create = self.lower_id_competitor
+        winner = self.deliver().page_id
+        writer = model({'findings': [{'quote': REVISED, 'node': 'Operations'}]})
+        self.assertEqual(self.deliver('replace', REVISED, prior=BRIEF, writer=writer).page_id, winner)
+        self.assertEqual([args['id'] for args in self.cloud.mutations('UPDATE_PAGE')], ['100', winner])
+        payload = json.loads(writer.call_args.kwargs['messages'][1]['content'])
+        self.assertEqual(payload['evidence'], REVISED)
+        self.assertEqual(payload['related_pages'], [{'id': winner, 'title': 'Previously mirrored observation'}])
+        self.assertNotIn(BRIEF, str(payload))
+
+    def test_unavailable_search_and_empty_findings_never_publish(self):
+        with self.assertRaisesRegex(ObservationError, 'related_search_unavailable'):
+            self.deliver(search=searching(state=SearchState.UNAVAILABLE))
+        writer = model({'findings': []})
+        self.assertIsNone(self.deliver(writer=writer))
+        self.assertFalse(self.cloud.pages)
+
+
+class FactJournalTests(unittest.TestCase):
+    def setUp(self):
+        home = Path(self.enterContext(TemporaryDirectory(dir=Path.cwd())))
+        self.scope = Scope('fixture-site', '1', str(home))
+        self.journal = Journal(home)
+        self.deadline = time.monotonic() + 10
+        self.store = FactJournal(self.journal, self.scope)
+
+    def test_unique_claim_is_atomic_across_threads_and_scoped_to_space(self):
+        store, deadline = self.store, self.deadline
+        intent = Claim('creating', None, 1, str(uuid4()), None)
+        digest = brief_digest(BRIEF)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            outcomes = list(pool.map(lambda _: store.begin(digest, intent, deadline), range(4)))
+        self.assertEqual(outcomes.count(True), 1)
+        self.assertEqual(store.lookup(digest, deadline), intent)
+        self.assertTrue(FactJournal(self.journal, replace(self.scope, space_id='2')).begin(digest, intent, deadline))
+        store.finish(digest, intent, '100', 1, 'active', deadline)
+        with self.assertRaisesRegex(ObservationError, 'publication_claim_changed'):
+            store.finish(digest, intent, '100', 1, 'active', deadline)
+        self.assertNotIn(BRIEF.encode(), self.journal.path.read_bytes())
+
+    def test_conflicting_new_digest_does_not_leave_prior_claim_pending(self):
+        store, deadline = self.store, self.deadline
+        previous, current = brief_digest(BRIEF), brief_digest(REVISED)
+        pending = Claim('creating', None, 1, str(uuid4()), None)
+        self.assertTrue(store.begin(previous, pending, deadline))
+        store.finish(previous, pending, '100', 1, 'active', deadline)
+        old_binding = store.lookup(previous, deadline)
+        self.assertTrue(store.begin(current, pending, deadline))
+        next_binding = Claim('replacing-to', '100', 2, str(uuid4()), None, previous)
+        self.assertFalse(store.begin(current, next_binding, deadline, previous=(previous, old_binding)))
+        self.assertEqual(store.lookup(previous, deadline), old_binding)
+        self.assertFalse(store.begin(current, next_binding, deadline,
+                                     previous=(previous, replace(old_binding, version=2))))
+
+    def test_journal_fails_closed_if_storage_is_unavailable(self):
+        journal = Journal(self.journal.path.parent / 'missing-parent')
+        store = FactJournal(journal, self.scope)
+        with self.assertRaisesRegex(ObservationError, 'publication_journal_unavailable'):
+            store.lookup(brief_digest(BRIEF), self.deadline)
+
+    def test_finish_does_not_activate_a_replacement_if_the_prior_claim_was_lost(self):
+        store, deadline = self.store, self.deadline
+        digest = brief_digest(REVISED)
+        pending = Claim('replacing-to', '100', 2, str(uuid4()), None, brief_digest(BRIEF))
+        self.assertTrue(store.begin(digest, pending, deadline))
+        with self.assertRaisesRegex(ObservationError, 'publication_claim_changed'):
+            store.finish(digest, pending, '100', 2, 'active', deadline)
+        self.assertEqual(store.lookup(digest, deadline), pending)
+
+
+class MemoryAdmissionTests(unittest.TestCase):
+    def test_invalid_or_unqualified_entries_never_become_events(self):
+        for action, brief, metadata in (
+            ('list', BRIEF, PROVENANCE), ('add', FILTERED, PROVENANCE), ('remove', '', PROVENANCE),
+            ('replace', '', PROVENANCE | {'previous_content': BRIEF}),
+            ('replace', BRIEF, PROVENANCE | {'previous_content': BRIEF}),
+            ('add', BRIEF, PROVENANCE | {'tool_name': 'custom'}),
+        ):
+            with self.subTest(action=action, brief=brief):
+                self.assertIsNone(admit_memory_write('session', action, brief, metadata))
+        self.assertIsNone(admit_memory_write('invalid session', 'add', BRIEF, PROVENANCE))
+
+    def test_source_uuid_uses_full_event_identity_but_carries_no_metadata(self):
+        first = PROVENANCE | {'tool_call_id': 'fixture-a', 'old_text': 'ignored'}
+        second = first | {'tool_call_id': 'fixture-b'}
+        left = admit_memory_write('session', 'add', BRIEF, first)
+        right = admit_memory_write('session', 'add', BRIEF, second)
+        self.assertNotEqual(left.turn_id, right.turn_id)
+        self.assertEqual(left, admit_memory_write('session', 'add', BRIEF, first | {'old_text': 'also ignored'}))
+        self.assertNotIn('fixture-a', repr(left))

@@ -44,6 +44,8 @@ class PublisherV2Tests(unittest.TestCase):
             return reply(self.known)
         if op == 'CQL_SEARCH':
             rows = [] if self.known is None else [{'content': self.known | {'type': 'page', 'space': {'id': '1', 'key': 'KB'}}}]
+            if ' AND label = ' in args['cql'] and args['cql'].rsplit('"', 2)[1] not in self.labels:
+                rows = []
             return reply({'results': rows, 'size': len(rows), 'start': 0, 'totalSize': len(rows), '_links': self.origin})
         if op in ('CREATE_PAGE', 'UPDATE_PAGE'):
             if op == 'UPDATE_PAGE':

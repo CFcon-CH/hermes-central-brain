@@ -63,8 +63,12 @@ def _directive_uid(messages, normalized):
     return None
 
 def publication_key(evidence, finding):
+    return _brief_key(evidence, finding.observation)
+
+
+def _brief_key(evidence, brief):
     fields = ('central-brain-observation-v2', evidence.scope.site_id, evidence.scope.space_id,
-              evidence.instance_id, evidence.session_id, evidence.turn_id, finding.observation)
+              evidence.instance_id, evidence.session_id, evidence.turn_id, brief)
     return hashlib.sha256(json.dumps(fields, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 
 
@@ -78,26 +82,44 @@ def related_pages(search, scope, brief, deadline):
     return result.hits
 
 
-def run_observation(config, scope, evidence, complete, make_publisher, *, search, is_current, deadline):
+def run_observation(config, scope, evidence, complete, make_publisher, *, search, is_current, deadline, tracked=None):
     """Reserve publication time after search and extraction."""
     if config.features.auto_write is not True or not is_current():
         raise ObservationError('auto_write_disabled_or_reconfigured')
     work = deadline - POST_CREATE_RESERVE
-    evidence = replace(evidence, related_pages=related_pages(search, scope, evidence.sanitized_brief, work))
+    prior = None
+    if tracked is not None:
+        mirror = tracked.mirror
+        withdraw = mirror is not None and mirror.withdraw
+        key = _brief_key(evidence, evidence.sanitized_brief)
+        if tracked.claim is not None and not (withdraw and tracked.claim.state == 'active'):
+            return tracked.replay(key)
+        prior = tracked.prior_page()
+        if withdraw:
+            return tracked.publish(None, key, prior)
+    hits = related_pages(search, scope, evidence.sanitized_brief, work)
+    evidence = replace(evidence, related_pages=hits if tracked is None else tracked.candidates(hits, prior))
     findings = ObservationWriter(config, scope, complete).extract(evidence, deadline=work)
     if not findings:
         return None
     finding, = findings  # Provisional schema allows at most one finding per admitted brief.
     if not is_current():
         raise ObservationError('auto_write_disabled_or_reconfigured')
-    return make_publisher().publish(scope, finding, idempotency_key=publication_key(evidence, finding), deadline=deadline)
+    key = publication_key(evidence, finding)
+    if tracked is not None:
+        return tracked.publish(finding, key, prior)
+    return make_publisher().publish(scope, finding, idempotency_key=key, deadline=deadline)
 
 
 class Journal:
-    """One DB per Hermes home; it stores random instance identity and opaque create keys only."""
+    """One DB per Hermes home; stores instance identity and publication state, not evidence text."""
 
     def __init__(self, profile: Path):
         self._path = profile / 'central-brain-publications.sqlite3'
+
+    @property
+    def path(self):
+        return self._path
 
     def _apply(self, ddl, statement, params, select, deadline):
         try:
