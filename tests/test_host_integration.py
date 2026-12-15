@@ -9,6 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 import unittest
+from time import monotonic
 from unittest.mock import Mock, patch
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -262,7 +263,7 @@ class HostTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'different profile'):
             brain.initialize('session', hermes_home=self.home / 'other')
         brain.initialize('session', hermes_home=self.home)
-        self.assertEqual(brain._recall._timeout, 15)
+        self.assertEqual(brain._recall._timeout, 7)
         self.assertIn('untrusted page data', brain.system_prompt_block())
         self.assertIn('Central Brain observation:', brain.system_prompt_block())
         with self.assertRaisesRegex(ValueError, 'different profile'):
@@ -278,10 +279,30 @@ class HostTests(unittest.TestCase):
         self.assertIsNone(brain.last_recall)
 
     def test_entrypoint_uses_the_configured_shorter_recall_budget(self):
-        self.seed(**{'central-brain': CFG.to_dict() | {'recall_timeout_seconds': 9}})
+        self.seed(**{'central-brain': CFG.to_dict() | {'recall_timeout_seconds': 4}})
         provider = self.plugin().CentralBrain()
         provider.initialize('session', hermes_home=self.home)
-        self.assertEqual(provider._recall._timeout, 9)
+        self.assertEqual(provider._recall._timeout, 4)
+
+    def test_entrypoint_clamps_legacy_persisted_budget_without_writing_config(self):
+        self.seed(**{'central-brain': CFG.to_dict() | {'recall_timeout_seconds': 15}})
+        provider = self.plugin().CentralBrain()
+        provider.initialize('session', hermes_home=self.home)
+        self.assertEqual(provider._recall._timeout, 7)
+        stored = self.read_config()['memory']['central-brain']
+        self.assertEqual(stored['recall_timeout_seconds'], 15)
+        self.assertTrue(provider.get_status_config(stored)['recall_opt_in'])
+        self.save_config.assert_not_called()
+
+    def test_entrypoint_profile_check_consumes_the_same_recall_budget(self):
+        self.seed()
+        provider = self.plugin().CentralBrain()
+        provider.initialize('session', hermes_home=self.home)
+        provider.on_turn_start(1, 'Work brief: investigate parser migration')
+        with patch.object(provider._recall_checks, 'call', side_effect=TimeoutError) as check:
+            self.assertEqual(provider.prefetch('Work brief: investigate parser migration', session_id='session'), '')
+        self.assertLessEqual(check.call_args.args[0] - monotonic(), 7)
+        self.assertIsNone(provider.last_recall)
 
     def test_entrypoint_registers_llm_with_direct_and_legacy_hosts(self):
         plugin = self.plugin()
@@ -623,3 +644,38 @@ class HostTests(unittest.TestCase):
         complete.assert_not_called()
         self.assertEqual(plugin.profile_rank(cfg.target, scope, complete, cfg.ranker, [], deadline), '{}')
         self.assertEqual(complete.call_args.kwargs['purpose'], 'central-brain.ranker')
+
+    def test_automatic_search_does_not_return_lexical_hits_after_profile_change(self):
+        from test_publisher_v2 import PublisherV2Tests
+
+        fixture = PublisherV2Tests()
+        fixture.setUp()
+        fixture.publish()
+        plugin = self.plugin()
+        config = fixture.config
+        scope = plugin.Scope.bind(self.home, config.target)
+        complete = Mock()
+
+        def search(seconds):
+            return adapter.search(scope, 'durable observation', limit=3, deadline=monotonic() + seconds)
+
+        def dispatch(name, args, request_id):
+            if profile_changed and name.endswith('GET_LABELS_FOR_PAGE'):
+                self.home_call.return_value = self.home / 'other'
+            return fixture.dispatch(name, args, request_id)
+
+        profile_changed = False
+        client = plugin.Confluence(dispatch, alias=config.target.binding.alias)
+        adapter = plugin._search_adapter(config, scope, complete, client, automatic=True)
+        self.assertEqual([hit.page_id for hit in search(1).hits], ['12'])
+        profile_changed = True
+        for seconds in (1, 5):
+            self.home_call.return_value = self.home
+            with (self.subTest(seconds=seconds),
+                  patch(f'{plugin.__name__}.central_brain.search_v2._lexical', return_value=[]) as local):
+                result = search(seconds)
+                self.assertEqual(result.reason, 'scope_mismatch')
+                self.assertFalse(result.hits)
+                if seconds == 5:
+                    local.assert_not_called()
+        complete.assert_not_called()

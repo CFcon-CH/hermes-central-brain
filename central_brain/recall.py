@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future
 from contextvars import ContextVar, copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 import re
@@ -156,8 +156,8 @@ class TurnRecall:
         with self._lock:
             self._session_id, self._turn = session_id, None
 
-    def prefetch(self, text, session_id):
-        deadline = monotonic() + self._timeout
+    def prefetch(self, text, session_id, *, started=None):
+        deadline = (monotonic() if started is None else started) + self._timeout
         if _active.get():
             return RecallResult(RecallState.UNAVAILABLE, reason='recursive')
         text = _input(text)
@@ -227,4 +227,4 @@ class TurnRecall:
                                   reason='timeout' if outcome.reason == 'timeout' else 'search_unavailable')
         if monotonic() >= deadline:
             return RecallResult(RecallState.UNAVAILABLE, reason='timeout')
-        return result
+        return replace(result, ranking=outcome.ranking, ranking_reason=outcome.ranking_reason)

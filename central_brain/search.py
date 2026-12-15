@@ -45,6 +45,41 @@ def finish(hits, *, limit, incomplete=False):
     return SearchResult(SearchState.VERIFIED_EMPTY)
 
 
+class BoundedCalls:
+    """Bound waits and outstanding calls when the host has no cancellation contract."""
+
+    def __init__(self, capacity):
+        self._slots = threading.BoundedSemaphore(capacity)
+
+    def call(self, deadline, operation, *args, **kwargs):
+        if monotonic() >= deadline or not self._slots.acquire(blocking=False):
+            raise TimeoutError
+        reply = Future()
+
+        def work():
+            try:
+                try:
+                    if monotonic() >= deadline:
+                        raise TimeoutError
+                    value = operation(*args, **kwargs)
+                finally:
+                    self._slots.release()
+            except Exception as error:
+                reply.set_exception(error)
+            else:
+                reply.set_result(value)
+
+        try:
+            threading.Thread(target=copy_context().run, args=(work,), daemon=True).start()
+        except RuntimeError:
+            self._slots.release()
+            raise
+        value = reply.result(timeout=max(0, deadline - monotonic()))
+        if monotonic() >= deadline:
+            raise TimeoutError
+        return value
+
+
 class BoundSearch:
     def __init__(self, config, scope):
         self._scope = scope
@@ -101,11 +136,15 @@ class BoundSearch:
         raise NotImplementedError
 
 
-def profile_rank(bound_target, bound_scope: Scope, complete, target, messages, deadline):
+def require_profile_scope(bound_target, bound_scope: Scope):
     from hermes_constants import get_hermes_home
-
-    from .search_model import gated_rank
 
     if Scope.bind(get_hermes_home(), bound_target) != bound_scope:
         raise SearchFailure('scope_mismatch')
+
+
+def profile_rank(bound_target, bound_scope: Scope, complete, target, messages, deadline):
+    from .search_model import gated_rank
+
+    require_profile_scope(bound_target, bound_scope)
     return gated_rank(complete, target, messages, deadline)

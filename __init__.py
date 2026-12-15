@@ -9,13 +9,13 @@ from threading import BoundedSemaphore
 from agent.memory_provider import MemoryProvider, RecallStatus, spawn_context_thread
 from hermes_constants import get_hermes_home
 
-from .central_brain.contracts import ConfigV2, Scope, TurnEvidence
+from .central_brain.contracts import Scope, TurnEvidence
 from .central_brain.observation_runtime import Journal, automatic_capture, run_observation
 from .central_brain.onboarding import SetupError
-from .central_brain.profile_setup import NAME, active_client, configured, persist, revision
+from .central_brain.profile_setup import NAME, active_client, configured, persist, revision, stored_config
 from .central_brain.publisher_v2 import Publisher
 from .central_brain.recall import TurnRecall
-from .central_brain.search import profile_rank
+from .central_brain.search import BoundedCalls, profile_rank, require_profile_scope
 from .central_brain.search_v2 import ConnectorSearch
 from .central_brain.setup_service import Setup
 from .central_brain.transport import Confluence, ConnectorError
@@ -37,6 +37,7 @@ class CentralBrain(MemoryProvider):
         self._writer_complete = writer_complete
         self._ranker_complete = ranker_complete
         self._writer_slots = BoundedSemaphore(4)
+        self._recall_checks = BoundedCalls(1)
         self._recall = None
 
     def is_available(self) -> bool:
@@ -57,7 +58,8 @@ class CentralBrain(MemoryProvider):
         scope = Scope.bind(home, config.target)
         self.scope, self.config, self._generation = scope, config, generation
         self._agent_context = kwargs.get('agent_context')
-        self._recall = TurnRecall(scope, session_id, partial(_search_adapter, config, scope, self._ranker_complete),
+        build = partial(_search_adapter, config, scope, self._ranker_complete, automatic=True)
+        self._recall = TurnRecall(scope, session_id, build,
                                   enabled=config.features.recall, timeout=config.recall_timeout_seconds,
                                   primary=kwargs.get('agent_context', 'primary') == 'primary', site=config.target.site)
 
@@ -107,9 +109,19 @@ class CentralBrain(MemoryProvider):
             self._recall.start(message, bot=author_is_bot)
 
     def prefetch(self, query: str, *, session_id: str = '') -> str:
-        if self._recall is None or not _is_current(self.config, self.scope, self._generation):
+        started = time.monotonic()
+        recall, config = self._recall, self.config
+        if recall is None:
             return ''
-        return self._recall.prefetch(query, session_id).context
+        assert config is not None  # initialize binds configuration before creating recall.
+        try:
+            current = self._recall_checks.call(started + config.recall_timeout_seconds,
+                                               _is_current, config, self.scope, self._generation)
+        except (RuntimeError, TimeoutError):
+            return ''
+        if not current:
+            return ''
+        return recall.prefetch(query, session_id, started=started).context
 
     @property
     def last_recall(self):
@@ -132,7 +144,7 @@ class CentralBrain(MemoryProvider):
 
     def get_status_config(self, provider_config) -> dict:
         try:
-            cfg = ConfigV2.from_dict(provider_config)
+            cfg = stored_config(provider_config)
         except SetupError:
             return {'configuration': 'missing or invalid; run the setup wizard'}
         return {'space_id': cfg.target.space_id, 'space_key': cfg.target.space_key,
@@ -155,11 +167,12 @@ def _suspended(home):
         return True
 
 
-def _search_adapter(config, scope, complete, client=None):
+def _search_adapter(config, scope, complete, client=None, *, automatic=False):
     if Scope.bind(get_hermes_home(), config.target) != scope:
         raise SetupError('Active profile mismatch')
     rank = partial(profile_rank, config.target, scope, complete) if complete is not None else None
-    return ConnectorSearch(config, scope, client or Confluence(alias=config.target.binding.alias), rank)
+    return ConnectorSearch(config, scope, client or Confluence(alias=config.target.binding.alias), rank,
+                           automatic=automatic, check_scope=partial(require_profile_scope, config.target, scope))
 
 
 def _is_current(config, scope, generation):

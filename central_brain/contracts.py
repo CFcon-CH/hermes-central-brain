@@ -13,7 +13,7 @@ from .transport import Binding, ConnectorError
 
 CONFIG_VERSION = 2
 ADAPTER_VERSION = 1
-RECALL_TIMEOUT_SECONDS = 15
+RECALL_TIMEOUT_SECONDS = 7  # Stock Hermes allows 8 seconds for external prefetch.
 # Kherep evidence axis: every value is readable; an observation run writes only confirmed or assumed.
 EVIDENCE_LABELS = frozenset({'evidence-confirmed', 'evidence-assumed', 'evidence-refuted', 'evidence-superseded'})
 
@@ -70,7 +70,7 @@ class ConfigV2:
 
     def __post_init__(self):
         if type(self.recall_timeout_seconds) is not int or not 1 <= self.recall_timeout_seconds <= RECALL_TIMEOUT_SECONDS:
-            raise SetupError('Central Brain recall timeout must be an integer from 1 to 15 seconds')
+            raise SetupError(f'Central Brain recall timeout must be an integer from 1 to {RECALL_TIMEOUT_SECONDS} seconds')
         if bool(self.ranker) != (self.features.recall or self.features.auto_write):
             raise SetupError('An explicit ranker is required when automation is enabled')
         if bool(self.writer) != self.features.auto_write or bool(self.target.nodes) != self.features.auto_write:
@@ -136,6 +136,8 @@ class SearchResult:
     hits: tuple[Candidate, ...] = ()
     reason: str | None = None   # stable safe code, not remote payloads, queries or secrets
     truncated: bool = False
+    ranking: str | None = None
+    ranking_reason: str | None = None  # stable local fallback code
 
     def __post_init__(self):
         if not isinstance(self.state, SearchState) or (self.state == SearchState.HITS) != bool(self.hits):
@@ -162,6 +164,8 @@ class RecallResult:
     sources: tuple[Candidate, ...] = ()
     context: str = ''
     reason: str | None = None
+    ranking: str | None = None
+    ranking_reason: str | None = None
 
 
 class RecallAdapterV1(Protocol):

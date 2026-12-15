@@ -2,18 +2,26 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
+from dataclasses import replace
+from time import monotonic
 
 from .contracts import Candidate, EVIDENCE_LABELS
 from .onboarding import SetupError, numeric_id, obj, records
 from .publisher_v2 import MARKER, OUTDATED, global_labels, latest_state, managed_content, numbered_state
-from .search import BoundSearch, SearchFailure, remaining
-from .search_model import ModelSearch, snippet, text_filter
+from .search import BoundedCalls, BoundSearch, SearchFailure, finish, remaining
+from .search_model import ModelSearch, snippet, text_filter, words
 from .setup_v2 import Destination, label_pairs
 from .transport import ConnectionNeedsAttention
 
 POOL_LIMIT = 6
 READ_WORKERS = 4
+RECALL_POOL_LIMIT = 4
+RECALL_READ_SECONDS = 4.0
+RECALL_CANDIDATE_SECONDS = 6.25
+RECALL_RANK_MIN_SECONDS = 1.5
+RECALL_RENDER_RESERVE = 0.25
 EXPAND = 'content.space,content.metadata.labels,content.body.storage'
+RECALL_EXPAND = 'content.space,content.metadata.labels'
 
 
 def current_evidence(page, labels, content):
@@ -47,34 +55,103 @@ def expanded_labels(page):
     return label_pairs(rows)
 
 
-def _read_before(deadline, read, page_id):
-    remaining(deadline)
-    return read(page_id)
+def _read_before(deadline, read, *args):
+    if monotonic() >= deadline:
+        raise TimeoutError
+    return read(*args)
 
 
 def _storage_value(page):
     return obj(obj(page.get('body', {})).get('storage', {})).get('value')
 
 
+class RecallReads:
+    def __init__(self, client, calls, deadline):
+        self.client, self.calls, self.deadline = client, calls, deadline
+
+    def read(self, operation, args, *, site):
+        # One label request per candidate; do not trust a partial label history.
+        if 'cursor' in args:
+            raise TimeoutError
+        return self.calls.call(min(self.deadline, monotonic() + RECALL_READ_SECONDS),
+                               self.client.read, operation, args, site=site)
+
+
+def _lexical(query, candidates):
+    terms = set(words(query))
+    # Stable ties retain CQL order. Require overlap with the verified title.
+    scored = [(len(terms.intersection(words(hit.title))), hit) for hit in candidates]
+    return [hit for score, hit in sorted(scored, key=lambda item: item[0], reverse=True) if score]
+
+
 class ConnectorSearch(BoundSearch):
-    def __init__(self, config, scope, client, rank):
+    def __init__(self, config, scope, client, rank, *, automatic=False, check_scope=None):
         super().__init__(config, scope)
         self.client = client
         self.ranker = ModelSearch(config.ranker, rank)
+        self.automatic = automatic
+        self._check_scope = check_scope
+        self._reads = BoundedCalls(READ_WORKERS)
+        self._ranks = BoundedCalls(1)
 
     def _search(self, query, limit, deadline):
         if self.ranker.target is None:
             raise SearchFailure('ranker_not_configured')
         condition, query_cut = text_filter(query)
+        rank_deadline = deadline - RECALL_RENDER_RESERVE
+        read_deadline = min(rank_deadline, monotonic() + RECALL_CANDIDATE_SECONDS) if self.automatic else deadline
+        client = RecallReads(self.client, self._reads, read_deadline) if self.automatic else self.client
         try:
-            destination = Destination(self.client, self._target)
-            remaining(deadline)
-            rows, more = destination.search(condition, limit=POOL_LIMIT, expand=EXPAND)
-            candidates = self._candidates(destination, rows, deadline)
+            destination = Destination(client, self._target)
+            remaining(read_deadline)
+            pool_limit = RECALL_POOL_LIMIT if self.automatic else POOL_LIMIT
+            expand = RECALL_EXPAND if self.automatic else EXPAND
+            rows, more = destination.search(condition, limit=pool_limit, expand=expand)
+            candidates, skipped = self._candidates(destination, rows, read_deadline)
         except ConnectionNeedsAttention:
             raise SearchFailure('connection_needs_attention') from None
+        except TimeoutError:
+            raise SearchFailure('timeout') from None
         remaining(deadline)
-        return self.ranker.rank_candidates(query, limit, deadline, candidates, query_cut or more)
+        incomplete = query_cut or more or skipped
+        if self.automatic:
+            outcome = self._recall_rank(query, limit, rank_deadline, candidates, incomplete)
+            if self._check_scope is not None:
+                self._check_scope()
+            return outcome
+        return self.ranker.rank_candidates(query, limit, deadline, candidates, incomplete)
+
+    def _recall_rank(self, query, limit, deadline, candidates, incomplete):
+        if not candidates:
+            return finish((), limit=limit, incomplete=incomplete)
+        reason = 'budget'
+        if deadline - monotonic() >= RECALL_RANK_MIN_SECONDS:
+            try:
+                ranked = self._ranks.call(deadline, self.ranker.rank_candidates,
+                                          query, limit, deadline, candidates, incomplete)
+            except SearchFailure as error:
+                if str(error) == 'scope_mismatch':
+                    raise
+                reason = {'timeout': 'ranker_timeout_or_busy'}.get(str(error), 'ranker_unavailable')
+            except TimeoutError:
+                # The host ranker may outlive its timeout; do not wait for cleanup or retry.
+                reason = 'ranker_timeout_or_busy'
+            except RuntimeError:
+                reason = 'ranker_unavailable'
+            else:
+                return replace(ranked, ranking='model')
+        hits = _lexical(query, candidates)
+        # A title-only miss cannot establish irrelevance when CQL also matches other fields.
+        result = finish(hits, limit=limit, incomplete=incomplete or not hits)
+        return replace(result, ranking='lexical', ranking_reason=reason)
+
+    def _read_result(self, future, deadline):
+        try:
+            return future.result(timeout=max(0, deadline - monotonic()))
+        except TimeoutError:
+            if not self.automatic:
+                raise
+            return None
 
     def _candidates(self, destination, rows, deadline):
         pages = {}
@@ -87,8 +164,8 @@ class ConnectorSearch(BoundSearch):
 
         pool = ThreadPoolExecutor(max_workers=READ_WORKERS)
         try:
-            def fetch(read, page_id):
-                return pool.submit(copy_context().run, _read_before, deadline, read, page_id)
+            def fetch(read, *args):
+                return pool.submit(copy_context().run, _read_before, deadline, read, *args)
 
             pending = []
             for page_id, row in pages.items():
@@ -98,34 +175,46 @@ class ConnectorSearch(BoundSearch):
                 hints = global_labels(expanded_labels(page) or ())
                 indexed_content = managed_content(page) if isinstance(_storage_value(page), str) else None
                 maybe_hidden = not current_evidence(page, hints, indexed_content)[0]
-                page_read = fetch(destination.page, page_id)
+                page_read = fetch(self._hydrate_page, destination, fetch, page_id, maybe_hidden)
                 label_read = None if maybe_hidden else fetch(destination.labels, page_id)
                 pending.append((page_id, row, page_read, label_read))
 
-            hydrated = []
-            for page_id, row, page_read, label_read in pending:
-                page = page_read.result(timeout=remaining(deadline))
-                if not isinstance(_storage_value(page), str):
-                    raise SetupError('Search page storage body is unavailable')
-                if label_read is None:
-                    if not current_evidence(page, set(), managed_content(page))[0]:
-                        continue  # Current storage alone excludes this page, even after reconfirmation labels.
-                    label_read = fetch(destination.labels, page_id)
-                hydrated.append((page_id, row, page, label_read))
-
-            # Enqueue all eligible deferred reads before joining label futures, in CQL order.
-            result = []
-            for page_id, row, page, label_read in hydrated:
-                labels = label_read.result(timeout=remaining(deadline))
-                candidate = self._candidate(page_id, page, global_labels(labels), row)
-                if candidate is not None:
-                    result.append(candidate)
-        except TimeoutError:
-            raise SearchFailure('timeout') from None
+            return self._collect(pending, deadline)
         finally:
-            # Cancel queued calls immediately; drain running reads under BoundSearch's busy guard.
+            # For recall, running waiters are themselves bounded by the candidate deadline.
             pool.shutdown(cancel_futures=True)
-        return result
+
+    def _collect(self, pending, deadline):
+        # Completion order only drives dispatch; collect in original CQL order.
+        result, skipped = [], False
+        for page_id, row, page_read, eager_labels in pending:
+            hydrated = self._read_result(page_read, deadline)
+            if hydrated is None:
+                skipped = True
+                continue
+            page, deferred_labels = hydrated
+            label_read = eager_labels or deferred_labels
+            if label_read is None:
+                continue  # Current body alone excluded this page.
+            labels = self._read_result(label_read, deadline)
+            if labels is None:
+                skipped = True
+                continue
+            candidate = self._candidate(page_id, page, global_labels(labels), row)
+            if candidate is not None:
+                result.append(candidate)
+        return result, skipped
+
+    @staticmethod
+    def _hydrate_page(destination, fetch, page_id, defer_labels):
+        page = destination.page(page_id)
+        if not isinstance(_storage_value(page), str):
+            raise SetupError('Search page storage body is unavailable')
+        # Queue verification as soon as this body is ready, without joining it on the worker.
+        labels = None
+        if defer_labels and current_evidence(page, set(), managed_content(page))[0]:
+            labels = fetch(destination.labels, page_id)
+        return page, labels
 
     def _candidate(self, page_id, page, labels, row):
         content = managed_content(page)

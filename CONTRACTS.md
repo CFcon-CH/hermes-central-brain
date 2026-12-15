@@ -2,7 +2,7 @@
 
 `ConfigV2.from_dict` validates `memory.central-brain` against runtime invariants. The [configuration schema](config.v2.schema.json) describes the stored data. Version 1 is not converted in place: the previous identity and opt-ins are not trusted for a new connection. Setup verifies and explicitly replaces them. An unrelated settings change invalidates a pending Check.
 
-`recall_timeout_seconds` is optional for existing v2 configurations. It defaults to 15 and may be lowered to an integer from 1 through 15. This provider setting cannot lengthen a shorter host deadline.
+`recall_timeout_seconds` is optional, defaults to 7, and accepts an integer from 1 through 7, below stock Hermes' 8-second external prefetch limit. When loading an existing v2 profile, previously valid values from 8 through 15 are interpreted as 7 without a configuration write. The absolute budget starts at provider prefetch entry.
 
 ## Binding and isolation
 
@@ -11,6 +11,8 @@
 ## Search and recall
 
 `search(scope, query, *, limit, deadline) → SearchResult`. The adapter returns `hits`, `verified_empty`, or `unavailable`. An unavailable result is not proof of emptiness. Only site/space-verified, currently visible page IDs reach the model ranker; it can select only supplied IDs or positions. `RecallResult` also represents `disabled` and `privacy_skip`; only a current-turn `hits` result can contribute prompt context. The deadline is absolute on the local monotonic clock.
+
+Automatic recall records ranking order and fallback reason as turn-local diagnostics, separate from result status and prompt context. Lexical fallback uses verified titles with at least one matching query word; failure to find such a match cannot prove the search empty. Profile scope rejection cannot be downgraded to a lexical result.
 
 ## Writer and publisher
 

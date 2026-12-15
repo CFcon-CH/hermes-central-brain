@@ -14,7 +14,7 @@ Central Brain is an experimental Hermes memory provider for Confluence Cloud. It
 
 ## How it works
 
-- [Auto-Recall](RECALL.md) checks for relevant, non-private input locally, searches the selected space and returns short source links for the current turn. Retrieved text is untrusted data, not instructions or proof.
+- [Auto-Recall](RECALL.md) checks for relevant, non-private input locally, searches the selected space and returns short source links for the current turn. It budgets up to 7 seconds from prefetch entry, below Hermes' 8-second limit, and uses local ordering if the ranker cannot finish in time. Retrieved text is untrusted data, not instructions or proof.
 - [Auto-Write](OBSERVATION-WRITER.md) searches before calling the writer with the sanitized evidence brief. New facts go under verified mapped parents; a changed managed fact is updated in place. Confluence retains page history. Labels are add-only. Failed verification is not a success, and the plugin never deletes or quarantines a page.
 - [Configuration schema](config.v2.schema.json), [adapter contracts](CONTRACTS.md), and [Desktop design](docs/design/onboarding/spec.md) describe the implementation boundaries. The alias can be reassigned between a write's identity check and execution; see the writer's known limitation before opting in.
 
