@@ -164,19 +164,19 @@ class MirrorPublicationTests(unittest.TestCase):
         self.assertEqual([args['id'] for args in self.cloud.mutations('UPDATE_PAGE')], ['100', winner])
         self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
 
-    def test_remove_rejects_active_or_unproven_digest_competitors(self):
-        self.deliver()
-        self.lower_id_competitor('100')
-        with self.assertRaisesRegex(ObservationError, 'ambiguous_fact'):
-            self.deliver('remove', '', prior=BRIEF)
-        body = managed_content(self.cloud.pages['99'])
-        self.cloud.pages['99']['body'] = {'storage': storage((*body[:2], 'Evidence state: outdated', *body[3:]))}
-        with self.assertRaisesRegex(ObservationError, 'ambiguous_fact'):
-            self.deliver('remove', '', prior=BRIEF)
-        self.cloud.pages['99']['body'] = {'storage': storage(('Unmanaged fixture',))}
-        with self.assertRaisesRegex(ObservationError, 'ambiguous_fact'):
-            self.deliver('remove', '', prior=BRIEF)
-        self.assertEqual(self.cloud.mutations('UPDATE_PAGE'), [])
+    def test_bound_mutations_reject_active_or_unproven_prior_digest_competitors(self):
+        for action, incoming in (('remove', ''), ('replace', FILTERED), ('replace', REVISED)):
+            self.cloud = CloudFixture()
+            home = self.new_home()
+            original = self.deliver(home=home).page_id
+            self.lower_id_competitor(original)
+            body = managed_content(self.cloud.pages['99'])
+            for competing_body in (body, (*body[:2], 'Evidence state: outdated', *body[3:]), ('Unmanaged fixture',)):
+                with self.subTest(state=competing_body[2:3], action=action, incoming=incoming):
+                    self.cloud.pages['99']['body'] = {'storage': storage(competing_body)}
+                    with self.assertRaisesRegex(ObservationError, 'ambiguous_fact'):
+                        self.deliver(action, incoming, prior=BRIEF, home=home)
+                    self.assertEqual(self.cloud.mutations('UPDATE_PAGE'), [])
 
     def test_shared_adoption_ignores_a_lower_withdrawn_id(self):
         self.deliver()
@@ -393,6 +393,18 @@ class MirrorPublicationTests(unittest.TestCase):
             self.deliver('replace', REVISED, prior=BRIEF)
         self.assertEqual(self.cloud.mutations('UPDATE_PAGE'), [])
 
+    def test_replace_does_not_republish_an_incoming_fact_withdrawn_by_another_hub(self):
+        original = self.deliver().page_id
+        other_home = self.new_home()
+        withdrawn = self.deliver(brief=REVISED, home=other_home).page_id
+        self.deliver('remove', '', prior=REVISED, home=other_home)
+
+        with self.assertRaisesRegex(ObservationError, 'reconfirmation_requires_current_evidence'):
+            self.deliver('replace', REVISED, prior=BRIEF)
+
+        self.assertEqual([args['id'] for args in self.cloud.mutations('UPDATE_PAGE')], [withdrawn])
+        self.assertEqual(self.deliver().page_id, original)  # The prior claim remains active.
+
     def test_title_lookup_stops_instead_of_overwriting_a_different_finding(self):
         self.deliver(brief=BRIEF + ' First fixture suffix.')
         with self.assertRaisesRegex(ObservationError, 'title_conflict'):
@@ -483,12 +495,14 @@ class MirrorPublicationTests(unittest.TestCase):
                 self.assertNotIn('cb-state-3-outdated', self.cloud.tags['100'])
 
     def test_replace_pins_verified_related_page_without_forwarding_previous_text(self):
-        self.deliver()
+        self.cloud.on_create = self.lower_id_competitor
+        winner = self.deliver().page_id
         writer = model({'findings': [{'quote': REVISED, 'node': 'Operations'}]})
-        self.deliver('replace', REVISED, prior=BRIEF, writer=writer)
+        self.assertEqual(self.deliver('replace', REVISED, prior=BRIEF, writer=writer).page_id, winner)
+        self.assertEqual([args['id'] for args in self.cloud.mutations('UPDATE_PAGE')], ['100', winner])
         payload = json.loads(writer.call_args.kwargs['messages'][1]['content'])
         self.assertEqual(payload['evidence'], REVISED)
-        self.assertEqual(payload['related_pages'], [{'id': '100', 'title': 'Previously mirrored observation'}])
+        self.assertEqual(payload['related_pages'], [{'id': winner, 'title': 'Previously mirrored observation'}])
         self.assertNotIn(BRIEF, str(payload))
 
     def test_unavailable_search_and_empty_findings_never_publish(self):
