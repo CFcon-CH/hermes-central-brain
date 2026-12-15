@@ -156,8 +156,8 @@ class TurnRecall:
         with self._lock:
             self._session_id, self._turn = session_id, None
 
-    def prefetch(self, text, session_id):
-        deadline = monotonic() + self._timeout
+    def prefetch(self, text, session_id, *, started=None):
+        deadline = (monotonic() if started is None else started) + self._timeout
         if _active.get():
             return RecallResult(RecallState.UNAVAILABLE, reason='recursive')
         text = _input(text)

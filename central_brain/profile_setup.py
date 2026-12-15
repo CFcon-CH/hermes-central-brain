@@ -3,7 +3,7 @@ import hashlib
 import json
 from uuid import uuid4
 
-from .contracts import ConfigV2
+from .contracts import ConfigV2, RECALL_TIMEOUT_SECONDS
 from .onboarding import SetupError
 from .transport import Confluence, ConnectionNeedsAttention
 
@@ -52,7 +52,16 @@ def configured():
     generation = memory.get(GENERATION)
     if not isinstance(generation, str) or len(generation) != 32:
         raise SetupError('Run setup to activate Central Brain v2')
-    return ConfigV2.from_dict(memory.get(NAME)), generation
+    return stored_config(memory.get(NAME)), generation
+
+
+def stored_config(settings):
+    # Older v2 setup persisted its 15-second default. Normalize only the
+    # previously valid range, in memory; never rewrite an active profile on read.
+    budget = settings.get('recall_timeout_seconds') if isinstance(settings, dict) else None
+    if type(budget) is int and RECALL_TIMEOUT_SECONDS < budget <= 15:
+        settings = settings | {'recall_timeout_seconds': RECALL_TIMEOUT_SECONDS}
+    return ConfigV2.from_dict(settings)
 
 
 def revision():

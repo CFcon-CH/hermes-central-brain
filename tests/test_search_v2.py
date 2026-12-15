@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from central_brain.contracts import Candidate
 from central_brain.observation_writer import ObservationError
 from central_brain.onboarding import SetupError
-from central_brain.search import BoundSearch, SearchFailure, strict_json
+from central_brain.search import BoundedCalls, BoundSearch, SearchFailure, strict_json
 from central_brain.search_model import selections, gated_rank, snippet, text_filter
 from central_brain.search_v2 import ConnectorSearch, expanded_labels
 from central_brain.transport import Confluence
@@ -36,6 +36,151 @@ class SearchV2Tests(unittest.TestCase):
         adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(fixture.dispatch, alias='example'), rank)
         kwargs = {'scope': fixture.scope, 'query': query, 'limit': 3, 'deadline': time.monotonic() + 5}
         return adapter.search(**(kwargs | (overrides or {})))
+
+    def test_automatic_search_returns_verified_hits_while_ranker_is_stuck(self):
+        fixture = self.fixture()
+        entered, release, done = Event(), Event(), Event()
+
+        def rank(*_):
+            entered.set()
+            try:
+                release.wait(5)
+                return '{"selections":[]}'
+            finally:
+                done.set()
+
+        ranker = Mock(side_effect=rank)
+        adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(fixture.dispatch, alias='example'),
+                                  ranker, automatic=True)
+        try:
+            deadline = time.monotonic() + 2
+            result = adapter.search(fixture.scope, 'durable observation', limit=3, deadline=deadline)
+            self.assertTrue(entered.is_set())
+            self.assertLess(time.monotonic(), deadline)
+            self.assertEqual([hit.page_id for hit in result.hits], ['12'])
+            next_turn = adapter.search(fixture.scope, 'durable observation', limit=3, deadline=time.monotonic() + 2)
+            self.assertEqual(next_turn, result)
+            ranker.assert_called_once()
+        finally:
+            release.set()
+            self.assertTrue(done.wait(2))
+
+    def test_automatic_short_budget_uses_lexical_order_and_caps_connector_calls(self):
+        fixture = self.fixture()
+        fixture.calls.clear()
+        dispatch = fixture.dispatch
+        ids = ('13', '14', '15', '16', '17')
+
+        def read(name, args, request_id):
+            if name.endswith('CQL_SEARCH'):
+                self.assertEqual(args['limit'], 4)
+                self.assertNotIn('content.body.storage', args['expand'])
+                rows = [{'content': fixture.known | {'id': page_id, 'type': 'page', 'space': {'id': '1', 'key': 'KB'}}}
+                        for page_id in ids[:args['limit']]]
+                return reply({'results': rows, 'start': 0, 'size': 4, 'totalSize': 5,
+                              '_links': fixture.origin | {'next': '/next'}})
+            if name.endswith('GET_PAGE_BY_ID'):
+                return reply(fixture.known | {'id': args['id'], 'title': 'Durable observation'
+                                              if args['id'] == '14' else 'Fixture'})
+            return dispatch(name, args, request_id)
+
+        rank = Mock()
+        connector = Mock(side_effect=read)
+        adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(connector, alias='example'), rank,
+                                  automatic=True)
+        result = adapter.search(fixture.scope, 'durable observation', limit=3, deadline=time.monotonic() + 1)
+        self.assertEqual([hit.page_id for hit in result.hits], ['14', '13', '15'])
+        self.assertTrue(result.truncated)
+        self.assertEqual(connector.call_count, 10)
+        rank.assert_not_called()
+
+    def test_automatic_search_keeps_verified_hits_but_omits_late_or_partially_labeled_pages(self):
+        fixture = self.fixture()
+        dispatch = fixture.dispatch
+        release, done = Event(), Event()
+
+        def read(name, args, request_id):
+            if name.endswith('CQL_SEARCH'):
+                rows = [{'content': fixture.known | {'id': page_id, 'type': 'page', 'space': {'id': '1', 'key': 'KB'}}}
+                        for page_id in ('13', '14', '12')]
+                return reply({'results': rows, 'start': 0, 'size': 3, 'totalSize': 3, '_links': fixture.origin})
+            if name.endswith('GET_PAGE_BY_ID') and args['id'] == '13':
+                try:
+                    release.wait(5)
+                finally:
+                    done.set()
+            if name.endswith('GET_PAGE_BY_ID'):
+                return reply(fixture.known | {'id': args['id']})
+            if name.endswith('GET_LABELS_FOR_PAGE') and args['id'] == '14':
+                self.assertNotIn('cursor', args)
+                return reply({'results': [{'prefix': 'global', 'name': 'evidence-assumed'}],
+                              '_links': fixture.origin | {'next': '/api/v2/pages/14/labels?cursor=next'}})
+            return dispatch(name, args, request_id)
+
+        rank = Mock()
+        adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(read, alias='example'), rank,
+                                  automatic=True)
+        try:
+            with patch('central_brain.search_v2.RECALL_READ_SECONDS', .3):
+                result = adapter.search(fixture.scope, 'durable observation', limit=3, deadline=time.monotonic() + 1)
+            self.assertEqual([hit.page_id for hit in result.hits], ['12'])
+            self.assertTrue(result.truncated)
+            rank.assert_not_called()
+        finally:
+            release.set()
+            self.assertTrue(done.wait(2))
+
+    def test_automatic_space_read_timeout_never_starts_cql(self):
+        fixture = self.fixture()
+        release, done = Event(), Event()
+
+        def read(name, args, request_id):
+            try:
+                release.wait(5)
+                return fixture.dispatch(name, args, request_id)
+            finally:
+                done.set()
+
+        connector = Mock(side_effect=read)
+        adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(connector, alias='example'), Mock(),
+                                  automatic=True)
+        try:
+            with patch('central_brain.search_v2.RECALL_READ_SECONDS', .2):
+                result = adapter.search(fixture.scope, 'durable observation', limit=3, deadline=time.monotonic() + 2)
+            self.assertEqual(result.reason, 'timeout')
+            connector.assert_called_once()
+            self.assertTrue(connector.call_args.args[0].endswith('GET_SPACE_BY_ID'))
+            self.assertFalse(done.is_set())
+        finally:
+            release.set()
+            self.assertTrue(done.wait(2))
+
+    def test_bounded_calls_refuses_expired_starts_and_discards_late_values(self):
+        calls = BoundedCalls(1)
+        operation = Mock(return_value='value')
+        with self.assertRaises(TimeoutError):
+            calls.call(time.monotonic() - 1, operation)
+        for clock in ([0, 2, 2], [0, 0, 0, 2]):
+            with (patch('central_brain.search.monotonic', side_effect=clock),
+                  patch('central_brain.search.threading.Thread') as thread, self.assertRaises(TimeoutError)):
+                thread.return_value.start.side_effect = (lambda: thread.call_args.kwargs['target'](
+                    *thread.call_args.kwargs['args']))
+                calls.call(1, operation)
+        operation.assert_called_once()
+        with (patch('central_brain.search.threading.Thread', side_effect=RuntimeError),
+              self.assertRaises(RuntimeError)):
+            calls.call(time.monotonic() + 1, operation)
+        self.assertEqual(calls.call(time.monotonic() + 1, operation), 'value')
+
+    def test_queued_candidate_reads_do_not_start_after_the_phase_deadline(self):
+        fixture = self.fixture()
+        adapter = ConnectorSearch(fixture.config, fixture.scope, Mock(), Mock())
+        destination = Mock()
+        deadline = time.monotonic() - 1
+        with self.assertRaises(TimeoutError):
+            adapter._candidates(destination, [{'content': {'id': '12'}}], deadline)
+        destination.page.assert_not_called()
+        destination.labels.assert_not_called()
 
     def test_outdated_content_is_hidden_before_ranking_even_without_label(self):
         fixture = self.fixture()
@@ -254,7 +399,8 @@ class SearchV2Tests(unittest.TestCase):
             wave.wait(timeout=2)
             return {('global', 'cb-state-1-outdated')} if page_id == '16' else set()
 
-        candidates = adapter._candidates(SimpleNamespace(page=page, labels=labels), rows, time.monotonic() + 3)
+        candidates, skipped = adapter._candidates(SimpleNamespace(page=page, labels=labels), rows, time.monotonic() + 3)
+        self.assertFalse(skipped)
         self.assertCountEqual(reads, ('15', '16', '12', '14'))
         self.assertEqual([candidate.page_id for candidate in candidates], ['15', '12', '14'])
 
@@ -270,7 +416,7 @@ class SearchV2Tests(unittest.TestCase):
         adapter = ConnectorSearch(fixture.config, fixture.scope, Mock(), Mock())
         destination = Mock()
         rows = [{'content': {'id': '12'}}, {'content': {'id': '13'}}]
-        for first_error, expected in ((SetupError('fixture'), SetupError), (None, SearchFailure)):
+        for first_error, expected in ((SetupError('fixture'), SetupError), (None, TimeoutError)):
             with self.subTest(first_error=first_error):
                 first, queued = Future(), Future()
                 if first_error is not None:
@@ -281,7 +427,7 @@ class SearchV2Tests(unittest.TestCase):
                 pool.submit.side_effect = [first, queued, queued, queued]
                 pool.shutdown.side_effect = lambda **kw: queued.cancel() if kw.get('cancel_futures') else None
                 with patch('central_brain.search_v2.ThreadPoolExecutor', return_value=pool):
-                    with self.assertRaisesRegex(expected, 'fixture' if first_error else 'timeout'):
+                    with self.assertRaises(expected):
                         adapter._candidates(destination, rows, time.monotonic() + .1)
                 self.assertTrue(queued.cancelled())
 
