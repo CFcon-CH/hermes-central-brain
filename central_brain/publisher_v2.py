@@ -26,6 +26,7 @@ _WITHDRAWAL = re.compile(
     RECONFIRMATION + r'(0|[1-9][0-9]{0,8}) for event ([0-9a-f]{64}) at version ([1-9][0-9]{0,18})'
 )
 _TERMINAL_WITHDRAWAL = re.compile(TERMINAL_WITHDRAWAL + r'([0-9a-f]{64}) at version ([1-9][0-9]{0,18})')
+_MIRROR_WITHDRAWAL = re.compile(MIRROR_WITHDRAWAL + r'([1-9][0-9]{0,8}) at version ([1-9][0-9]{0,18})')
 
 
 def latest_state(labels):
@@ -134,16 +135,18 @@ class Publisher:
             raise ObservationError('invalid_replacement_target')
         return _Publication(self, finding, idempotency_key, deadline)
 
-    def verify_author(self, page, number, *, created=False):
+    def readback(self, destination, page_id, number, *, created=False):
+        """Read independently; a missing or mismatched body revision holds the connection."""
         if not isinstance(self.client, ServiceConfluence):
-            return
+            return destination.page(page_id)
         try:
+            page = destination.page(page_id)
             author = page.get('authorId') if created else obj(page.get('version')).get('authorId')
             if author == self.config.target.binding.account_id and page_version(page) == number:
-                return
-        except ValueError:
+                return page
+        except (ValueError, TimeoutError):
             pass
-        self.client.pause(AUTHOR_UNVERIFIED)
+        return self.client.pause(AUTHOR_UNVERIFIED)
 
 
 class _Publication:
@@ -201,8 +204,9 @@ class _Publication:
         page = self._publication_page(destination, page_id, created)
         if numeric_id(page.get('parentId')) != self.parent or page.get('title') != self.title:
             raise ObservationError('publication_readback_mismatch')
-        if (managed_content(page) != lines
-                or (self.reconfirmation_version is not None and page_version(page) != self.reconfirmation_version)):
+        if self.reconfirmation_version is not None and page_version(page) != self.reconfirmation_version:
+            raise ObservationError('publication_labels_unconfirmed' if duplicate else 'publication_readback_mismatch')
+        if managed_content(page) != lines:
             raise ObservationError('publication_readback_mismatch')
         if expected is not None and page_version(page) != page_version(expected) + (not duplicate):
             raise ObservationError('publication_readback_mismatch')
@@ -234,16 +238,13 @@ class _Publication:
             return True, previous
         if self.finding.replace_page_id is None and previous[1] != lines[1]:
             raise ObservationError('title_conflict')
+        binding = self._event_binding(previous, lines[4]) if self.state == 'reconfirmed' else None
+        if binding is not None:
+            self.observed_state_number, self.reconfirmation_version = binding
+            self.update_version = self.reconfirmation_version
+            return True, previous
         version = page_version(page)
         if self.state == 'reconfirmed':
-            binding = self._event_binding(previous, lines[4])
-            if binding is not None:
-                self.observed_state_number, self.reconfirmation_version = binding
-                if version != self.reconfirmation_version:
-                    raise ObservationError('publication_labels_unconfirmed')
-                self._check_reconfirmation(number, state)
-                self.update_version = self.reconfirmation_version
-                return True, previous
             if state != OUTDATED:
                 raise ObservationError('reconfirmation_requires_outdated_label')
             self._require_new_event(destination, page_id, version, lines[4])
@@ -267,17 +268,10 @@ class _Publication:
         return False, lines
 
     def _publication_page(self, destination, page_id, created):
-        client = self.owner.client
         # Keyed directive replay resumes an earlier body mutation, unlike an ordinary duplicate.
         number = 1 if created else self.update_version
-        if not isinstance(client, ServiceConfluence) or number is None:
-            return destination.page(page_id)
-        try:
-            page = destination.page(page_id)
-        except (ValueError, TimeoutError):
-            return client.pause(AUTHOR_UNVERIFIED)
-        self.owner.verify_author(page, number, created=created)
-        return page
+        return (destination.page(page_id) if number is None
+                else self.owner.readback(destination, page_id, number, created=created))
 
     def _bind_withdrawal_replay(self, content, source):
         marker = _TERMINAL_WITHDRAWAL.fullmatch(''.join(content[6:7]))
@@ -377,3 +371,8 @@ def _matching_revision(current, expected):
 
 def withdrawal_marker(sequence, version):
     return f'{MIRROR_WITHDRAWAL}{sequence} at version {version}'
+
+
+def withdrawal_revision(content, sequence):
+    marker = _MIRROR_WITHDRAWAL.fullmatch(''.join(content[6:7]))
+    return int(marker[2]) if marker is not None and int(marker[1]) == sequence else None
