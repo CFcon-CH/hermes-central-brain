@@ -53,18 +53,18 @@ class Contracts(unittest.TestCase):
         self.assertEqual(tuple(config['properties']['target']['properties']['nodes']['properties']), NODES)
         self.assertEqual(tuple(writer['properties']['findings']['items']['properties']['node']['enum']), NODES)
 
-    def test_recall_budget_defaults_to_fifteen_and_allows_lower_limits(self):
+    def test_recall_budget_defaults_to_seven_and_allows_lower_limits(self):
         config = ConfigV2(TARGET, FeatureFlags())
         data = config.to_dict()
-        self.assertEqual(data.pop('recall_timeout_seconds'), 15)
+        self.assertEqual(data.pop('recall_timeout_seconds'), 7)
         self.assertEqual(ConfigV2.from_dict(data), config)
-        self.assertEqual(ConfigV2.from_dict(data | {'recall_timeout_seconds': 9}).recall_timeout_seconds, 9)
-        for value in (0, 16, True, '15'):
+        self.assertEqual(ConfigV2.from_dict(data | {'recall_timeout_seconds': 4}).recall_timeout_seconds, 4)
+        for value in (0, 8, 15, True, '7'):
             with self.subTest(value=value), self.assertRaisesRegex(SetupError, 'recall timeout'):
                 ConfigV2.from_dict(data | {'recall_timeout_seconds': value})
         schema = json.loads((Path(__file__).resolve().parents[1] / 'config.v2.schema.json').read_text(encoding='utf-8'))
         field = schema['properties']['recall_timeout_seconds']
-        self.assertEqual((field['minimum'], field['default'], field['maximum']), (1, 15, 15))
+        self.assertEqual((field['minimum'], field['default'], field['maximum']), (1, 7, 7))
 
     def test_config_rejects_noncanonical_destination_and_implicit_model(self):
         with self.assertRaisesRegex(SetupError, 'Non-canonical'):

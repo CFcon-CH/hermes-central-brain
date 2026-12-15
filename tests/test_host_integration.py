@@ -9,6 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 import unittest
+from time import monotonic
 from unittest.mock import Mock, patch
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -166,7 +167,7 @@ class HostTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'different profile'):
             brain.initialize('session', hermes_home=self.home / 'other')
         brain.initialize('session', hermes_home=self.home)
-        self.assertEqual(brain._recall._timeout, 15)
+        self.assertEqual(brain._recall._timeout, 7)
         self.assertIn('untrusted page data', brain.system_prompt_block())
         self.assertIn('Central Brain observation:', brain.system_prompt_block())
         with self.assertRaisesRegex(ValueError, 'different profile'):
@@ -182,10 +183,30 @@ class HostTests(unittest.TestCase):
         self.assertIsNone(brain.last_recall)
 
     def test_entrypoint_uses_the_configured_shorter_recall_budget(self):
-        self.seed(**{'central-brain': CFG.to_dict() | {'recall_timeout_seconds': 9}})
+        self.seed(**{'central-brain': CFG.to_dict() | {'recall_timeout_seconds': 4}})
         provider = self.plugin().CentralBrain()
         provider.initialize('session', hermes_home=self.home)
-        self.assertEqual(provider._recall._timeout, 9)
+        self.assertEqual(provider._recall._timeout, 4)
+
+    def test_entrypoint_clamps_legacy_persisted_budget_without_writing_config(self):
+        self.seed(**{'central-brain': CFG.to_dict() | {'recall_timeout_seconds': 15}})
+        provider = self.plugin().CentralBrain()
+        provider.initialize('session', hermes_home=self.home)
+        self.assertEqual(provider._recall._timeout, 7)
+        stored = self.read_config()['memory']['central-brain']
+        self.assertEqual(stored['recall_timeout_seconds'], 15)
+        self.assertTrue(provider.get_status_config(stored)['recall_opt_in'])
+        self.save_config.assert_not_called()
+
+    def test_entrypoint_profile_check_consumes_the_same_recall_budget(self):
+        self.seed()
+        provider = self.plugin().CentralBrain()
+        provider.initialize('session', hermes_home=self.home)
+        provider.on_turn_start(1, 'Work brief: investigate parser migration')
+        with patch.object(provider._recall_checks, 'call', side_effect=TimeoutError) as check:
+            self.assertEqual(provider.prefetch('Work brief: investigate parser migration', session_id='session'), '')
+        self.assertLessEqual(check.call_args.args[0] - monotonic(), 7)
+        self.assertIsNone(provider.last_recall)
 
     def test_entrypoint_registers_llm_with_direct_and_legacy_hosts(self):
         plugin = self.plugin()

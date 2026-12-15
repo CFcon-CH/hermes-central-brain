@@ -130,6 +130,12 @@ class RecallTests(unittest.TestCase):
         self.assertEqual(self.turn(QUERY).reason, 'timeout')
         self.assertEqual(self.recall.last.context, '')
 
+    def test_budget_includes_time_spent_before_turn_recall_is_called(self):
+        self.recall.start(QUERY)
+        result = self.recall.prefetch(QUERY, 'same-session', started=monotonic() - 7)
+        self.assertEqual(result.reason, 'timeout')
+        self.assertEqual(self.builds, 0)
+
     def test_wall_clock_budget_covers_a_stuck_adapter_factory(self):
         from threading import Event, Thread
         started, release = Event(), Event()
