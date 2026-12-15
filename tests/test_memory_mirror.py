@@ -3,6 +3,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
+from functools import partial
 import json
 from pathlib import Path
 import sqlite3
@@ -219,14 +220,16 @@ class MirrorPublicationTests(unittest.TestCase):
                 self.assertNotIn(expected_label, api.labels)
         assert api.known is not None
         api.known['version']['authorId'] = binding.account_id
+        revision = api.known['version']
+        for number, generation in ((revision['number'] + 1, 'wrong-revision'), (None, 'missing-revision')):
+            api.known['version'] = revision | {'number': number}
+            with self.subTest(generation=generation):
+                with self.assertRaisesRegex(ConnectionNeedsAttention, '^publication_author_unverified$'):
+                    publish(generation)
+                self.assertTrue(Journal(self.home).suspended(generation))
+                self.assertNotIn(expected_label, api.labels)
+        api.known['version'] = revision
         if finding.outdated:
-            version = api.known['version']['number']
-            api.known['version']['number'] = version + 1
-            with self.assertRaisesRegex(ConnectionNeedsAttention, '^publication_author_unverified$'):
-                publish('wrong-revision')
-            self.assertTrue(Journal(self.home).suspended('wrong-revision'))
-            api.known['version']['number'] = version
-
             body = api.known['body']['storage']
             content = managed_content(api.known)
             assert content is not None
@@ -254,6 +257,7 @@ class MirrorPublicationTests(unittest.TestCase):
         page = self.deliver().page_id
         self.cloud.tags[page].remove('cb-digest-' + brief_digest(BRIEF))
         self.cloud.pages[page]['authorId'] = 'peer-account'
+        self.cloud.pages[page]['version']['authorId'] = 'peer-account'
         self.cloud.fail_next.add('ADD_CONTENT_LABEL')
         second = self.new_home()
         with self.assertRaises(ConnectorError):
@@ -378,11 +382,22 @@ class MirrorPublicationTests(unittest.TestCase):
         with self.assertRaises(ConnectorError):
             self.deliver()
         self.assertNotIn('cb-state-2-outdated', self.cloud.tags['100'])
-        body = self.cloud.pages['100']
-        self.cloud.pages['100'] = body | {'version': {'number': 3}}
-        with self.assertRaisesRegex(ObservationError, 'publication_labels_unconfirmed'):
+        page_id = self.cloud.mutations('UPDATE_PAGE')[0]['id']
+        page = self.cloud.pages[page_id]
+        body = managed_content(page)
+        assert body is not None
+        self.cloud.pages[page_id] = page | {'body': {'storage': storage(
+            (*body[:4], 'Source: unrelated fixture', *body[5:]))}}
+        with self.assertRaisesRegex(ObservationError, '^publication_labels_unconfirmed$'):
             self.deliver()
-        self.cloud.pages['100'] = body
+        self.assertFalse(Journal(self.home).suspended(self.generation))
+        self.cloud.pages[page_id] = page | {'body': {'storage': storage((*body[:6], *body[7:]))}}
+        with self.assertRaisesRegex(ConnectionNeedsAttention, '^publication_author_unverified$'):
+            self.deliver()
+        self.assertTrue(Journal(self.home).suspended(self.generation))
+        self.cloud.pages[page_id] = page
+        self.generation = str(uuid4())
+        self._assert_pending_revision_hold(page_id, self.deliver, 'cb-state-2-outdated')
         self.assertEqual(self.deliver().page_id, '99')
         self.assertIn('cb-state-2-outdated', self.cloud.tags['100'])
         self.assertEqual(len(self.cloud.mutations('UPDATE_PAGE')), 1)
@@ -393,6 +408,8 @@ class MirrorPublicationTests(unittest.TestCase):
             self.deliver()
         unrelated = self.cloud.pages['100'] | {'id': '101', 'body': {'storage': storage(['Unmanaged fixture'])}}
         self.cloud.pages['101'] = unrelated
+        page_id = next(iter(self.cloud.pages))
+        self._assert_pending_revision_hold(page_id, self.deliver, 'cb-digest-' + brief_digest(BRIEF))
         receipt = self.deliver()
         self.assertEqual(receipt.page_id, '100')
         self.assertTrue(receipt.duplicate)
@@ -449,29 +466,47 @@ class MirrorPublicationTests(unittest.TestCase):
         self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
 
     def test_pending_withdrawal_repairs_only_matching_revision(self):
-        self.deliver()
+        page_id = self.deliver().page_id
+        retry = partial(self.deliver, 'remove', '', prior=BRIEF)
         self.cloud.fail_next.add('ADD_CONTENT_LABEL')
         with self.assertRaises(ConnectorError):
-            self.deliver('remove', '', prior=BRIEF)
-        page = self.cloud.pages['100']
-        self.cloud.pages['100'] = page | {'version': {'number': 3}}
-        with self.assertRaisesRegex(ObservationError, 'memory_binding_mismatch'):
-            self.deliver('remove', '', prior=BRIEF)
-        self.assertNotIn('cb-state-2-outdated', self.cloud.tags['100'])
-        self.cloud.pages['100'] = page
-        self.assertTrue(self.deliver('remove', '', prior=BRIEF).duplicate)
+            retry()
+        self._assert_pending_revision_hold(page_id, retry, 'cb-state-2-outdated')
+        self.assertTrue(retry().duplicate)
         self.assertEqual(len(self.cloud.mutations('UPDATE_PAGE')), 1)
-        self.assertIn('cb-state-2-outdated', self.cloud.tags['100'])
-        self.assertNotIn('cb-state-3-outdated', self.cloud.tags['100'])
+        self.assertIn('cb-state-2-outdated', self.cloud.tags[page_id])
+        self.assertNotIn('cb-state-3-outdated', self.cloud.tags[page_id])
+
+    def _assert_pending_revision_hold(self, page_id, retry, label):
+        page = self.cloud.pages[page_id]
+        labels = self.cloud.mutations('ADD_CONTENT_LABEL')
+        journal = Journal(self.home)
+        for number in (page['version']['number'] + 1, None):
+            with self.subTest(number=number):
+                self.cloud.pages[page_id] = page | {'version': {'number': number}}
+                with self.assertRaisesRegex(ConnectionNeedsAttention, '^publication_author_unverified$'):
+                    retry()
+                self.assertTrue(journal.suspended(self.generation))
+                self.assertNotIn(label, self.cloud.tags[page_id])
+                with self.assertRaisesRegex(ObservationError, '^auto_write_disabled_or_reconfigured$'):
+                    self.deliver(brief='The unrelated fixture uses a spare scheduler.')
+                self.assertEqual(self.cloud.mutations('ADD_CONTENT_LABEL'), labels)
+                self.generation = str(uuid4())  # Simulate a fresh CHECK/APPLY.
+        self.cloud.pages[page_id] = page
+        self.assertFalse(journal.suspended(self.generation))
 
     def test_replace_reconciles_same_page_after_failed_label_write(self):
-        self.deliver()
+        page_id = self.deliver().page_id
+        retry = partial(self.deliver, 'replace', REVISED, prior=BRIEF)
         self.cloud.fail_next.add('ADD_CONTENT_LABEL')
         with self.assertRaises(ConnectorError):
-            self.deliver('replace', REVISED, prior=BRIEF)
+            retry()
         with self.assertRaisesRegex(ObservationError, 'memory_binding_changed'):
             self.deliver('replace', 'A different synthetic replacement for this fact.', prior=BRIEF)
-        self.assertTrue(self.deliver('replace', REVISED, prior=BRIEF).duplicate)
+        label = 'cb-digest-' + brief_digest(REVISED)
+        self._assert_pending_revision_hold(page_id, retry, label)
+        self.assertTrue(retry().duplicate)
+        self.assertIn(label, self.cloud.tags[page_id])
         self.assertEqual(len(self.cloud.mutations('UPDATE_PAGE')), 1)
         self.assertIsNone(self.deliver())
         self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
@@ -514,6 +549,24 @@ class MirrorPublicationTests(unittest.TestCase):
         self.assertEqual(receipt.page_id, '100')
         self.assertIn(digest_label, self.cloud.tags['100'])
         self.assertEqual(self.cloud.mutations('UPDATE_PAGE'), [])
+
+    def test_existing_title_adoption_with_a_body_update_requires_revision_proof(self):
+        page_id = self.deliver().page_id
+        page = self.cloud.pages[page_id]
+        body = managed_content(page)
+        assert body is not None
+        page['body'] = {'storage': storage((*body[:2], 'Evidence state: confirmed', *body[3:]))}
+        label = 'cb-digest-' + brief_digest(BRIEF)
+        self.cloud.tags[page_id].difference_update({label, 'cb-state-1-assumed'})
+        self.cloud.tags[page_id].add('cb-state-1-confirmed')
+        self.home = self.new_home()
+        self.cloud.fail_next.add('ADD_CONTENT_LABEL')
+        with self.assertRaises(ConnectorError):
+            self.deliver()
+        self._assert_pending_revision_hold(page_id, self.deliver, label)
+        self.assertTrue(self.deliver().duplicate)
+        self.assertIn(label, self.cloud.tags[page_id])
+        self.assertEqual(len(self.cloud.mutations('UPDATE_PAGE')), 1)
 
     def test_ordinary_line_replacement_preserves_title_and_supersedes_previous_claim(self):
         scope = Scope.bind(self.home, self.cloud.config.target)

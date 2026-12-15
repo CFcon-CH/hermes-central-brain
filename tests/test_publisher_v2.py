@@ -105,7 +105,6 @@ class PublisherV2Tests(unittest.TestCase):
         self.publish()
         client = FakePublisherClient(self.dispatch, alias='example')
         publisher = Publisher(self.config, self.scope, client, reserve=lambda *_: True)
-        publisher.verify_author({}, 1)  # The pure publisher fixture does not attest authorship.
         prepared = publisher.prepare(self.scope, self.finding, 'a' * 64, time.monotonic() + 5)
         destination = Destination(client, self.config.target)
         expected = deepcopy(self.known)
