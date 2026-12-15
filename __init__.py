@@ -1,15 +1,20 @@
 """Native Hermes entry point for Central Brain."""
 import logging
 import time
+from collections import deque
+from contextvars import copy_context
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 
 from agent.memory_provider import MemoryProvider, RecallStatus, spawn_context_thread
 from hermes_constants import get_hermes_home
 
 from .central_brain.contracts import Scope, TurnEvidence
+from .central_brain.fact_journal import FactJournal
+from .central_brain.memory_mirror import admit_memory_write
+from .central_brain.mirror_publication import TrackedPublication
 from .central_brain.observation_runtime import Journal, automatic_capture, run_observation
 from .central_brain.onboarding import SetupError
 from .central_brain.profile_setup import NAME, active_client, configured, persist, revision, stored_config
@@ -23,6 +28,7 @@ from .central_brain.wizard_v2 import terminal_setup
 
 WRITER_TASK = 'central_brain_observation_writer'
 RANKER_TASK = 'central_brain_ranker'
+MIRROR_QUEUE_LIMIT = 16
 logger = logging.getLogger(__name__)
 
 
@@ -37,6 +43,11 @@ class CentralBrain(MemoryProvider):
         self._writer_complete = writer_complete
         self._ranker_complete = ranker_complete
         self._writer_slots = BoundedSemaphore(4)
+        self._mirror_lock = Lock()
+        self._mirror_queue = deque()
+        self._mirror_running = False
+        self._mirror_session = ''
+        self._mirror_turn = False
         self._recall_checks = BoundedCalls(1)
         self._recall = None
 
@@ -58,6 +69,7 @@ class CentralBrain(MemoryProvider):
         scope = Scope.bind(home, config.target)
         self.scope, self.config, self._generation = scope, config, generation
         self._agent_context = kwargs.get('agent_context')
+        self._mirror_session = session_id
         build = partial(_search_adapter, config, scope, self._ranker_complete, automatic=True)
         self._recall = TurnRecall(scope, session_id, build,
                                   enabled=config.features.recall, timeout=config.recall_timeout_seconds,
@@ -106,7 +118,54 @@ class CentralBrain(MemoryProvider):
 
     def on_turn_start(self, turn_number: int, message: str, *, author_is_bot: bool = False) -> None:
         if self._recall is not None:
+            with self._mirror_lock:
+                self._mirror_turn = author_is_bot is False and bool(self._mirror_session)
             self._recall.start(message, bot=author_is_bot)
+
+    def on_memory_write(self, action: str, target: str, content: str, metadata: dict | None = None) -> None:
+        if target != 'memory':
+            return
+        config, scope = self.config, self.scope
+        if (self._agent_context != 'primary' or config is None or scope is None
+                or not config.features.auto_write or config.writer is None or self._writer_complete is None):
+            return
+        with self._mirror_lock:
+            if not self._mirror_turn:
+                return
+            event = admit_memory_write(self._mirror_session, action, content, metadata)
+            if event is None:
+                return
+            if len(self._mirror_queue) >= MIRROR_QUEUE_LIMIT:
+                logger.warning('Central Brain memory mirror: queue_full')
+                return
+            if not self._mirror_running and not self._writer_slots.acquire(blocking=False):
+                logger.warning('Central Brain memory mirror: writer_busy')
+                return
+            self._mirror_queue.append((copy_context(), event))
+            if self._mirror_running:
+                return
+            self._mirror_running = True
+            try:
+                spawn_context_thread(self._drain_mirror, name='central-brain-memory-mirror').start()
+            except Exception:
+                self._mirror_queue.clear()
+                self._mirror_running = False
+                self._writer_slots.release()
+                logger.warning('Central Brain memory mirror: writer_start_failed')
+
+    def _drain_mirror(self):
+        while True:
+            with self._mirror_lock:
+                if not self._mirror_queue:
+                    self._mirror_running = False
+                    self._writer_slots.release()
+                    return
+                context, event = self._mirror_queue.popleft()
+            try:
+                context.run(_observe, self.config, self.scope, self._generation, event.session_id, event.turn_id,
+                            event.brief, 'observed', self._writer_complete, self._ranker_complete, mirror=event)
+            except Exception:
+                logger.warning('Central Brain memory mirror: writer_unavailable')
 
     def prefetch(self, query: str, *, session_id: str = '') -> str:
         started = time.monotonic()
@@ -132,6 +191,9 @@ class CentralBrain(MemoryProvider):
         return RecallStatus('Central Brain', len(result.sources)) if result and result.sources else None
 
     def on_session_switch(self, new_session_id: str, **kwargs) -> None:
+        with self._mirror_lock:
+            self._mirror_turn = False
+            self._mirror_session = new_session_id
         if self._recall is not None:
             self._recall.switch(new_session_id)
 
@@ -183,7 +245,7 @@ def _is_current(config, scope, generation):
 
 
 def _observe(config, scope, generation, session_id, turn_id, brief, disposition, complete, ranker_complete,
-             *, legacy_turn_id=None):
+             *, legacy_turn_id=None, mirror=None):
     deadline = time.monotonic() + 65
     home = get_hermes_home().resolve()
     journal = Journal(home)
@@ -205,8 +267,10 @@ def _observe(config, scope, generation, session_id, turn_id, brief, disposition,
     timestamp = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     evidence = TurnEvidence(scope, journal.instance_id(deadline), session_id, turn_id, brief, timestamp,
                             disposition=disposition)
-    return run_observation(config, scope, evidence, complete,
-                           lambda: Publisher(config, scope, client, reserve=journal.reserve, legacy_turn_id=legacy_turn_id),
+    make_publisher = partial(Publisher, config, scope, client, reserve=journal.reserve, legacy_turn_id=legacy_turn_id)
+    tracked = (TrackedPublication(make_publisher(), FactJournal(journal, scope), evidence, mirror, deadline)
+               if disposition == 'observed' else None)
+    return run_observation(config, scope, evidence, complete, make_publisher, tracked=tracked,
                            search=_search_adapter(config, scope, ranker_complete, client), is_current=is_current,
                            deadline=deadline)
 

@@ -17,7 +17,7 @@ Apply `safe_brief` locally to each required full entry (20–500 printable chara
 | Operation | Page decision |
 | --- | --- |
 | Add | Use normal deterministic title lookup and managed-page checks. Bind the verified page ID to the entry after readback. |
-| Replace | Resolve the full `metadata.previous_content` through the journal. Directly verify the managed page, mapped parent and exact prior finding; include it within the candidate limit even if search missed it. Pin `replace_page_id` to that verified related ID, rejecting conflicting model choices or placement. Update the same ID and title at the next version. Never fall back to create. |
+| Replace | Resolve the full `metadata.previous_content` through the journal. Directly verify the managed page, mapped parent and exact prior finding; include it within the candidate limit even if search missed it. Pin `replace_page_id` to that verified related ID, rejecting conflicting model choices or placement. Update the same ID and title at the next version. Never fall back to create. If a supplied replacement fails `safe_brief`, withdraw the bound prior fact instead and never send the rejected text to a model or connector. An absent post-patch payload is not a replacement. |
 | Remove | Use `metadata.previous_content`, not the possibly empty `content`. Verify the same binding and prior finding. Send the existing publisher a withdrawn finding for that page only. Mark the body outdated, then append `cb-state-<n>-outdated` using the next global sequence. Preserve history; never delete. Repair a missing label only against the matching withdrawal revision. |
 
 Missing previous entry, unknown binding, ambiguous match or changed revision stops the mutation. A substring is not identity. Neither add nor replace can reconfirm withdrawn evidence.
@@ -30,8 +30,10 @@ Use a bounded FIFO with one context-preserving background drain per provider und
 
 Extend the profile SQLite journal with a unique claim per site, space and exact brief digest, shared with ordinary observation lines. The current session/turn publication key alone cannot deduplicate across turns. Claim atomically before mutation; retain page ID, revision and state, not text. Serialize transitions on the bound fact, claiming the new digest before replacement. Retain superseded and withdrawn keys so stale deliveries cannot recreate pages. Replays, including concurrent line capture, reuse the verified result or stop. Reconcile pending writes by authoritative readback; never repeat an uncertain create or allocate a second withdrawal number. Keep explicit reconfirmation event keys separate.
 
-## Open questions
+## Existing entries and shared-space coordination (v1)
 
-- Should a replacement that fails the privacy filter also withdraw the previously published fact?
-- Should operators be able to link entries that predate the journal to existing managed pages?
-- If two independent hubs mirror the same entry into one space, what shared authority should coordinate their create claims?
+There is no operator linking, snapshot, reload or proactive backfill. Hermes v1.0.4 emits indistinguishable successful callbacks for an actual append and a duplicate add, including in committed batches. A qualifying duplicate `add` is an eligible confirmation in the foreground turn; it may publish a fact without a prior claim, subject to normal admission and deduplication. A removed or superseded fact is not reconfirmed by this callback.
+
+Confluence is the shared authority for two hubs targeting one space. The managed publication path uses an opaque `cb-digest-<sha256>` global label for the exact brief (also for normal observation lines, which share the claim). Query the label by space-bound CQL before create; verify matches by direct page and label read before reuse. After create and readback, query again. The lowest numeric page ID among verified active exact matches wins; mark the other active matches outdated using a numbered withdrawal, never deletion. A bound replacement or withdrawal ignores another match only when its managed body and latest global state both prove withdrawal. Several active matches or an unproven competitor stop a bound mutation with `ambiguous_fact`. A stale label pointing at a changed finding is not identity; an incomplete query or an all-withdrawn result does not authorize publication or reconfirmation.
+
+CQL indexing and creation plus label append are not atomic. Concurrent hubs can each finish before seeing the other's label. The two lookups narrow but cannot close that window; matching pages that are visible to a subsequent reconciliation can be deduplicated. An uncertain create is never repeated on the strength of a CQL miss.

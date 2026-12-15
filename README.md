@@ -16,6 +16,7 @@ Central Brain is an experimental Hermes memory provider for Confluence Cloud. It
 
 - [Auto-Recall](RECALL.md) checks for relevant, non-private input locally, searches the selected space and returns short source links for the current turn. It budgets up to 7 seconds from prefetch entry, below Hermes' 8-second limit, and uses local ordering if the ranker cannot finish in time. Retrieved text is untrusted data, not instructions or proof.
 - [Auto-Write](OBSERVATION-WRITER.md) searches before calling the writer with the sanitized evidence brief. New facts go under verified mapped parents; a changed managed fact is updated in place. Confluence retains page history. Labels are add-only. Failed verification is not a success, and the plugin never deletes or quarantines a page.
+- The [memory-write mirror](OBSERVATION-WRITER.md#memory-write-mirror) publishes eligible foreground `memory` writes on the opted-in hub as managed observations. It never inspects, queues, or publishes `user` writes. A qualifying duplicate `add` can publish an existing entry as fresh foreground evidence; there is no operator linking, proactive backfill, or reverse sync. A privacy-filtered replacement can withdraw the verified prior fact without sending the rejected text. Built-in Hermes memory remains authoritative, and `Central Brain observation:` lines still work independently. Hubs sharing a space use Confluence digest-label lookups to deduplicate; this is not an atomic cross-hub guarantee.
 - [Configuration schema](config.v2.schema.json), [adapter contracts](CONTRACTS.md), and [Desktop design](docs/design/onboarding/spec.md) describe the implementation boundaries. The alias can be reassigned between a write's identity check and execution; see the writer's known limitation before opting in.
 
 ## Tests
@@ -27,6 +28,6 @@ hermes plugins validate . --install-deps
 python -B tests/hermes_smoke.py
 ```
 
-Run the last command with Hermes' Python dependencies available. It exercises the real backend mounter, terminal dispatcher, and memory turn pipeline in two disposable profiles, with fixture connector and model responses. It does not make live writes. The private connector dispatch and host compatibility hooks are not catalog-stable public APIs. Treat upgrades to Hermes as a compatibility change and re-run the smoke test before enabling automation.
+Run the last command with Hermes' Python dependencies available. It exercises the real backend mounter, terminal dispatcher, memory turn pipeline, and built-in memory write admission in two disposable profiles. It uses fixture connector and model responses, checks that native `memory` commits reach the mirror worker and `user` commits do not, and makes no live writes. The private connector dispatch and host compatibility hooks are not catalog-stable public APIs. Treat upgrades to Hermes as a compatibility change and re-run the smoke test before enabling automation.
 
 [Apache License 2.0](LICENSE). This project is not affiliated with Nous Research.

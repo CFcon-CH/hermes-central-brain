@@ -19,6 +19,37 @@ hermes config set plugins.entries.central-brain.llm.allowed_models '["vendor/ran
 
 The plugin rejects a response reported from a different route. Hermes itself can fall back internally depending on the runtime/provider; response verification does not prevent an internal fallback from seeing the request. Do not enable automation when that behavior is unacceptable for the data.
 
+## Memory-write mirror
+
+Eligible built-in Hermes memory writes become managed observation pages in the bound space through `MemoryProvider.on_memory_write`. The hub's built-in memory remains authoritative; the mirror is not a copy of the memory file, and there is no operator linking, snapshot, reload, proactive backfill, reverse sync, or second connector. `sync_turn` and its `Central Brain observation:` line keep working independently, including the explicit lifecycle directives. See the [design](docs/design/memory-mirror.md) for the pinned Hermes contract.
+
+Admission constraints:
+
+- Anything except `target == "memory"` is rejected before text inspection. Writes targeting `user` are never queued, hashed, logged, or published.
+- Mirroring requires an initialized, bound provider with `auto_write` on and a writer route, and is enabled only on the hub profile by deployment; primary context alone does not identify a hub.
+- A mirrored write requires primary `agent_context`, a non-bot turn recorded at `on_turn_start`, and foreground provenance: `write_origin == "assistant_tool"`, `execution_context == "foreground"`, and a valid `session_id` matching the active session. Turn eligibility is cleared on session switch or shutdown; missing or conflicting signals, including background review, skip the write.
+- The mirror records relayed Hermes memory provenance, not a measured result or a Hermes reply, using the validated session and an opaque source UUID derived from origin, session, optional tool call ID, action, and entry fingerprints. Raw metadata, transcript, and `old_text` are never forwarded to a model.
+
+Full entries are checked locally with `safe_brief` (20–500 printable characters, privacy filter, no truncation) before any external I/O. For an accepted add or replacement, only the new `content` is sent to the writer as evidence. The bound space is searched first; an unavailable search is not an empty one. Writer output is validated the same way as for ordinary observations: exact quote, mapped nodes only, related IDs only from up to three verified candidates. Empty findings mean no write. The [connection guard](#connection-guard-and-known-race) applies to all mutations.
+
+Page decisions per operation:
+
+| Operation | Behavior |
+| --- | --- |
+| Add | Hermes v1.0.4 emits the same successful callback for a new append and a duplicate add, including in committed batches. A qualifying duplicate add counts as foreground confirmation and may publish a fact without a prior claim, subject to normal admission and deduplication. If no shared digest match exists, use deterministic title lookup and managed-page checks before create. Bind the verified ID after readback. |
+| Replace | Resolve the full `metadata.previous_content` through the journal, then directly verify the managed page, mapped parent, and exact prior finding; include it within the candidate limit even if search missed it. Pin `replace_page_id` to that verified related ID, rejecting conflicting model choices or placement, and update the same ID and title at the next version. Never fall back to create. If a supplied replacement fails `safe_brief`, withdraw only the verified prior fact without sending the rejected text to a model or connector. An absent replacement payload does not trigger withdrawal. |
+| Remove | Use `metadata.previous_content`, not the possibly empty `content`. Verify the same binding and prior finding, send the existing publisher a withdrawn finding for that page only, mark the body outdated, then append `cb-state-<n>-outdated` with the next global sequence. Preserve history; never delete. Repair a missing label only against the matching withdrawal revision. |
+
+A missing previous entry, unknown binding, ambiguous match, or changed revision stops the mutation. A substring is not identity. An add or replace cannot reconfirm a withdrawn or superseded fact.
+
+Ordering and replay: a bounded FIFO with one context-preserving background drain per provider runs under the existing writer semaphore. Enqueue never waits, and no database, model, or network work happens on the callback thread. Writer deadlines are respected, slots are released on failure, and only safe status codes are reported on overflow or failure. A missed notification cannot roll back Hermes. The profile SQLite journal holds a unique claim per site, space, and exact brief digest, shared with ordinary observation lines, claimed atomically before mutation; it retains page ID, revision, and state, not text, and keeps superseded and withdrawn keys so stale deliveries cannot recreate pages. Replays, including concurrent line capture, reuse the verified result or stop. Pending writes are reconciled by authoritative readback; an uncertain create is never repeated and a second withdrawal number is never allocated. Explicit reconfirmation event keys stay separate.
+
+### Two hubs sharing a space
+
+Confluence is the shared authority. Managed publications, including ordinary observation lines, use a global `cb-digest-<sha256>` label for the exact brief. Before creating, query for the label with space-bound CQL, then read back each matching page and its labels before reusing it. Query again after create and readback. The lowest numeric ID among verified active matches wins; other active matches receive a numbered withdrawal, never deletion. A bound replace or remove ignores another exact match only if both its body and latest global state prove it was withdrawn. Several active matches or an unproven match fail closed for a bound mutation. A stale label on a changed finding is not identity; an incomplete query blocks publication, and an all-withdrawn result is not a reason to reconfirm anything.
+
+Indexing and the create/label calls are not atomic. Both hubs can finish before either sees the other's label; later reconciliation can deduplicate matches once they are visible. A CQL miss never authorizes repeating an uncertain create.
+
 ## Publication
 
 - The publisher verifies the canonical site, current space ID and key, mapped parent's title path, and each related page. The mapped parent is not the homepage. It searches for a deterministic title before creating anything. Multiple or conflicting matches stop the write. The same managed fact is a duplicate, not another page.
