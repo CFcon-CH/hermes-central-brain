@@ -10,8 +10,31 @@ from unittest.mock import patch
 from central_brain.contracts import ConfigV2, ConnectorTarget, FeatureFlags, Finding, ModelTarget, Scope
 from central_brain.observation_writer import ObservationError
 from central_brain.publisher_v2 import MARKER, Publisher, managed_content
-from central_brain.transport import Binding, Confluence, ConnectionNeedsAttention
+from central_brain.setup_v2 import Destination
+from central_brain.transport import Binding, ConnectorError, Confluence, ConnectionNeedsAttention, LabelConflict
 from test_connector import SITE, reply, user
+
+
+class FakePublisherClient(Confluence):
+    """Mutation seam for managed-content algorithm tests only."""
+
+    def write(self, expected, operation, args):
+        if self.identity() != expected:
+            raise ConnectionNeedsAttention('connection_needs_attention')
+        raw = self.dispatch(operation, args | {'connector_alias': self.alias}, 'fixture')
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            raise ConnectorError('publication_unconfirmed') from None
+        response = data.get('response', {})
+        error = data.get('error', {})
+        if data.get('account', self.alias) != self.alias:
+            raise ConnectionNeedsAttention('connection_alias_mismatch')
+        if response.get('successful') is True:
+            return response['data']
+        if (response.get('statusCode') == 409 or error.get('code') in ('CONFLICT', 'LABEL_ALREADY_EXISTS')) and operation == 'ADD_CONTENT_LABEL':
+            raise LabelConflict('publication_label_conflict')
+        raise ConnectorError('publication_unconfirmed')
 
 
 class PublisherV2Tests(unittest.TestCase):
@@ -63,7 +86,7 @@ class PublisherV2Tests(unittest.TestCase):
         raise AssertionError(op)
 
     def publish(self, finding=None, *, reserve=lambda *_: True, scope=None, key='a' * 64):
-        publisher = Publisher(self.config, self.scope, Confluence(self.dispatch, alias='example'), reserve=reserve)
+        publisher = Publisher(self.config, self.scope, FakePublisherClient(self.dispatch, alias='example'), reserve=reserve)
         return publisher.publish(scope or self.scope, finding or self.finding, idempotency_key=key,
                                  deadline=time.monotonic() + 60)
 
@@ -77,6 +100,20 @@ class PublisherV2Tests(unittest.TestCase):
         self.assertEqual(create['spaceId'], '1')
         self.assertTrue(self.publish().duplicate)
         self.assertEqual([name for name, _ in self.calls].count('CREATE_PAGE'), 1)
+
+    def test_duplicate_does_not_claim_authorship_or_accept_a_changed_revision(self):
+        self.publish()
+        client = FakePublisherClient(self.dispatch, alias='example')
+        publisher = Publisher(self.config, self.scope, client, reserve=lambda *_: True)
+        publisher.verify_author({}, 1)  # The pure publisher fixture does not attest authorship.
+        prepared = publisher.prepare(self.scope, self.finding, 'a' * 64, time.monotonic() + 5)
+        destination = Destination(client, self.config.target)
+        expected = deepcopy(self.known)
+        assert expected is not None
+        drift = expected | {'version': {'number': 2}}
+        with (patch.object(destination, 'page', side_effect=[expected, drift]),
+              self.assertRaisesRegex(ObservationError, '^publication_readback_mismatch$')):
+            prepared.commit(destination, '12', expected=expected)
 
     def test_replacement_updates_managed_page_in_place_with_next_version(self):
         from dataclasses import replace

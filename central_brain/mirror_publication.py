@@ -132,6 +132,7 @@ class TrackedPublication:
                     continue
                 if not self._matches_pending(body, turn, number + 1, page_version(page)):
                     raise ObservationError('publication_labels_unconfirmed')
+                self.publisher.verify_author(page, page_version(page))
                 self._repair(page_id, matches[page_id], publication, number + 1)
             elif self._active(body, labels):
                 publication.commit(self.destination, page_id, expected=page, duplicate_cleanup=True,
@@ -181,6 +182,8 @@ class TrackedPublication:
         if (not self._matches_pending(body, claim.event, claim.sequence, claim.version)
                 or (body[2] == 'Evidence state: outdated') != outdated):
             raise ObservationError('publication_reconciliation_required')
+        if claim.page_id is None or claim.state != 'creating':
+            self.publisher.verify_author(entry[0], claim.version, created=claim.state == 'creating')
         finding = self._finding(node, outdated=outdated, page_id=page_id, turn=claim.event)
         publication = self.publisher.prepare(self.evidence.scope, finding, key, self.deadline)
         self._repair(page_id, entry, publication, claim.sequence)

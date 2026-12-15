@@ -11,6 +11,7 @@ from .publisher_v2 import MARKER, OUTDATED, global_labels, latest_state, managed
 from .search import BoundedCalls, BoundSearch, SearchFailure, finish, remaining
 from .search_model import ModelSearch, snippet, text_filter, words
 from .setup_v2 import Destination, label_pairs
+from .service_transport import client_budget
 from .transport import ConnectionNeedsAttention
 
 POOL_LIMIT = 6
@@ -73,8 +74,9 @@ class RecallReads:
         # One label request per candidate; do not trust a partial label history.
         if 'cursor' in args:
             raise TimeoutError
-        return self.calls.call(min(self.deadline, monotonic() + RECALL_READ_SECONDS),
-                               self.client.read, operation, args, site=site)
+        deadline = min(self.deadline, monotonic() + RECALL_READ_SECONDS)
+        with client_budget(self.client, deadline):
+            return self.calls.call(deadline, self.client.read, operation, args, site=site)
 
 
 def _lexical(query, candidates):
@@ -102,12 +104,13 @@ class ConnectorSearch(BoundSearch):
         read_deadline = min(rank_deadline, monotonic() + RECALL_CANDIDATE_SECONDS) if self.automatic else deadline
         client = RecallReads(self.client, self._reads, read_deadline) if self.automatic else self.client
         try:
-            destination = Destination(client, self._target)
-            remaining(read_deadline)
-            pool_limit = RECALL_POOL_LIMIT if self.automatic else POOL_LIMIT
-            expand = RECALL_EXPAND if self.automatic else EXPAND
-            rows, more = destination.search(condition, limit=pool_limit, expand=expand)
-            candidates, skipped = self._candidates(destination, rows, read_deadline)
+            with client_budget(self.client, read_deadline):
+                destination = Destination(client, self._target)
+                remaining(read_deadline)
+                pool_limit = RECALL_POOL_LIMIT if self.automatic else POOL_LIMIT
+                expand = RECALL_EXPAND if self.automatic else EXPAND
+                rows, more = destination.search(condition, limit=pool_limit, expand=expand)
+                candidates, skipped = self._candidates(destination, rows, read_deadline)
         except ConnectionNeedsAttention:
             raise SearchFailure('connection_needs_attention') from None
         except TimeoutError:

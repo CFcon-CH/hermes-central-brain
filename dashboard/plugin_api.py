@@ -1,6 +1,7 @@
 """Authenticated, profile-aware backend for the Central Brain Settings page."""
 
 from importlib import import_module
+import json
 from pathlib import Path
 import sys
 from threading import Lock
@@ -65,14 +66,18 @@ def _validate_uuid(token):
     return token
 
 
-def _draft(token, owner):
+def _draft(token, owner, *, reconcile=False):
     key = _key(_validate_uuid(token), owner)
+    try:
+        revision = None if reconcile else profile.revision()
+    except OSError:
+        raise ValueError('connection_profile_io_error') from None
     with _lock:
         row = _drafts.get(key)
-        if row is None or row[2] <= monotonic():
+        if row is None or row[2] <= monotonic() or (not reconcile and row[3] != revision):
             _drafts.pop(key, None)
             raise ValueError
-        _drafts[key] = (row[0], row[1], monotonic() + 3600)
+        _drafts[key] = (row[0], row[1], monotonic() + 3600, row[3])
         return key, row[0], row[1]
 
 
@@ -93,15 +98,28 @@ def _writing_paused():
 
 @router.get('/status')
 def status(owner: Owner):
-    return _status(owner)
+    try:
+        choices = list(profile.service_accounts())
+    except transport.ConnectorError as error:
+        return _status_failure(str(error), _writing_paused())
+    saved, _ = profile.setup_defaults()
+    return {'connection': 'service_selection', 'identities': choices, 'nodes': contracts.NODES,
+            'site_input': '' if saved is None else saved.target.site, 'writing_paused': _writing_paused(),
+            'reason': 'service_account_required' if saved is not None and saved.features.auto_write
+            and not saved.write_enabled else None}
 
 
 @router.post('/status')
 def select_account(payload: dict, owner: Owner):
-    alias = payload.get('alias')
-    if not isinstance(alias, str) or not alias.strip():
-        return _status_failure(profile.ALIAS_NOT_ACTIVE, _writing_paused())
-    return _status(owner, alias.strip())
+    mode = payload.get('transport')
+    if mode == 'connector' and payload.keys() <= {'transport', 'alias'}:
+        alias = payload.get('alias')
+        if 'alias' in payload and (not isinstance(alias, str) or not alias.strip()):
+            return _status_failure(profile.ALIAS_NOT_ACTIVE, _writing_paused())
+        return _status(owner, legacy=True, alias=alias.strip() if alias else None)
+    if mode == 'service_account' and payload.keys() == {'transport', 'identity', 'site'}:
+        return _status(owner, identity=payload['identity'], site=payload['site'])
+    return _status_failure('invalid_connection_transport', _writing_paused())
 
 
 def _status_failure(reason, paused):
@@ -111,11 +129,11 @@ def _status_failure(reason, paused):
     return {'connection': state, 'reason': reason, 'nodes': contracts.NODES, 'writing_paused': paused}
 
 
-def _status(owner, alias=None):
+def _status(owner, **selection):
     paused = _writing_paused()
     try:
         revision = profile.revision()
-        client = profile.active_client(alias)
+        client = profile.profile_client(**selection)
         binding = client.identity()
     except transport.ConnectorError as error:
         return _status_failure(str(error), paused)
@@ -125,9 +143,12 @@ def _status(owner, alias=None):
     with _lock:
         if len(_drafts) >= 128:
             _drafts.pop(next(iter(_drafts)))
-        _drafts[_key(token, owner)] = (client, binding, monotonic() + 3600)
+        _drafts[_key(token, owner)] = (client, binding, monotonic() + 3600, revision)
+    saved, defaults = profile.setup_defaults()
+    if saved is None or saved.target.site != binding.site:
+        defaults = {}
     return {'connection': 'connected', 'draft': token, 'revision': revision,
-            'nodes': contracts.NODES, 'writing_paused': paused}
+            'nodes': contracts.NODES, 'writing_paused': paused, 'transport': binding.transport, 'defaults': defaults}
 
 
 @router.get('/spaces')
@@ -144,7 +165,8 @@ def spaces(draft: str, owner: Owner):
 @router.post('/validate')
 def validate(payload: dict, owner: Owner):
     try:
-        _, _, binding = _draft(payload.get('draft'), owner)
+        key, _, binding = _draft(payload.get('draft'), owner)
+        service.discard(*key)
         values = contracts.obj(payload.get('values'))
         if payload.get('stage') == 'Recall model':
             setup.model_targets(values, models.FeatureFlags(values.get('recall'), values.get('auto_write')))
@@ -166,8 +188,8 @@ def verify(payload: dict, owner: Owner):
         summary = config.to_dict()
         del summary['target']['binding']
         return {'ok': True, 'verification': checked.id, 'summary': summary, 'stages': progress}
-    except transport.ConnectionNeedsAttention:
-        failure = _error('connection', 'Connection needs attention. Refresh and check again.')
+    except transport.ConnectionNeedsAttention as error:
+        failure = _error('connection', 'Connection needs attention. Refresh and check again.') | {'reason': str(error)}
     except (OSError, ValueError):
         stage = next((name for name, outcome in progress.items() if outcome == 'failed'), None)
         if stage is None:
@@ -184,13 +206,15 @@ def apply(payload: dict, owner: Owner):
         verification = _validate_uuid(payload.get('verification'))
     except ValueError:
         return {'result': 'rejected'}
-    return {'result': service.apply(*key, verification, operation, payload.get('consent'))}
+    values = json.dumps(payload.get('values'), sort_keys=True)
+    return {'result': service.apply(*key, verification, operation, payload.get('consent'),
+                                   matches=lambda checked: json.dumps(checked, sort_keys=True) == values)}
 
 
 @router.get('/result')
 def result(draft: str, operation: str, owner: Owner):
     try:
-        key, _, _ = _draft(draft, owner)
+        key, _, _ = _draft(draft, owner, reconcile=True)
         return {'result': service.result(*key, _validate_uuid(operation))}
     except ValueError:
         return {'result': 'unknown'}

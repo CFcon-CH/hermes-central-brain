@@ -32,6 +32,9 @@ test('switches and destination clear only incompatible inputs', () => {
   assert.deepEqual(draft.writer, { provider: '', model: '' });
   assert.deepEqual(draft.nodes, {});
   assert.ok(!steps(draft).includes('Nodes'));
+  const migration = { ...emptyDraft(), nodes: { Operations: '42' }, writer: { provider: 'one', model: 'two' } };
+  assert.deepEqual(change(migration, 'recall', true).nodes, migration.nodes);
+  assert.deepEqual(change(migration, 'recall', true).writer, migration.writer);
 });
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -146,6 +149,7 @@ test('Check and Review do not save; Apply uses the checked write-enabled draft',
   const apply = ui.calls.at(-1);
   assert.deepEqual({ ...apply.options.body, operation: 'opaque' }, {
     draft: 'draft-1', verification: 'verified', operation: 'opaque', consent: true,
+    values: ui.calls.find(({ route }) => route === 'check').options.body.values,
   });
   await ui.click('Done');
   assert.equal(globalThis.navigation, '/settings');
@@ -196,14 +200,15 @@ test('connection recovery and space retry do not select an arbitrary space', asy
 test('an ambiguous connection shows an anonymous reason and accepts an explicit alias', async () => {
   const ui = fixture({ status: (body) => {
     if (!body) return { connection: 'selection_required', reason: 'ALIAS_REQUIRED' };
-    assert.deepEqual(body, { alias: 'other-fixture' });
+    if (!body.alias) return { connection: 'selection_required', reason: 'ALIAS_REQUIRED' };
+    assert.deepEqual(body, { transport: 'connector', alias: 'other-fixture' });
     return status;
   } });
   ui.draw();
   await flush();
   ui.text('Choose a Confluence account');
   ui.text('Reason: ALIAS_REQUIRED');
-  ui.text('In the terminal, connect with hermes connectors connect confluence --alias <name> and check with hermes connectors accounts confluence. Then refresh here.');
+  ui.text('Provision the service account and expected identity in this profile before connecting. Legacy connectors are read-only.');
   assert.equal(ui.button('Continue').disabled, true);
   ui.input('Confluence account alias', ' other-fixture ');
   await ui.click('Use alias');
@@ -211,6 +216,44 @@ test('an ambiguous connection shows an anonymous reason and accepts an explicit 
   assert.doesNotMatch(ui.calls.at(-1).path, /other-fixture/);
   await ui.click('Continue');
   assert.equal(ui.calls.at(-1).route, 'spaces');
+});
+
+test('service setup needs explicit identity and site and reuses compatible draft fields', async () => {
+  const ui = fixture({ status: (body) => {
+    if (!body) return { connection: 'service_selection', identities: ['codex'], site_input: '' };
+    assert.deepEqual(body, { transport: 'service_account', identity: 'codex', site: 'https://fixture.atlassian.net' });
+    return { ...status, transport: 'service_account', defaults: { space_id: space.id, space_key: space.key } };
+  }, check: () => ({ ok: true, verification: 'fixture', stages: { nodes: 'skipped' } }) });
+  ui.draw();
+  await flush();
+  assert.equal(ui.button('Use service account').disabled, true);
+  ui.find((el) => el.type === 'select').onChange({ target: { value: 'codex' } });
+  assert.equal(ui.button('Use service account').disabled, true);
+  ui.input('Canonical Confluence site', 'https://fixture.atlassian.net');
+  await ui.click('Use service account');
+  for (let index = 0; index < 4; index++) await ui.click('Continue');
+  await ui.click('Check');
+  ui.text('nodes: skipped');
+});
+
+test('explicit legacy selection hides Auto-Write and reports anonymous CHECK reasons', async () => {
+  const ui = fixture({ status: (body) => {
+    if (!body) return { connection: 'service_selection', identities: [], site_input: '' };
+    assert.deepEqual(body, { transport: 'connector' });
+    return { ...status, transport: 'connector', defaults: { space_id: 'not-accessible', space_key: 'OTHER' } };
+  }, check: () => ({ ok: false, stage: 'connection', reason: 'read_unavailable', message: 'Retry', stages: {} }) });
+  ui.draw();
+  await flush();
+  await ui.click('Use legacy connector (read-only)');
+  await ui.click('Continue');
+  assert.equal(ui.button('Continue').disabled, true);
+  ui.find((el) => el.props.type === 'radio').onChange();
+  await ui.click('Continue');
+  assert.deepEqual(ui.draw().filter((el) => el.type === 'switch').map((el) => el.props['aria-label']), ['Auto-Recall']);
+  await ui.click('Continue');
+  await ui.click('Continue');
+  await ui.click('Check');
+  ui.text('Retry (read_unavailable)');
 });
 
 test('invalid model stays on its step and a changed connection clears the draft', async () => {

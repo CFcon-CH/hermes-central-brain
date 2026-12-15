@@ -19,8 +19,7 @@ class ConnectorTests(unittest.TestCase):
         self.calls = []
         self.responses = iter(())
         self.binding = transport.Binding('example', 'account-1', SITE)
-        self.stopped = []
-        self.client = transport.Confluence(self.dispatch, alias='example', suspend=lambda: self.stopped.append(True))
+        self.client = transport.Confluence(self.dispatch, alias='example')
 
     def dispatch(self, name, args, request_id):
         self.calls.append((name.removeprefix('connectors__confluence__'), args, request_id))
@@ -31,28 +30,11 @@ class ConnectorTests(unittest.TestCase):
         self.assertEqual(self.client.identity(), self.binding)
         self.assertEqual(self.calls[0][:2], ('GET_CURRENT_USER', {'connector_alias': 'example'}))
 
-    def test_every_mutation_is_preceded_by_who_am_i(self):
-        self.responses = iter([user(), reply({'id': '1'})] * 3)
+    def test_every_mutation_is_refused_without_dispatch(self):
         for name in ('CREATE_PAGE', 'UPDATE_PAGE', 'ADD_CONTENT_LABEL'):
-            self.assertEqual(self.client.write(self.binding, name, {'title': 'example'}), {'id': '1'})
-        self.assertEqual([call[0] for call in self.calls], [
-            'GET_CURRENT_USER', 'CREATE_PAGE', 'GET_CURRENT_USER', 'UPDATE_PAGE',
-            'GET_CURRENT_USER', 'ADD_CONTENT_LABEL',
-        ])
-        self.assertEqual(len({call[2] for call in self.calls}), 6)
-        self.assertEqual(self.stopped, [])
-
-    def test_mismatch_or_failed_identity_latches_write_suspension(self):
-        for bad in (user('account-2'), user(site='https://other.atlassian.net'),
-                    json.dumps({'error': {'code': 'ALIAS_UNKNOWN'}}), 'unparseable'):
-            with self.subTest(bad=bad):
-                self.setUp()
-                self.responses = iter([bad, user()])
-                for _ in range(2):
-                    with self.assertRaises(transport.ConnectionNeedsAttention):
-                        self.client.write(self.binding, 'CREATE_PAGE', {})
-                self.assertEqual(self.stopped, [True])
-                self.assertEqual([call[0] for call in self.calls], ['GET_CURRENT_USER'])
+            with self.assertRaisesRegex(transport.ConnectionNeedsAttention, 'service_account_required'):
+                self.client.write(self.binding, name, {})
+        self.assertEqual(self.calls, [])
 
     def test_reads_reject_response_from_a_different_site(self):
         self.responses = iter([reply({'_links': {'base': 'https://other.atlassian.net/wiki'}})])
@@ -74,6 +56,8 @@ class ConnectorTests(unittest.TestCase):
         ):
             with self.subTest(code=code), self.assertRaisesRegex(transport.ConnectionNeedsAttention, code):
                 transport.Binding(*fields)
+        with self.assertRaisesRegex(transport.ConnectionNeedsAttention, '^service_account_unprovisioned$'):
+            transport.ServiceBinding('unknown', 'fixture', SITE, 'fixture-cloud')
 
     def test_malformed_and_unsuccessful_envelopes_are_not_reads(self):
         for raw, code in (
@@ -97,26 +81,12 @@ class ConnectorTests(unittest.TestCase):
     def test_operation_and_selector_allowlist_precedes_transport(self):
         with self.assertRaisesRegex(transport.ConnectorError, 'unknown_connector_read'):
             self.client.read('CREATE_PAGE', {})
-        with self.assertRaisesRegex(transport.ConnectorError, 'unknown_connector_write'):
+        with self.assertRaisesRegex(transport.ConnectorError, 'service_account_required'):
             self.client.write(self.binding, 'GET_SPACES', {})
         with self.assertRaisesRegex(transport.ConnectorError, 'connector_alias_override'):
             self.client.read('GET_SPACES', {'connector_alias': 'other'})
         self.assertEqual(self.calls, [])
 
-    def test_reconfiguration_between_identity_and_write_stops_dispatch(self):
-        self.responses = iter([user()])
-        self.client.is_current = lambda: False
-        with self.assertRaisesRegex(transport.ConnectorError, 'auto_write_disabled_or_reconfigured'):
-            self.client.write(self.binding, 'CREATE_PAGE', {})
-        self.assertEqual([op for op, *_ in self.calls], ['GET_CURRENT_USER'])
-
-    def test_alias_change_reported_by_write_latches_hold_without_callback(self):
-        client = transport.Confluence(self.dispatch, is_current=lambda: True)
-        self.responses = iter([user(), '{"error":{"code":"CONNECTION_EXPIRED"}}'])
-        with self.assertRaisesRegex(transport.ConnectionNeedsAttention, 'connection_needs_attention'):
-            client.write(transport.Binding(None, 'account-1', SITE), 'UPDATE_PAGE', {})
-        self.assertTrue(client.suspended)
-        self.assertEqual([params for _, params, _ in self.calls], [{}, {}])
 
     def test_default_dispatch_delegates_to_hermes_off_turn(self):
         import sys

@@ -1,7 +1,7 @@
 from copy import deepcopy
 import unittest
 
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from central_brain.onboarding import SetupError
 from central_brain.transport import Confluence, ConnectionNeedsAttention
@@ -45,6 +45,17 @@ class SetupApplyTests(unittest.TestCase):
         self.assertEqual(service.apply('profile-a', 'caller-a', checked.id, 'operation', True), 'saved')
         self.assertEqual(self.saved, ['operation'])
         self.assertEqual(service.result('profile-a', 'caller-a', 'operation'), 'saved')
+        self.revision = 'reprovisioned'
+        self.assertEqual(service.result('profile-a', 'caller-a', 'operation'), 'unknown')
+        service.revision = Mock(side_effect=OSError)
+        self.assertEqual(service.result('profile-a', 'caller-a', 'operation'), 'unknown')
+
+    def test_config_readback_error_after_persist_does_not_report_saved(self):
+        service = self.service()
+        checked = service.verify('profile', 'caller', self.client, self.client.identity(), self.draft, 'original')
+        service.revision = Mock(side_effect=['original', OSError])
+        self.assertEqual(service.apply('profile', 'caller', checked.id, 'operation', True), 'unknown')
+        self.assertEqual(self.saved, ['operation'])
 
     def test_verification_does_not_cross_caller_or_profile(self):
         service = self.service()

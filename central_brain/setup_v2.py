@@ -4,7 +4,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from .contracts import ConfigV2, ConnectorTarget, FeatureFlags, ModelTarget
 from .onboarding import NODES, SetupError, cql_string, node_map, numeric_id, obj, records
-from .transport import ConnectionNeedsAttention
+from .service_transport import ServiceConfluence
+from .transport import ConnectionNeedsAttention, ServiceBinding, validate_account
 
 
 def _text(value):
@@ -31,6 +32,8 @@ def draft_config(binding, draft):
     if not fields <= draft.keys() <= fields | {'ranker', 'writer', 'nodes'}:
         raise SetupError('Incomplete or invalid setup draft')
     flags = FeatureFlags(draft['recall'], draft['auto_write'])
+    if flags.auto_write and not isinstance(binding, ServiceBinding):
+        raise ConnectionNeedsAttention('service_account_required')
     raw_nodes = obj(draft.get('nodes', {})) if flags.auto_write else {}
     if set(raw_nodes) - set(NODES) or any(not isinstance(value, str) for value in raw_nodes.values()):
         raise SetupError('Invalid space node mapping')
@@ -127,10 +130,11 @@ class Destination:
                 raise SetupError('Unexpected historical page version')
         return page
 
-    def node(self, name, page_id):
+    def node(self, name, page_id, *, verify_author=False):
         seen = {numeric_id(self.space.get('homepageId'))}
         page = None
         for component in reversed(name.split('/')):
+            first = page is None
             if page is not None:
                 page_id = numeric_id(page.get('parentId'))
             if page_id in seen:
@@ -139,6 +143,12 @@ class Destination:
             page = self.page(page_id)
             if _text(page.get('title')).casefold() != component.casefold():
                 raise SetupError('Space node title does not match its node name')
+            if first and verify_author:
+                try:
+                    validate_account(page.get('authorId'))
+                    validate_account(obj(page.get('version')).get('authorId'))
+                except ValueError:
+                    raise ConnectionNeedsAttention('service_account_author_unverifiable') from None
 
     def search(self, condition='', *, limit=25, start=0, expand='content.space'):
         cql = f'type = page AND space = {cql_string(self.target.space_key)}' + condition
@@ -172,15 +182,19 @@ def check(client, draft, expected=None, progress=lambda stage, state: None):
         raise ConnectionNeedsAttention('connection_binding_mismatch')
     progress('connection', 'passed')
     config = draft_config(binding, draft)
+    if isinstance(client, ServiceConfluence):
+        client.check_scopes(config.features.auto_write)
     destination = Destination(client, config.target)
     progress('space', 'passed')
     destination.search(limit=1)
     progress('search', 'passed')
     for name, page_id in config.target.nodes.items():
         try:
-            destination.node(name, page_id)
+            destination.node(name, page_id, verify_author=isinstance(binding, ServiceBinding))
         except ValueError:
             progress(name, 'failed')
             raise
         progress(name, 'passed')
+    if not config.target.nodes and isinstance(binding, ServiceBinding):
+        progress('nodes', 'skipped')
     return config

@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Central Brain checked profile configuration v3",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "target", "features"],
+  "properties": {
+    "schema_version": {"const": 3},
+    "target": {
+      "type": "object", "additionalProperties": false,
+      "required": ["binding", "space_id", "space_key"],
+      "properties": {
+        "binding": {
+          "type": "object", "required": ["transport", "site", "account_id"],
+          "properties": {
+            "transport": {"enum": ["service_account", "connector"]},
+            "site": {"type": "string", "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.atlassian\\.net$"},
+            "account_id": {"type": "string", "pattern": "^[A-Za-z0-9:_-]{1,256}$"}
+          },
+          "oneOf": [
+            {"required": ["identity", "cloud_id"], "properties": {
+              "transport": {"const": "service_account"},
+              "identity": {"enum": ["codex", "claude", "localai"]},
+              "cloud_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"}
+            }},
+            {"properties": {
+              "transport": {"const": "connector"},
+              "alias": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"}
+            }}
+          ],
+          "unevaluatedProperties": false
+        },
+        "space_id": {"$ref": "config.v2.schema.json#/$defs/id"},
+        "space_key": {"type": "string", "pattern": "^~?[A-Za-z0-9_-]{1,128}$"},
+        "nodes": {"$ref": "config.v2.schema.json#/properties/target/properties/nodes"}
+      }
+    },
+    "features": {"$ref": "config.v2.schema.json#/properties/features"},
+    "recall_timeout_seconds": {"$ref": "config.v2.schema.json#/properties/recall_timeout_seconds"},
+    "ranker": {"$ref": "config.v2.schema.json#/$defs/model"},
+    "writer": {"$ref": "config.v2.schema.json#/$defs/model"}
+  },
+  "allOf": [
+    {"$ref": "config.v2.schema.json#/allOf/0"},
+    {"$ref": "config.v2.schema.json#/allOf/1"},
+    {"if": {"properties": {"features": {"properties": {"auto_write": {"const": true}}}}},
+     "then": {"properties": {"target": {"properties": {"binding": {"properties": {"transport": {"const": "service_account"}}}}}}}}
+  ]
+}

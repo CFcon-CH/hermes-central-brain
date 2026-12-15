@@ -1,5 +1,7 @@
 """Native Hermes setup, recall, writer, memory mirror, and API in two disposable homes."""
 from ipaddress import ip_address
+import csv
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -9,11 +11,16 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from contextlib import redirect_stdout
+from io import StringIO
+from threading import Event, Thread
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 from uuid import uuid4
+from urllib.request import OpenerDirector, Request
+
+from service_fixture import service_fixture
 
 PACKAGE = Path(__file__).resolve().parents[1]
 SESSION = 'colliding-session-id'
@@ -21,6 +28,9 @@ QUERY = 'Work brief: Investigate gateway migration'
 BRIEF = 'The parser accepts an empty list without a fallback.'
 ALIAS = 'fixture-alias'
 _CONNECT = socket.socket.connect
+_OPEN = OpenerDirector.open
+SCOPES = ('read:content-details:confluence', 'read:space:confluence', 'read:page:confluence',
+          'write:page:confluence', 'read:label:confluence', 'write:label:confluence')
 
 
 def loopback_connect(sock, address):
@@ -28,6 +38,46 @@ def loopback_connect(sock, address):
     if not isinstance(address, tuple) or not ip_address(address[0]).is_loopback:
         raise AssertionError('No external network in smoke')
     return _CONNECT(sock, address)
+
+
+class FixtureHttpError(Exception):
+    pass
+
+
+def oauth_fixture(fixture):
+    wire = service_fixture(fixture.dispatch, SCOPES, FixtureHttpError, alias=ALIAS, account='fixture-account')
+    grants = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def respond(self):
+            hostname, _, path = self.path[1:].partition('/')
+            body = self.rfile.read(int(self.headers.get('Content-Length', 0))) or None
+            if hostname == 'auth.atlassian.com':
+                grants.append(True)
+            data = wire(self.command, f'https://{hostname}/{path}', headers=self.headers, body=body, deadline=None)
+            raw = json.dumps(data).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        do_GET = do_POST = respond
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def open_local(opener, request, *args, **kwargs):
+        if isinstance(request, Request) and request.host in ('auth.atlassian.com', 'api.atlassian.com', fixture.site[8:]):
+            request = Request(f'http://127.0.0.1:{server.server_port}/{request.host}{request.selector}',
+                              data=request.data, headers=dict(request.header_items()), method=request.get_method())
+        return _OPEN(opener, request, *args, **kwargs)
+
+    return server, thread, open_local, grants
 
 
 class Fixture:
@@ -94,14 +144,16 @@ def desktop(home, fixture):
     prefix = '/api/plugins/central-brain/setup'
     with TestClient(app) as client:
         assert client.get(prefix + '/status').status_code == 401
-        selection = {'alias': ALIAS}
+        selection = {'transport': 'connector', 'alias': ALIAS}
+        legacy = {'transport': 'connector'}
         client.headers['X-Fixture-Owner'] = 'allowed'
         status = client.get(prefix + '/status')
         assert status.status_code == 200 and status.headers['cache-control'] == 'no-store'
-        assert status.json()['connection'] == 'connected'  # pending account does not count
+        assert status.json()['connection'] == 'service_selection'
+        assert client.post(prefix + '/status', json=legacy).json()['connection'] == 'connected'
         fixture.accounts[0]['active'] = False
         fixture.accounts[1].update(status='active', active=True)
-        failure = client.get(prefix + '/status').json()
+        failure = client.post(prefix + '/status', json=legacy).json()
         assert failure['connection'] == 'selection_required' and failure['reason'] == 'ALIAS_REQUIRED', failure
         assert not {'alias', 'draft'} & failure.keys()
         assert client.post(prefix + '/status', json=selection, headers={'X-Fixture-Owner': ''}).status_code == 401
@@ -117,23 +169,25 @@ def desktop(home, fixture):
         result = client.post(prefix + '/check', json={'draft': slug, 'revision': initial['revision'], 'values': draft}).json()
         assert result['ok'] and 'binding' not in result['summary']['target'], result
         operation = uuid4().hex
-        payload = {'draft': slug, 'verification': result['verification'], 'operation': operation, 'consent': False}
+        payload = {'draft': slug, 'verification': result['verification'], 'operation': operation, 'consent': False, 'values': draft}
         assert client.post(prefix + '/apply', json=payload).json()['result'] == 'rejected'
         assert client.post(prefix + '/apply', json=payload | {'consent': True}).json()['result'] == 'saved'
         assert client.get(prefix + '/result', params={'draft': slug, 'operation': operation}).json()['result'] == 'saved'
-        assert client.get(prefix + '/status').json()['connection'] == 'connected'  # saved alias, not Hermes default
+        assert client.post(prefix + '/status', json=legacy).json()['connection'] == 'connected'
 
 
 def setup_cli(fixture):
     from hermes_cli.main import main
 
-    answers = [fixture.space['id'], 'yes', 'yes', 'fixture', 'ranking', 'fixture', 'writing',
+    answers = ['', 'codex', fixture.site, fixture.space['id'], 'yes', 'yes', 'fixture', 'ranking', 'fixture', 'writing',
                '', '', '', '', '', '42', 'CHECK', 'APPLY']
-    with patch('builtins.input', side_effect=answers), patch.object(sys, 'argv', ['hermes', 'memory', 'setup', 'central-brain']):
+    with (patch('builtins.input', side_effect=answers), redirect_stdout(StringIO()) as transcript,
+          patch.object(sys, 'argv', ['hermes', 'memory', 'setup', 'central-brain'])):
         try:
             main()
         except SystemExit as exc:
             assert exc.code in (0, None), exc.code
+    assert 'Saved.' in transcript.getvalue(), 'Native OAuth setup did not save'
 
 
 def native_memory_mirror(agent, provider):
@@ -188,7 +242,7 @@ def native_hooks(fixture):
     from run_agent import AIAgent
 
     config = load_config()
-    assert config['memory']['central-brain']['features'] == {'recall': True, 'auto_write': True}, config['memory']
+    assert config['memory']['central-brain']['features'] == {'recall': True, 'auto_write': True}
     config.setdefault('plugins', {}).setdefault('entries', {})['central-brain'] = {'llm': {
         'allow_provider_override': True, 'allowed_providers': ['fixture'],
         'allow_model_override': True, 'allowed_models': ['ranking', 'writing'],
@@ -262,19 +316,49 @@ def child(index):
     assert home.parent.parent == PACKAGE and (home / 'plugins' / 'central-brain').is_dir()
     assert get_hermes_home().resolve() == home, 'Hermes resolved a different profile home'
     fixture = Fixture(index)
-    with (patch('socket.socket.connect', new=loopback_connect),
-          patch('tools.connectors.dispatch_connector_call', side_effect=fixture.dispatch),
-          patch('tools.connectors.connectors_available', return_value=True),
-          patch('tools.connectors.managed.managed_client', return_value=fixture),
-          patch('tools.connectors.managed.portal_accounts', return_value=fixture.accounts)):
-        desktop(home, fixture)
-        setup_cli(fixture)
-        native_hooks(fixture)
-    print(f'Profile {index}: setup, desktop API, native recall, writer, and memory mirror passed (no live writes)')
+
+    from hermes_cli.config import load_config, save_config
+    config = load_config()
+    config.setdefault('memory', {})['service_accounts'] = {
+        'codex': {'credentials_file': os.environ.pop('FIXTURE_CREDENTIAL_FILE'), 'account_id': 'fixture-account'}}
+    save_config(config)
+    server, thread, opener, grants = oauth_fixture(fixture)
+    try:
+        with (patch('socket.socket.connect', new=loopback_connect),
+              patch.object(OpenerDirector, 'open', opener),
+              patch('tools.connectors.dispatch_connector_call', side_effect=fixture.dispatch) as legacy,
+              patch('tools.connectors.connectors_available', return_value=True),
+              patch('tools.connectors.managed.managed_client', return_value=fixture),
+              patch('tools.connectors.managed.portal_accounts', return_value=fixture.accounts)):
+            desktop(home, fixture)
+            legacy.reset_mock()
+            setup_cli(fixture)
+            native_hooks(fixture)
+            assert grants
+            legacy.assert_not_called()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    print('Disposable profile: legacy Desktop setup, OAuth grant and setup, native recall, writer and mirror passed')
+
+
+def provision_fixture(directory):
+    file = directory.resolve() / uuid4().hex
+    fd = os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+        stream.write(f'fixture: {uuid4().hex}\nsecret: {uuid4().hex}\n')
+    if os.name == 'nt':
+        raw = subprocess.check_output(['whoami', '/user', '/fo', 'csv', '/nh'], text=True)
+        sid = next(csv.reader(raw.strip().splitlines()))[1]
+        subprocess.run(['icacls', str(file), '/inheritance:r', '/grant:r', f'*{sid}:(R)'], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return file
 
 
 def main():
-    with TemporaryDirectory(prefix='.hermes-smoke-', dir=PACKAGE) as temp, ThreadPoolExecutor(2) as pool:
+    with (TemporaryDirectory(prefix='.hermes-smoke-', dir=PACKAGE) as temp,
+          TemporaryDirectory(prefix='central-brain-fixture-') as provisioning, ThreadPoolExecutor(2) as pool):
         futures = []
         for index in (1, 2):
             home = Path(temp) / f'profile-{index}'
@@ -284,7 +368,8 @@ def main():
                    if key in os.environ}
             env.update(HERMES_HOME=str(home), HOME=str(home), USERPROFILE=str(home), HERMES_DISABLE_LAZY_INSTALLS='1',
                        APPDATA=str(home), LOCALAPPDATA=str(home), PYTHONDONTWRITEBYTECODE='1', PYTHONUTF8='1',
-                       TEMP=temp, TMP=temp)
+                       TEMP=temp, TMP=temp,
+                       FIXTURE_CREDENTIAL_FILE=str(provision_fixture(Path(provisioning))))
             futures.append(pool.submit(subprocess.run, [sys.executable, str(Path(__file__).resolve()), str(index)],
                                        check=True, env=env, cwd=temp, timeout=60))
         for future in futures:

@@ -8,7 +8,9 @@ import sqlite3
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from threading import Lock
 import time
+from typing import ClassVar
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from .contracts import SearchState
@@ -114,6 +116,9 @@ def run_observation(config, scope, evidence, complete, make_publisher, *, search
 class Journal:
     """One DB per Hermes home; stores instance identity and publication state, not evidence text."""
 
+    _pending_holds: ClassVar[set[tuple[Path, str]]] = set()
+    _hold_lock = Lock()
+
     def __init__(self, profile: Path):
         self._path = profile / 'central-brain-publications.sqlite3'
 
@@ -142,10 +147,18 @@ class Journal:
                            'INSERT OR IGNORE INTO create_intent VALUES (?)', (key,), None, deadline)
 
     def suspend(self, generation):
+        key = (self._path, generation)
+        with self._hold_lock:
+            self._pending_holds.add(key)
         self._apply('CREATE TABLE IF NOT EXISTS connection_hold (generation TEXT PRIMARY KEY NOT NULL)',
                     'INSERT OR IGNORE INTO connection_hold VALUES (?)', (generation,), None, time.monotonic() + 3)
+        with self._hold_lock:
+            self._pending_holds.discard(key)
 
     def suspended(self, generation):
+        with self._hold_lock:
+            if (self._path, generation) in self._pending_holds:
+                return True
         if not self._path.exists():
             return False
         try:

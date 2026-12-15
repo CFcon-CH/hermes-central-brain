@@ -17,13 +17,14 @@ from .central_brain.memory_mirror import admit_memory_write
 from .central_brain.mirror_publication import TrackedPublication
 from .central_brain.observation_runtime import Journal, automatic_capture, run_observation
 from .central_brain.onboarding import SetupError
-from .central_brain.profile_setup import NAME, active_client, configured, persist, revision, stored_config
+from .central_brain.profile_setup import NAME, configured, persist, profile_client, revision, stored_config
 from .central_brain.publisher_v2 import Publisher
 from .central_brain.recall import TurnRecall
 from .central_brain.search import BoundedCalls, profile_rank, require_profile_scope
 from .central_brain.search_v2 import ConnectorSearch
 from .central_brain.setup_service import Setup
-from .central_brain.transport import Confluence, ConnectorError
+from .central_brain.service_transport import client_budget
+from .central_brain.transport import ConnectionNeedsAttention, ConnectorError
 from .central_brain.wizard_v2 import terminal_setup
 
 WRITER_TASK = 'central_brain_observation_writer'
@@ -77,7 +78,7 @@ class CentralBrain(MemoryProvider):
 
     def sync_turn(self, user_content, assistant_content, *, session_id='', turn_author=None, messages=None):
         config, scope = self.config, self.scope
-        if (config is None or scope is None or not config.features.auto_write or self._writer_complete is None
+        if (config is None or scope is None or not self._active() or not config.write_enabled or self._writer_complete is None
                 or not isinstance(session_id, str) or not 0 < len(session_id) <= 512):
             return
         evidence = automatic_capture(self._agent_context, session_id, user_content, assistant_content, turn_author,
@@ -97,7 +98,7 @@ class CentralBrain(MemoryProvider):
     def _run_writer(self, config, scope, session_id, turn_id, brief, disposition, legacy_turn_id):
         try:
             _observe(config, scope, self._generation, session_id, turn_id, brief, disposition,
-                     self._writer_complete, self._ranker_complete, legacy_turn_id=legacy_turn_id)
+                     self._writer_complete, self._ranker_complete, legacy_turn_id=legacy_turn_id, alive=self._active)
         except Exception:
             logger.warning('Central Brain observation: writer_unavailable')
         finally:
@@ -113,7 +114,7 @@ class CentralBrain(MemoryProvider):
                   'the reply with exactly one standalone line beginning "Central Brain observation: " followed '
                   'by a short sanitized fact. Do not include identifiers, credentials, paths, personal data, '
                   'unverified claims, recalled-only information, or material the user does not want saved. '
-                  'When uncertain, omit the line.') if flags.auto_write else ''
+                  'When uncertain, omit the line.') if self.config.write_enabled else ''
         return (recall + writer).strip()
 
     def on_turn_start(self, turn_number: int, message: str, *, author_is_bot: bool = False) -> None:
@@ -126,8 +127,8 @@ class CentralBrain(MemoryProvider):
         if target != 'memory':
             return
         config, scope = self.config, self.scope
-        if (self._agent_context != 'primary' or config is None or scope is None
-                or not config.features.auto_write or config.writer is None or self._writer_complete is None):
+        if (self._agent_context != 'primary' or config is None or scope is None or not self._active()
+                or not config.write_enabled or config.writer is None or self._writer_complete is None):
             return
         with self._mirror_lock:
             if not self._mirror_turn:
@@ -163,7 +164,8 @@ class CentralBrain(MemoryProvider):
                 context, event = self._mirror_queue.popleft()
             try:
                 context.run(_observe, self.config, self.scope, self._generation, event.session_id, event.turn_id,
-                            event.brief, 'observed', self._writer_complete, self._ranker_complete, mirror=event)
+                            event.brief, 'observed', self._writer_complete, self._ranker_complete, mirror=event,
+                            alive=self._active)
             except Exception:
                 logger.warning('Central Brain memory mirror: writer_unavailable')
 
@@ -198,8 +200,14 @@ class CentralBrain(MemoryProvider):
             self._recall.switch(new_session_id)
 
     def shutdown(self) -> None:
+        self._generation = None
         self.on_session_switch('')
+        with self._mirror_lock:
+            self._mirror_queue.clear()
         self._recall = None
+
+    def _active(self):
+        return self._generation is not None
 
     def get_tool_schemas(self) -> list[dict]:
         return []
@@ -209,16 +217,17 @@ class CentralBrain(MemoryProvider):
             cfg = stored_config(provider_config)
         except SetupError:
             return {'configuration': 'missing or invalid; run the setup wizard'}
-        return {'space_id': cfg.target.space_id, 'space_key': cfg.target.space_key,
-                'recall_opt_in': cfg.features.recall, 'auto_write_opt_in': cfg.features.auto_write,
-                'connection': 'needs attention' if _suspended(get_hermes_home()) else 'configured'}
+        status = 'needs attention' if _suspended(get_hermes_home()) else 'configured'
+        if cfg.features.auto_write and not cfg.write_enabled:
+            status = 'service_account_required'
+        return {'recall_opt_in': cfg.features.recall, 'auto_write_opt_in': cfg.write_enabled, 'connection': status}
 
     def post_setup(self, hermes_home: str, config: dict) -> None:
         home = Path(hermes_home).resolve()
         if home != get_hermes_home().resolve():
             print('Setup aborted: active profile mismatch')
             return
-        terminal_setup(Setup(revision, persist), active_client, str(home), ask=input)
+        terminal_setup(Setup(revision, persist), profile_client, str(home), ask=input)
 
 
 def _suspended(home):
@@ -233,7 +242,7 @@ def _search_adapter(config, scope, complete, client=None, *, automatic=False):
     if Scope.bind(get_hermes_home(), config.target) != scope:
         raise SetupError('Active profile mismatch')
     rank = partial(profile_rank, config.target, scope, complete) if complete is not None else None
-    return ConnectorSearch(config, scope, client or Confluence(alias=config.target.binding.alias), rank,
+    return ConnectorSearch(config, scope, client or profile_client(config.target.binding), rank,
                            automatic=automatic, check_scope=partial(require_profile_scope, config.target, scope))
 
 
@@ -245,34 +254,41 @@ def _is_current(config, scope, generation):
 
 
 def _observe(config, scope, generation, session_id, turn_id, brief, disposition, complete, ranker_complete,
-             *, legacy_turn_id=None, mirror=None):
+             *, legacy_turn_id=None, mirror=None, alive=lambda: True):
     deadline = time.monotonic() + 65
     home = get_hermes_home().resolve()
     journal = Journal(home)
 
     def is_current():
-        return _is_current(config, scope, generation) and not journal.suspended(generation)
+        return alive() and _is_current(config, scope, generation) and not journal.suspended(generation)
 
-    if not is_current():
+    if not is_current() or not config.write_enabled:
         return None
-    client = Confluence(alias=config.target.binding.alias, suspend=partial(journal.suspend, generation),
-                       is_current=is_current)
     try:
-        same = client.identity() == config.target.binding
+        client = profile_client(config.target.binding, suspend=partial(journal.suspend, generation), is_current=is_current)
+        with client_budget(client, deadline):
+            same = client.identity() == config.target.binding
     except ConnectorError:
         same = False
     if not same:
-        journal.suspend(generation)
+        if is_current():
+            journal.suspend(generation)
         return None
     timestamp = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     evidence = TurnEvidence(scope, journal.instance_id(deadline), session_id, turn_id, brief, timestamp,
                             disposition=disposition)
     make_publisher = partial(Publisher, config, scope, client, reserve=journal.reserve, legacy_turn_id=legacy_turn_id)
-    tracked = (TrackedPublication(make_publisher(), FactJournal(journal, scope), evidence, mirror, deadline)
-               if disposition == 'observed' else None)
-    return run_observation(config, scope, evidence, complete, make_publisher, tracked=tracked,
-                           search=_search_adapter(config, scope, ranker_complete, client), is_current=is_current,
-                           deadline=deadline)
+    try:
+        with client_budget(client, deadline):
+            tracked = (TrackedPublication(make_publisher(), FactJournal(journal, scope), evidence, mirror, deadline)
+                       if disposition == 'observed' else None)
+            return run_observation(config, scope, evidence, complete, make_publisher, tracked=tracked,
+                                   search=_search_adapter(config, scope, ranker_complete, client), is_current=is_current,
+                                   deadline=deadline)
+    except ConnectionNeedsAttention:
+        if is_current():
+            journal.suspend(generation)
+        raise
 
 
 def register(ctx):

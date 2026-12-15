@@ -2,8 +2,8 @@ import { Button, Input, Switch, host, useValue } from '@hermes/plugin-sdk';
 import { useEffect, useRef, useState } from 'react';
 import { jsx, jsxs } from 'react/jsx-runtime';
 
-const connectionHelp = 'In the terminal, connect with hermes connectors connect confluence --alias <name> and check with hermes connectors accounts confluence. Then refresh here.';
-const checkLimits = 'Check only verifies read access. It does not prove write permissions or model access.';
+const connectionHelp = 'Provision the service account and expected identity in this profile before connecting. Legacy connectors are read-only.';
+const checkLimits = 'Check verifies read access and advertised OAuth scopes. It does not prove write permissions or model access.';
 const blankModel = () => ({ provider: '', model: '' });
 export const emptyDraft = () => ({ space_id: '', space_key: '', recall: false, auto_write: false,
   ranker: blankModel(), writer: blankModel(), nodes: {} });
@@ -13,7 +13,7 @@ export const steps = (draft) => ['Connection', 'Space', 'Automation', 'Recall mo
 export function change(draft, field, value) {
   if (field === 'space') return { ...draft, space_id: value.id, space_key: value.key, nodes: {} };
   const next = { ...draft, [field]: value };
-  if (!next.auto_write) Object.assign(next, { writer: blankModel(), nodes: {} });
+  if (field === 'auto_write' && !next.auto_write) Object.assign(next, { writer: blankModel(), nodes: {} });
   if (!next.auto_write && !next.recall) next.ranker = blankModel();
   return next;
 }
@@ -71,21 +71,35 @@ function review(summary, choice) {
     jsxs('div', { children: [jsx('dt', { children: title }), jsx('dd', { children: value, className: 'break-words' })] }, title)) });
 }
 
-function recovery(state, status, refresh, alias, setAlias) {
-  const text = { connected: 'Connected to Hermes Confluence', disconnected: 'No Confluence connection',
+function recovery(state, status, refresh, alias, setAlias, identity, setIdentity, site, setSite) {
+  const text = { connected: 'Confluence read connection verified', disconnected: 'No Confluence connection',
+    service_selection: 'Choose a provisioned service account',
     unavailable: 'Connection status unavailable', loading: 'Checking connection…',
     selection_required: 'Choose a Confluence account' };
   return jsxs('div', { children: [jsx('p', { role: 'status', children: text[state] }),
     status?.reason && jsx('p', { children: `Reason: ${status.reason}` }),
     status?.writing_paused && jsx('p', { role: 'alert', children: 'Automatic writing is paused. Check and apply the connection again.' }),
     jsx('p', { children: connectionHelp }),
+    state === 'service_selection' && serviceFields(status, refresh, identity, setIdentity, site, setSite),
     state === 'selection_required' && field('Confluence account alias', alias, setAlias),
-    state === 'selection_required' && button('Use alias', () => refresh({ alias: alias.trim() }), !alias.trim()),
+    state === 'selection_required' && button('Use alias', () => refresh({ transport: 'connector', alias: alias.trim() }), !alias.trim()),
+    button('Use legacy connector (read-only)', () => refresh({ transport: 'connector' }), state === 'loading'),
     button('Refresh', () => refresh(), state === 'loading')] });
 }
 
+function serviceFields(status, refresh, identity, setIdentity, site, setSite) {
+  return jsxs('div', { children: [jsxs('label', { children: ['Service account',
+    jsx('select', { value: identity, onChange: (event) => setIdentity(event.target.value), children: [
+      jsx('option', { value: '', children: 'Select an identity' }, ''),
+      ...status.identities.map((name) => jsx('option', { value: name, children: name }, name)),
+    ] })] }), field('Canonical Confluence site', site, setSite),
+    button('Use service account', () => refresh({ transport: 'service_account', identity, site: site.trim() }),
+      !identity || !site.trim())] });
+}
+
 function StatusRows({ nodes, stages }) {
-  return jsx('ul', { className: 'grid gap-1', children: ['connection', 'space', 'search', ...nodes].map((name) =>
+  const mapped = Object.hasOwn(stages, 'nodes') ? ['nodes'] : nodes;
+  return jsx('ul', { className: 'grid gap-1', children: ['connection', 'space', 'search', ...mapped].map((name) =>
     jsx('li', { children: `${name}: ${stages[name] ?? 'Not run'}` }, name)) });
 }
 
@@ -99,6 +113,8 @@ export function Settings({ ctx }) {
   const [state, setState] = useState('Connection');
   const [connection, setConnection] = useState('loading');
   const [alias, setAlias] = useState('');
+  const [identity, setIdentity] = useState('');
+  const [site, setSite] = useState('');
   const [draft, setDraft] = useState(emptyDraft);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -142,6 +158,9 @@ export function Settings({ ctx }) {
         const status = await api('status', selection);
         if (!live.current) return;
         active.current = status;
+        if (status.connection === 'service_selection') {
+          setIdentity(''); setSite(status.site_input);
+        }
         setConnection(status.connection);
       } catch {
         if (live.current) {
@@ -165,7 +184,7 @@ export function Settings({ ctx }) {
   }
 
   function report(reply) {
-    setError(reply.message);
+    setError(reply.reason ? `${reply.message} (${reply.reason})` : reply.message);
     if (reply.stage === 'connection') {
       clear(); setConnection('unavailable'); setState('Connection');
     } else if (nodes.includes(reply.stage)) {
@@ -177,7 +196,13 @@ export function Settings({ ctx }) {
     return run(async () => {
       const reply = await api(`spaces?draft=${active.current.draft}`);
       if (!live.current) return;
-      if (reply.ok) { setChoices(reply.spaces); setState('Space'); }
+      if (reply.ok) {
+        const defaults = active.current.defaults;
+        setChoices(reply.spaces); setState('Space');
+        if (defaults && reply.spaces.some((row) => row.id === defaults.space_id && row.key === defaults.space_key)) {
+          setDraft({ ...emptyDraft(), ...defaults });
+        }
+      }
       else report(reply);
     });
   }
@@ -199,7 +224,7 @@ export function Settings({ ctx }) {
       let outcome = 'unknown';
       try {
         const reply = await api('apply', { draft: active.current.draft, verification: checked.verification,
-          operation: operation.current, consent: true });
+          operation: operation.current, consent: true, values: draft });
         outcome = reply.result;
       } catch { /* Reconcile; never resubmit a save with an unknown result. */ }
       if (live.current) finish(outcome);
@@ -233,12 +258,13 @@ export function Settings({ ctx }) {
   ] });
 
   const content = {
-    Connection: () => recovery(connection, active.current, refresh, alias, setAlias),
+    Connection: () => recovery(connection, active.current, refresh, alias, setAlias, identity, setIdentity, site, setSite),
     Space: () => chooseSpace(choices, draft, edit, search, setSearch),
     Automation: () => jsxs('div', { className: 'grid gap-4', children: [
       toggle('Auto-Recall', 'Add short, source-linked context to relevant primary turns.', draft.recall, (value) => edit('recall', value)),
-      toggle('Auto-Write', 'Search related facts and submit a sanitized brief to the authorized writer.', draft.auto_write,
-        (value) => edit('auto_write', value)),
+      active.current.transport !== 'connector' &&
+        toggle('Auto-Write', 'Search related facts and submit a sanitized brief to the authorized writer.', draft.auto_write,
+          (value) => edit('auto_write', value)),
     ] }),
     'Recall model': () => draft.recall || draft.auto_write ? jsxs('div', { className: 'grid gap-4', children: [
       modelFields('Recall model', draft.ranker, (value) => edit('ranker', value)),
@@ -250,7 +276,7 @@ export function Settings({ ctx }) {
       button(expanded ? 'Show fewer nodes' : 'Show more nodes', () => setExpanded(!expanded), busy),
     ] }),
     Check: () => jsxs('div', { className: 'grid gap-2', children: [jsx('p', { children: checkLimits }),
-      jsx(StatusRows, { nodes: Object.keys(draft.nodes).filter((name) => draft.nodes[name].trim()), stages }),
+      jsx(StatusRows, { nodes: draft.auto_write ? Object.keys(draft.nodes).filter((name) => draft.nodes[name].trim()) : [], stages }),
       button('Check', check, busy)] }),
     Review: () => jsxs('div', { className: 'grid gap-2', children: [
       review(checked.summary, choices.find((row) => row.id === checked.summary.target.space_id)),
@@ -273,7 +299,7 @@ export function Settings({ ctx }) {
   return jsxs('section', { className: 'h-full overflow-auto', 'aria-busy': busy, children: [
     jsxs('div', { className: 'mx-auto grid max-w-3xl gap-5 p-4 sm:p-8', children: [
       jsx('h2', { ref: heading, tabIndex: -1, children: `Step ${position + 1} of ${flow.length} · ${state}` }),
-      jsx('p', { children: 'Central Brain uses the existing Hermes Confluence connection for this profile.' }),
+      jsx('p', { children: 'Central Brain uses a checked profile-local Confluence connection.' }),
       jsx('fieldset', { disabled: busy, children: content[state]() }),
       busy && jsx('p', { role: 'status', children: 'Working…' }),
       error && jsx('p', { role: 'alert', children: error }),
