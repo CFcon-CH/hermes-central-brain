@@ -255,33 +255,47 @@ class HostTests(unittest.TestCase):
         brain.initialize('session', hermes_home=self.home, agent_context='primary')
         return api, brain
 
-    def deliver_reconfirmation(self, brain, messages):
+    def deliver_lifecycle(self, brain, verb, messages):
         self.spawn.reset_mock()
-        brain.sync_turn('Central Brain evidence reconfirmed: ' + BRIEF, 'Evidence reviewed.',
+        brain.sync_turn(f'Central Brain evidence {verb}: ' + BRIEF, 'Evidence reviewed.',
                         session_id='session', messages=messages)
+        self.spawn.assert_called_once()
         callback, = self.spawn.call_args.args
         callback(*self.spawn.call_args.kwargs['args'])
 
-    def test_identical_completed_directive_can_reconfirm_again_but_redelivery_cannot(self):
+    def test_steered_directives_publish_and_distinguish_new_turns_from_redelivery(self):
         from test_search_v2 import SearchV2Tests
 
         api, brain = self.lifecycle_fixture()
         search = SearchV2Tests()
         search.calls = []
-        first, second = [
-            [{'role': 'user', 'content': 'Central Brain evidence reconfirmed: ' + BRIEF, 'message_uid': uuid4().hex},
-             {'role': 'assistant', 'content': 'Evidence reviewed.'}]
-            for _ in range(2)
-        ]
+
+        def steered_turn(verb):
+            return [
+                {'role': 'user', 'content': f'Central Brain evidence {verb}: ' + BRIEF, 'message_uid': uuid4().hex},
+                {'role': 'assistant', 'content': None, 'tool_calls': []},
+                {'role': 'tool', 'content': 'Done.'},
+                {'role': 'user', 'display_kind': 'steer', 'content': 'Please keep the response brief.',
+                 'message_uid': uuid4().hex},
+                {'role': 'assistant', 'content': 'Evidence reviewed.'},
+            ]
+
+        withdrawn = steered_turn('withdrawn')
+        first = withdrawn + steered_turn('reconfirmed')
+        withdrawn_again = first + steered_turn('withdrawn')
+        later = withdrawn_again + steered_turn('reconfirmed')
         self.dispatch.side_effect = api.dispatch
         api.publish()
-        api.publish(replace(api.finding, outdated=True))
-        self.deliver_reconfirmation(brain, first)
+        self.deliver_lifecycle(brain, 'withdrawn', withdrawn)
+        self.assertIn('cb-state-2-outdated', api.labels)
+        self.assertEqual(search.query(api).state.value, 'verified_empty')
+        self.deliver_lifecycle(brain, 'reconfirmed', first)
         self.assertEqual(search.query(api).state.value, 'hits')
-        api.publish(replace(api.finding, outdated=True))
+        self.deliver_lifecycle(brain, 'withdrawn', withdrawn_again)
+        self.assertIn('cb-state-4-outdated', api.labels)
         api.calls.clear()
         with self.assertLogs(level='WARNING'):
-            self.deliver_reconfirmation(brain, [dict(row) for row in first])
+            self.deliver_lifecycle(brain, 'reconfirmed', [dict(row) for row in first])
         self.assertFalse({'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & {op for op, _ in api.calls})
         self.assertEqual(search.query(api).state.value, 'verified_empty')
 
@@ -292,12 +306,12 @@ class HostTests(unittest.TestCase):
 
         self.dispatch.side_effect = failed_label
         with self.assertLogs(level='WARNING'):
-            self.deliver_reconfirmation(brain, first + second)
+            self.deliver_lifecycle(brain, 'reconfirmed', later)
         self.assertEqual(api.known['version']['number'], 5, 'the second occurrence must bind a fresh revision')
         self.assertEqual(search.query(api).state.value, 'verified_empty')
         self.dispatch.side_effect = api.dispatch
         api.calls.clear()
-        self.deliver_reconfirmation(brain, [dict(row) for row in first + second])
+        self.deliver_lifecycle(brain, 'reconfirmed', [dict(row) for row in later])
         self.assertNotIn('UPDATE_PAGE', [op for op, _ in api.calls])
         self.assertIn('cb-state-5-confirmed', api.labels)
         self.assertEqual(search.query(api).state.value, 'hits')
@@ -320,7 +334,8 @@ class HostTests(unittest.TestCase):
                 api.publish(withdrawn)
                 api.calls.clear()
                 with self.assertLogs(level='WARNING'):
-                    self.deliver_reconfirmation(brain, [{'role': 'user', 'content': message, 'message_uid': uuid4().hex}])
+                    self.deliver_lifecycle(brain, 'reconfirmed',
+                                           [{'role': 'user', 'content': message, 'message_uid': uuid4().hex}])
                 self.assertFalse({'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & {op for op, _ in api.calls})
                 self.assertNotIn('cb-state-5-confirmed', api.labels)
 

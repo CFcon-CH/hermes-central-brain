@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -127,9 +128,11 @@ def setup_cli(fixture):
 def native_hooks(fixture):
     from agent.memory_manager import MemoryManager
     from agent.message_metadata import stamp_message_uid
+    from agent.prompt_builder import steer_user_row
     from agent.turn_context import _memory_turn_start_and_prefetch
     from hermes_cli.config import load_config, save_config
     from plugins.memory import load_memory_provider
+    from run_agent import AIAgent
 
     config = load_config()
     assert config['memory']['central-brain']['features'] == {'recall': True, 'auto_write': True}, config['memory']
@@ -149,6 +152,7 @@ def native_hooks(fixture):
     model_calls = []
     captured_turn_ids = []
     real_writer = provider._run_writer
+    response = 'Evidence reviewed.'
 
     def observed(*args):
         captured_turn_ids.append(args[3])
@@ -163,28 +167,35 @@ def native_hooks(fixture):
         content = '{"selections":[1]}' if kwargs['model'] == 'ranking' else '{"findings":[]}'
         return SimpleNamespace(model=kwargs['model'], choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
 
-    with patch('agent.auxiliary_client.call_llm', side_effect=llm), patch.object(provider, '_run_writer', side_effect=observed):
+    def sync_completed(directive, messages):
+        done.clear()
+        AIAgent._sync_external_memory_for_turn(cast(AIAgent, agent), original_user_message=directive,
+                                              final_response=response, interrupted=False, messages=messages)
+        assert done.wait(5), 'Hermes did not dispatch the steered lifecycle directive'
+
+    with (patch('agent.auxiliary_client.call_llm', side_effect=llm),
+          patch.object(provider, '_run_writer', side_effect=observed),
+          patch.object(manager, 'queue_prefetch_all')):
         block = _memory_turn_start_and_prefetch(agent, QUERY, None, '')
         assert fixture.site in block and provider.recall_status().count == 1, provider.last_recall
         fixture.mode = 'empty'
         manager.sync_all(QUERY, 'Central Brain observation: ' + BRIEF, session_id=SESSION)
         assert done.wait(5), 'Hermes did not dispatch the writer hook'
-        directive = 'Central Brain evidence reconfirmed: ' + BRIEF
-        response = 'Evidence reviewed.'
         transcript = []
-        for _ in range(2):
+        for verb in ('withdrawn', 'reconfirmed', 'reconfirmed'):
+            directive = f'Central Brain evidence {verb}: ' + BRIEF
             row = {'role': 'user', 'content': directive}
             stamp_message_uid(row)
-            transcript += [row, {'role': 'assistant', 'content': response}]
-            done.clear()
-            manager.sync_all(directive, response, session_id=SESSION, messages=list(transcript))
-            assert done.wait(5), 'Hermes did not pass occurrence metadata to the writer'
-        done.clear()
-        manager.sync_all(directive, response, session_id=SESSION, messages=[dict(row) for row in transcript])
-        assert done.wait(5), 'Hermes did not dispatch the redelivered writer hook'
-    _, first, second, redelivery = captured_turn_ids
+            steer = steer_user_row('Please keep the response brief.')
+            stamp_message_uid(steer)
+            transcript += [row, {'role': 'assistant', 'content': None, 'tool_calls': []},
+                           {'role': 'tool', 'content': 'Done.'}, steer, {'role': 'assistant', 'content': response}]
+            sync_completed(directive, list(transcript))
+        sync_completed(directive, [dict(row) for row in transcript])
+    _, withdrawal, first, second, redelivery = captured_turn_ids
+    assert withdrawal not in (first, second)
     assert first != second and second == redelivery
-    assert model_calls == ['ranking'] + ['writing'] * 4, model_calls
+    assert model_calls == ['ranking'] + ['writing'] * 5, model_calls
     assert not ({'CREATE_PAGE', 'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & set(fixture.tools))
     manager.shutdown_all()
 
