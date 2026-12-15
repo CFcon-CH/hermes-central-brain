@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -187,7 +188,11 @@ def setup_cli(fixture):
             main()
         except SystemExit as exc:
             assert exc.code in (0, None), exc.code
-    assert 'Saved.' in transcript.getvalue(), 'Native OAuth setup did not save'
+    output = transcript.getvalue()
+    if 'Saved.' not in output:
+        failure = re.search(r'^Connection needs attention \(([a-z_]+(?::[a-z:-]+)?)\)\.', output, re.MULTILINE)
+        reason = failure[1] if failure else 'no_connection_reason'
+        raise AssertionError(f'Native OAuth setup did not save ({reason})')
 
 
 def native_memory_mirror(agent, provider):
