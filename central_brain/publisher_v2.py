@@ -137,13 +137,10 @@ class Publisher:
             raise ObservationError('invalid_replacement_target')
         return _Publication(self, finding, idempotency_key, deadline)
 
-    def readback(self, destination, page_id, number, *, created=False):
-        """Prove a previously attempted body mutation before resuming publication."""
-        with self.proof():
-            return self.authored_page(destination, page_id, number, created=created)
-
-    def proof(self):
-        return self.client.proof() if isinstance(self.client, ServiceConfluence) else nullcontext()
+    def verify_pending(self, verify):
+        """Run the complete verifier for a previously attempted body mutation."""
+        with self.client.proof() if isinstance(self.client, ServiceConfluence) else nullcontext():
+            return verify()
 
     def proof_error(self, reason):
         error = ConnectionNeedsAttention if isinstance(self.client, ServiceConfluence) else ObservationError
@@ -241,8 +238,8 @@ class _Publication:
         return page
 
     def _duplicate_page(self, destination, page_id, lines, expected):
-        with self.owner.proof() if self.update_version is not None else nullcontext():
-            return True, self._verified_page(destination, page_id, lines, duplicate=True, expected=expected)
+        verify = partial(self._verified_page, destination, page_id, lines, duplicate=True, expected=expected)
+        return True, verify() if self.update_version is None else self.owner.verify_pending(verify)
 
     def receipt(self, page_id, duplicate):
         return PublicationReceipt(self.owner.scope, page_id,
@@ -250,7 +247,7 @@ class _Publication:
 
     def _update(self, destination, page_id, lines, *, expected=None, sequence=None):
         page = destination.page(page_id)
-        if expected is not None and not _matching_revision(page, expected):
+        if expected is not None and not matching_revision(page, expected):
             raise ObservationError('publication_readback_mismatch')
         previous = managed_content(page)
         if previous is None or numeric_id(page.get('parentId')) != self.parent:
@@ -369,6 +366,7 @@ class _Publication:
             if not missing:
                 self._same_revision(destination, page_id, page)
                 return
+            page_version(page)
             try:
                 self.write('ADD_CONTENT_LABEL', lambda _: self._verify_labels(
                     destination, page_id, page, before, missing, (expected, state)), id=page_id,
@@ -392,13 +390,15 @@ class _Publication:
 
     def _same_revision(self, destination, page_id, page, *, proof=False):
         current = destination.page(page_id)
-        if not _matching_revision(current, page):
+        if proof:
+            page_version(current)  # Equality alone accepts booleans or floats as integer revisions.
+        if not matching_revision(current, page):
             if proof:
                 raise self.owner.proof_error('publication_readback_mismatch')
             raise ObservationError('publication_readback_mismatch')
 
 
-def _matching_revision(current, expected):
+def matching_revision(current, expected):
     return all(current.get(key) == expected.get(key) for key in ('version', 'body', 'parentId', 'title'))
 
 

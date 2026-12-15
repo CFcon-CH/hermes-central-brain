@@ -1,5 +1,6 @@
 """Coordinate exact-brief claims around the existing guarded observation publisher."""
 from dataclasses import asdict, replace
+from functools import partial
 import json
 from uuid import NAMESPACE_URL, uuid5
 
@@ -8,8 +9,8 @@ from .fact_journal import Claim
 from .memory_mirror import brief_digest
 from .observation_writer import MAX_CANDIDATES, ObservationError, observation_title, remaining, revisions, safe_brief
 from .onboarding import cql_string, numeric_id, valid_uuid
-from .publisher_v2 import (OUTDATED, global_labels, latest_state, managed_content, page_version, withdrawal_marker,
-                           withdrawal_revision)
+from .publisher_v2 import (OUTDATED, global_labels, latest_state, managed_content, matching_revision, page_version,
+                           withdrawal_marker, withdrawal_revision)
 from .setup_v2 import Destination
 
 
@@ -27,10 +28,12 @@ class TrackedPublication:
         self.prior = None
         self.previous_digest = None
 
-    def _page(self, page_id, brief=None, version=None, *, mismatch='memory_binding_mismatch', proof=None):
+    def _page(self, page_id, brief=None, version=None, *, mismatch='memory_binding_mismatch'):
         remaining(self.deadline)
-        page = (self.destination.page(page_id) if proof is None
-                else self.publisher.readback(self.destination, page_id, version, created=proof == 'create'))
+        page, body, node = self._page_entry(self.destination.page(page_id), brief, version, mismatch=mismatch)
+        return page, body, node, global_labels(self.destination.labels(page_id))
+
+    def _page_entry(self, page, brief, version, *, mismatch='memory_binding_mismatch'):
         body = managed_content(page)
         parent = numeric_id(page.get('parentId'))
         nodes = [node for node, value in self.target.nodes.items() if value == parent]
@@ -39,8 +42,7 @@ class TrackedPublication:
             raise ObservationError(mismatch)
         node, = nodes
         self.destination.node(node, parent)
-        names = global_labels(self.destination.labels(page_id))
-        return page, body, node, names
+        return page, body, node
 
     @staticmethod
     def _active(body, labels):
@@ -112,11 +114,6 @@ class TrackedPublication:
     def _receipt(self, page_id, duplicate, key):
         return PublicationReceipt(self.evidence.scope, page_id, self._url(page_id), key, duplicate)
 
-    def _repair(self, page_id, entry, publication, sequence):
-        page, _, _, _ = entry
-        publication._same_revision(self.destination, page_id, page)
-        publication._add_labels(self.destination, page_id, page, extra_labels=(self.label,), sequence=sequence)
-
     def _winner(self, matches, key):
         # Dict insertion order is numeric page-ID order, not CQL order.
         winner = next((page_id for page_id, (_, body, _, labels) in matches.items()
@@ -135,15 +132,23 @@ class TrackedPublication:
                     continue
                 if not self._matches_pending(body, turn, None, None):
                     raise ObservationError('publication_labels_unconfirmed')
-                revision = withdrawal_revision(body, number + 1)
-                self.publisher.readback(self.destination, page_id, revision)
-                self._repair(page_id, matches[page_id], publication, number + 1)
+                verify = partial(self._verify_cleanup, page_id, page, node, withdrawal_revision(body, number + 1))
+                verified = self.publisher.verify_pending(verify)
+                publication._add_labels(self.destination, page_id, verified, extra_labels=(self.label,),
+                                        sequence=number + 1)
             elif self._active(body, labels):
                 publication.commit(self.destination, page_id, expected=page, duplicate_cleanup=True,
                                    sequence=number + 1, extra_labels=(self.label,))
             else:
                 raise ObservationError('memory_binding_changed')
         return winner, page_version(matches[winner][0])
+
+    def _verify_cleanup(self, page_id, expected, node, revision):
+        page = self.publisher.authored_page(self.destination, page_id, revision)
+        if not matching_revision(page, expected):
+            raise ObservationError('publication_readback_mismatch')
+        self.destination.node(node, numeric_id(page.get('parentId')))
+        return page
 
     @staticmethod
     def _matches_pending(body, event, sequence, version):
@@ -162,6 +167,17 @@ class TrackedPublication:
         if len(matches) != 1:
             raise ObservationError('publication_reconciliation_required')
         return matches[0]
+
+    def _replay_entry(self, claim, outdated, label_only):
+        page_id = claim.page_id or self._created_page(claim)
+        remaining(self.deadline)
+        page = (self.destination.page(page_id) if label_only else self.publisher.authored_page(
+            self.destination, page_id, claim.version, created=claim.page_id is None))
+        page, body, node = self._page_entry(page, self.brief, claim.version)
+        if (not self._matches_pending(body, claim.event, claim.sequence, claim.version)
+                or (body[2] == 'Evidence state: outdated') != outdated):
+            raise ObservationError('publication_reconciliation_required')
+        return page_id, page, node
 
     def replay(self, key):
         claim = self.claim
@@ -182,22 +198,16 @@ class TrackedPublication:
             self.journal.finish(self.digest, claim, page_id, version, 'active', self.deadline)
             return self._receipt(page_id, True, key)
 
-        page_id = claim.page_id or self._created_page(claim)
-        proof = 'update'
-        if claim.state == 'creating':
-            # An existing title with no body change needs only label reconciliation.
-            proof = 'create' if claim.page_id is None else None
-        entry = self._page(page_id, self.brief, claim.version, proof=proof)
-        _, body, node, _ = entry
         outdated = claim.state == 'withdrawing'
-        if (not self._matches_pending(body, claim.event, claim.sequence, claim.version)
-                or (body[2] == 'Evidence state: outdated') != outdated):
-            raise ObservationError('publication_reconciliation_required')
+        # An existing title with no body change needs only label reconciliation.
+        label_only = claim.state == 'creating' and claim.page_id is not None
+        verify = partial(self._replay_entry, claim, outdated, label_only)
+        page_id, page, node = verify() if label_only else self.publisher.verify_pending(verify)
 
         finding = self._finding(node, outdated=outdated, page_id=page_id, turn=claim.event)
         publication = self.publisher.prepare(self.evidence.scope, finding, key, self.deadline)
-        self._repair(page_id, entry, publication, claim.sequence)
-        version = page_version(entry[0])
+        publication._add_labels(self.destination, page_id, page, extra_labels=(self.label,), sequence=claim.sequence)
+        version = page_version(page)
         if claim.state in ('creating', 'updating'):
             claim = self.journal.verified_create(self.digest, claim, page_id, version, self.deadline)
             page_id, version = self._winner(self._shared(self.brief, (page_id,)), key)
