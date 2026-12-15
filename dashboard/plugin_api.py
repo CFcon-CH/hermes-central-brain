@@ -93,22 +93,40 @@ def _writing_paused():
 
 @router.get('/status')
 def status(owner: Owner):
+    return _status(owner)
+
+
+@router.post('/status')
+def select_account(payload: dict, owner: Owner):
+    alias = payload.get('alias')
+    if not isinstance(alias, str) or not alias.strip():
+        return _status_failure(profile.ALIAS_NOT_ACTIVE, _writing_paused())
+    return _status(owner, alias.strip())
+
+
+def _status_failure(reason, paused):
+    profile.report_connection_failure(reason)
+    state = {profile.CONNECTION_MISSING: 'disconnected', transport.ALIAS_REQUIRED: 'selection_required',
+             profile.ALIAS_NOT_ACTIVE: 'selection_required'}.get(reason, 'unavailable')
+    return {'connection': state, 'reason': reason, 'nodes': contracts.NODES, 'writing_paused': paused}
+
+
+def _status(owner, alias=None):
     paused = _writing_paused()
     try:
-        client = profile.active_client()
-        binding = client.identity()
         revision = profile.revision()
-    except transport.ConnectionNeedsAttention as error:
-        state = 'disconnected' if str(error) == 'connection_missing' else 'unavailable'
-        return {'connection': state, 'nodes': contracts.NODES, 'writing_paused': paused}
-    except (OSError, transport.ConnectorError):
-        return {'connection': 'unavailable', 'nodes': contracts.NODES, 'writing_paused': paused}
+        client = profile.active_client(alias)
+        binding = client.identity()
+    except transport.ConnectorError as error:
+        return _status_failure(str(error), paused)
+    except OSError:
+        return _status_failure('connection_profile_io_error', paused)
     token = uuid4().hex
     with _lock:
         if len(_drafts) >= 128:
             _drafts.pop(next(iter(_drafts)))
         _drafts[_key(token, owner)] = (client, binding, monotonic() + 3600)
-    return {'connection': 'connected', 'alias': binding.alias, 'draft': token, 'revision': revision,
+    return {'connection': 'connected', 'draft': token, 'revision': revision,
             'nodes': contracts.NODES, 'writing_paused': paused}
 
 

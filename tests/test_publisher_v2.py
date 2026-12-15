@@ -277,10 +277,7 @@ class PublisherV2Tests(unittest.TestCase):
         with self.assertRaisesRegex(ObservationError, 'publication_labels_unconfirmed'):
             self.publish(replace(self.finding, reconfirmed=True))
         self.dispatch = dispatch
-        self.calls.clear()
-        with self.assertRaisesRegex(ObservationError, 'publication_labels_unconfirmed'):
-            self.publish(replace(self.finding, reconfirmed=True))
-        self.assertFalse({'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & {op for op, _ in self.calls})
+        self.assert_reconfirmation_refused_without_mutation()
         self.assertNotIn('cb-state-4-confirmed', self.labels)
 
     def test_fresh_event_can_reconfirm_identical_text_after_label_only_withdrawal(self):
@@ -383,6 +380,9 @@ class PublisherV2Tests(unittest.TestCase):
         assert self.known is not None
         body = self.known['body']['storage']
         body['value'] = body['value'].replace('Evidence state: outdated', 'Evidence state: reconfirmed')
+        self.assert_reconfirmation_refused_without_mutation()
+
+    def assert_reconfirmation_refused_without_mutation(self):
         self.calls.clear()
         with self.assertRaisesRegex(ObservationError, 'publication_labels_unconfirmed'):
             self.publish(replace(self.finding, reconfirmed=True))

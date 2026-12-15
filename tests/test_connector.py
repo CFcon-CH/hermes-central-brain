@@ -60,10 +60,10 @@ class ConnectorTests(unittest.TestCase):
             self.client.read('GET_SPACE_BY_ID', {'id': '1'}, site=SITE)
 
     def test_hermes_connection_errors_need_attention(self):
-        for code in ('ALIAS_REQUIRED', 'CONNECTION_EXPIRED'):
+        for code, reason in (('ALIAS_REQUIRED', 'ALIAS_REQUIRED'), ('CONNECTION_EXPIRED', 'connection_needs_attention')):
             with self.subTest(code=code):
                 self.responses = iter([json.dumps({'error': {'code': code}})])
-                with self.assertRaisesRegex(transport.ConnectionNeedsAttention, '^connection_needs_attention$'):
+                with self.assertRaisesRegex(transport.ConnectionNeedsAttention, f'^{reason}$'):
                     self.client.identity()
 
     def test_invalid_binding_fields_are_rejected(self):

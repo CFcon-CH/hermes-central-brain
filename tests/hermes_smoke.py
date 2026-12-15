@@ -40,11 +40,11 @@ class Fixture:
                                  'body': {'storage': {'value': '<p>A fixture page</p>'}}}
         self.mode = 'hits'
         self.tools = []
+        self.accounts = [{'connector': 'confluence', 'alias': ALIAS, 'status': 'active', 'active': True},
+                         {'connector': 'confluence', 'alias': 'other-fixture', 'status': 'pending', 'active': False}]
 
-    def status(self, args, **kwargs):
-        assert args['action'] == 'status'
-        return json.dumps({'connectors': [{'connector': 'confluence', 'enabled': True, 'connected': True,
-                                           'accounts': [{'active': True, 'alias': ALIAS}]}]})
+    def list_connectors(self):
+        return [{'connector': 'confluence', 'enabled': True, 'connected': True}]
 
     def dispatch(self, name, arguments, request_id):
         tool = name.split('__')[-1]
@@ -94,8 +94,18 @@ def desktop(home, fixture):
     prefix = '/api/plugins/central-brain/setup'
     with TestClient(app) as client:
         assert client.get(prefix + '/status').status_code == 401
+        selection = {'alias': ALIAS}
         client.headers['X-Fixture-Owner'] = 'allowed'
         status = client.get(prefix + '/status')
+        assert status.status_code == 200 and status.headers['cache-control'] == 'no-store'
+        assert status.json()['connection'] == 'connected'  # pending account does not count
+        fixture.accounts[0]['active'] = False
+        fixture.accounts[1].update(status='active', active=True)
+        failure = client.get(prefix + '/status').json()
+        assert failure['connection'] == 'selection_required' and failure['reason'] == 'ALIAS_REQUIRED', failure
+        assert not {'alias', 'draft'} & failure.keys()
+        assert client.post(prefix + '/status', json=selection, headers={'X-Fixture-Owner': ''}).status_code == 401
+        status = client.post(prefix + '/status', json=selection)
         assert status.status_code == 200 and status.headers['cache-control'] == 'no-store'
         initial = status.json()
         assert initial['connection'] == 'connected', initial
@@ -111,6 +121,7 @@ def desktop(home, fixture):
         assert client.post(prefix + '/apply', json=payload).json()['result'] == 'rejected'
         assert client.post(prefix + '/apply', json=payload | {'consent': True}).json()['result'] == 'saved'
         assert client.get(prefix + '/result', params={'draft': slug, 'operation': operation}).json()['result'] == 'saved'
+        assert client.get(prefix + '/status').json()['connection'] == 'connected'  # saved alias, not Hermes default
 
 
 def setup_cli(fixture):
@@ -204,19 +215,21 @@ def child(index):
 
     home = Path(os.environ['HERMES_HOME']).resolve()
     assert home.name == f'profile-{index}' and home.parent.name.startswith('.hermes-smoke-')
-    assert home.parent.parent == PACKAGE.parent and (home / 'plugins' / 'central-brain').is_dir()
+    assert home.parent.parent == PACKAGE and (home / 'plugins' / 'central-brain').is_dir()
     fixture = Fixture(index)
     with (patch('socket.socket.connect', new=loopback_connect),
           patch('tools.connectors.dispatch_connector_call', side_effect=fixture.dispatch),
-          patch('tools.connectors.tool.manage_connections', side_effect=fixture.status)):
+          patch('tools.connectors.connectors_available', return_value=True),
+          patch('tools.connectors.managed.managed_client', return_value=fixture),
+          patch('tools.connectors.managed.portal_accounts', return_value=fixture.accounts)):
         desktop(home, fixture)
         setup_cli(fixture)
         native_hooks(fixture)
-    print(f'Profile {index}: desktop auth, read-only Check, Apply, terminal setup, native recall and writer passed')
+    print(f'Profile {index}: desktop auth, account selection, read-only Check, Apply, terminal setup, native recall and writer passed')
 
 
 def main():
-    with TemporaryDirectory(prefix='.hermes-smoke-', dir=PACKAGE.parent) as temp, ThreadPoolExecutor(2) as pool:
+    with TemporaryDirectory(prefix='.hermes-smoke-', dir=PACKAGE) as temp, ThreadPoolExecutor(2) as pool:
         futures = []
         for index in (1, 2):
             home = Path(temp) / f'profile-{index}'
