@@ -58,14 +58,15 @@ class BoundedCalls:
 
         def work():
             try:
-                if monotonic() >= deadline:
-                    raise TimeoutError
-                value = operation(*args, **kwargs)
+                try:
+                    if monotonic() >= deadline:
+                        raise TimeoutError
+                    value = operation(*args, **kwargs)
+                finally:
+                    self._slots.release()
             except Exception as error:
-                self._slots.release()
                 reply.set_exception(error)
             else:
-                self._slots.release()
                 reply.set_result(value)
 
         try:
@@ -135,11 +136,15 @@ class BoundSearch:
         raise NotImplementedError
 
 
-def profile_rank(bound_target, bound_scope: Scope, complete, target, messages, deadline):
+def require_profile_scope(bound_target, bound_scope: Scope):
     from hermes_constants import get_hermes_home
-
-    from .search_model import gated_rank
 
     if Scope.bind(get_hermes_home(), bound_target) != bound_scope:
         raise SearchFailure('scope_mismatch')
+
+
+def profile_rank(bound_target, bound_scope: Scope, complete, target, messages, deadline):
+    from .search_model import gated_rank
+
+    require_profile_scope(bound_target, bound_scope)
     return gated_rank(complete, target, messages, deadline)

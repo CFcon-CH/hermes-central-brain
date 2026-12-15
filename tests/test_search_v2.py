@@ -58,6 +58,7 @@ class SearchV2Tests(unittest.TestCase):
             self.assertTrue(entered.is_set())
             self.assertLess(time.monotonic(), deadline)
             self.assertEqual([hit.page_id for hit in result.hits], ['12'])
+            self.assertEqual((result.ranking, result.ranking_reason), ('lexical', 'ranker_timeout_or_busy'))
             next_turn = adapter.search(fixture.scope, 'durable observation', limit=3, deadline=time.monotonic() + 2)
             self.assertEqual(next_turn, result)
             ranker.assert_called_once()
@@ -80,8 +81,8 @@ class SearchV2Tests(unittest.TestCase):
                 return reply({'results': rows, 'start': 0, 'size': 4, 'totalSize': 5,
                               '_links': fixture.origin | {'next': '/next'}})
             if name.endswith('GET_PAGE_BY_ID'):
-                return reply(fixture.known | {'id': args['id'], 'title': 'Durable observation'
-                                              if args['id'] == '14' else 'Fixture'})
+                titles = {'13': 'Unrelated', '14': 'Durable observation', '15': 'Durable note', '16': 'Observation'}
+                return reply(fixture.known | {'id': args['id'], 'title': titles[args['id']]})
             return dispatch(name, args, request_id)
 
         rank = Mock()
@@ -89,7 +90,8 @@ class SearchV2Tests(unittest.TestCase):
         adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(connector, alias='example'), rank,
                                   automatic=True)
         result = adapter.search(fixture.scope, 'durable observation', limit=3, deadline=time.monotonic() + 1)
-        self.assertEqual([hit.page_id for hit in result.hits], ['14', '13', '15'])
+        self.assertEqual([hit.page_id for hit in result.hits], ['14', '15', '16'])
+        self.assertEqual((result.ranking, result.ranking_reason), ('lexical', 'budget'))
         self.assertTrue(result.truncated)
         self.assertEqual(connector.call_count, 10)
         rank.assert_not_called()
@@ -130,6 +132,38 @@ class SearchV2Tests(unittest.TestCase):
             release.set()
             self.assertTrue(done.wait(2))
 
+    def test_automatic_ranker_failure_is_diagnostic_even_without_a_title_match(self):
+        fixture = self.fixture()
+        rank = Mock(side_effect=SearchFailure('ranker_unavailable'))
+        adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(fixture.dispatch, alias='example'), rank,
+                                  automatic=True)
+        result = adapter.search(fixture.scope, 'unrelated', limit=3, deadline=time.monotonic() + 5)
+        self.assertEqual(result.reason, 'incomplete_search')
+        self.assertFalse(result.hits)
+        self.assertEqual((result.ranking, result.ranking_reason), ('lexical', 'ranker_unavailable'))
+        rank.assert_called_once()
+
+    def test_automatic_ranker_start_failure_returns_lexical_hits(self):
+        fixture = self.fixture()
+        rank = Mock()
+        adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(fixture.dispatch, alias='example'), rank,
+                                  automatic=True)
+        with patch.object(adapter._ranks, 'call', side_effect=RuntimeError):
+            result = adapter.search(fixture.scope, 'durable observation', limit=3, deadline=time.monotonic() + 5)
+        self.assertEqual([hit.page_id for hit in result.hits], ['12'])
+        self.assertEqual((result.ranking, result.ranking_reason), ('lexical', 'ranker_unavailable'))
+        rank.assert_not_called()
+
+    def test_automatic_ranker_can_select_no_hits_without_lexical_fallback(self):
+        fixture = self.fixture()
+        rank = Mock(return_value='{"selections":[]}')
+        adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(fixture.dispatch, alias='example'), rank,
+                                  automatic=True)
+        result = adapter.search(fixture.scope, 'durable observation', limit=3, deadline=time.monotonic() + 5)
+        self.assertEqual(result.state.value, 'verified_empty')
+        self.assertEqual((result.ranking, result.ranking_reason), ('model', None))
+        rank.assert_called_once()
+
     def test_automatic_space_read_timeout_never_starts_cql(self):
         fixture = self.fixture()
         release, done = Event(), Event()
@@ -155,6 +189,41 @@ class SearchV2Tests(unittest.TestCase):
             release.set()
             self.assertTrue(done.wait(2))
 
+    def test_automatic_search_verifies_ready_body_while_first_deferred_body_stalls(self):
+        fixture = self.fixture()
+        release, done = Event(), Event()
+        labels_hint = {'start': 0, 'size': 1, 'results': [{'prefix': 'global', 'name': 'outdated'}]}
+
+        def read(name, args, request_id):
+            if name.endswith('CQL_SEARCH'):
+                rows = [{'content': {'id': page_id, 'type': 'page', 'status': 'current', 'space': {'id': '1', 'key': 'KB'},
+                                     'metadata': {'labels': labels_hint}}} for page_id in ('13', '12')]
+                return reply({'results': rows, 'start': 0, 'size': 2, 'totalSize': 2, '_links': fixture.origin})
+            if name.endswith('GET_PAGE_BY_ID') and args['id'] == '13':
+                try:
+                    release.wait(5)
+                    return reply(fixture.known | {'id': '13'})
+                finally:
+                    done.set()
+            return fixture.dispatch(name, args, request_id)
+
+        connector, rank = Mock(side_effect=read), Mock()
+        adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(connector, alias='example'), rank,
+                                  automatic=True)
+        try:
+            result = adapter.search(fixture.scope, 'durable observation', limit=3, deadline=time.monotonic() + 1)
+            self.assertFalse(done.is_set())
+            self.assertEqual([hit.page_id for hit in result.hits], ['12'])
+            self.assertTrue(result.truncated)
+            self.assertEqual(connector.call_count, 5)
+            label_reads = [call.args[1]['id'] for call in connector.call_args_list
+                           if call.args[0].endswith('GET_LABELS_FOR_PAGE')]
+            self.assertEqual(label_reads, ['12'])
+            rank.assert_not_called()
+        finally:
+            release.set()
+            self.assertTrue(done.wait(2))
+
     def test_bounded_calls_refuses_expired_starts_and_discards_late_values(self):
         calls = BoundedCalls(1)
         operation = Mock(return_value='value')
@@ -171,6 +240,12 @@ class SearchV2Tests(unittest.TestCase):
               self.assertRaises(RuntimeError)):
             calls.call(time.monotonic() + 1, operation)
         self.assertEqual(calls.call(time.monotonic() + 1, operation), 'value')
+
+    def test_bounded_calls_releases_slot_on_worker_exit(self):
+        calls = BoundedCalls(1)
+        with self.assertRaises(TimeoutError):
+            calls.call(time.monotonic() + .2, Mock(side_effect=SystemExit))
+        self.assertEqual(calls.call(time.monotonic() + 1, lambda: 'next'), 'next')
 
     def test_queued_candidate_reads_do_not_start_after_the_phase_deadline(self):
         fixture = self.fixture()

@@ -15,7 +15,7 @@ from .central_brain.onboarding import SetupError
 from .central_brain.profile_setup import NAME, active_client, configured, persist, revision, stored_config
 from .central_brain.publisher_v2 import Publisher
 from .central_brain.recall import TurnRecall
-from .central_brain.search import BoundedCalls, profile_rank
+from .central_brain.search import BoundedCalls, profile_rank, require_profile_scope
 from .central_brain.search_v2 import ConnectorSearch
 from .central_brain.setup_service import Setup
 from .central_brain.transport import Confluence, ConnectorError
@@ -172,7 +172,7 @@ def _search_adapter(config, scope, complete, client=None, *, automatic=False):
         raise SetupError('Active profile mismatch')
     rank = partial(profile_rank, config.target, scope, complete) if complete is not None else None
     return ConnectorSearch(config, scope, client or Confluence(alias=config.target.binding.alias), rank,
-                           automatic=automatic)
+                           automatic=automatic, check_scope=partial(require_profile_scope, config.target, scope))
 
 
 def _is_current(config, scope, generation):

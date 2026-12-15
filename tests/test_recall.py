@@ -48,6 +48,15 @@ class RecallTests(unittest.TestCase):
         self.assertEqual(self.builds, 1)
         self.assertEqual(len(self.search.calls), 1)
 
+    def test_last_recall_records_ranking_without_injecting_diagnostics(self):
+        self.search.result = replace(self.search.result, ranking='lexical', ranking_reason='budget')
+        self.turn(QUERY)
+        receipt = self.recall.last
+        self.assertEqual((receipt.ranking, receipt.ranking_reason), ('lexical', 'budget'))
+        self.assertIn('<central-brain-sources>', receipt.context)
+        self.assertNotIn('lexical', receipt.context)
+        self.assertNotIn('budget', receipt.context)
+
     def test_work_brief(self):
         self.assertEqual(self.turn('Arbeitsbrief: Regression bei der Auftragsverarbeitung').state, RecallState.HITS)
         self.assertEqual(self.search.calls[0][1], 'Regression bei der Auftragsverarbeitung')
