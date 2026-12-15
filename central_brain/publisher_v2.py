@@ -17,12 +17,15 @@ MARKER = 'Central Brain observation v2'
 STATES = ('assumed', 'confirmed', 'reconfirmed', OUTDATED)
 STATE_PREFIX = 'cb-state-'
 MAX_STATE_NUMBER = 999_999_999
+AUTHOR_UNVERIFIED = 'publication_author_unverified'
 RECONFIRMATION = 'Reconfirmed withdrawal sequence: '
 MIRROR_WITHDRAWAL = 'Mirror withdrawal sequence: '
+TERMINAL_WITHDRAWAL = 'Terminal withdrawal event: '
 _STATE_LABEL = re.compile(STATE_PREFIX + r'([1-9][0-9]{0,8})-(assumed|confirmed|outdated)')
 _WITHDRAWAL = re.compile(
     RECONFIRMATION + r'(0|[1-9][0-9]{0,8}) for event ([0-9a-f]{64}) at version ([1-9][0-9]{0,18})'
 )
+_TERMINAL_WITHDRAWAL = re.compile(TERMINAL_WITHDRAWAL + r'([0-9a-f]{64}) at version ([1-9][0-9]{0,18})')
 
 
 def latest_state(labels):
@@ -140,7 +143,7 @@ class Publisher:
                 return
         except ValueError:
             pass
-        self.client.pause('publication_author_unverified')
+        self.client.pause(AUTHOR_UNVERIFIED)
 
 
 class _Publication:
@@ -154,7 +157,7 @@ class _Publication:
         self.state = OUTDATED if finding.outdated else 'reconfirmed' if finding.reconfirmed else finding.evidence
         self.observed_state_number = 0
         self.reconfirmation_version: int | None = None
-        self.submitted_version: int | None = None
+        self.update_version: int | None = None
 
     def write(self, operation, **args):
         remaining(self.deadline)
@@ -226,6 +229,8 @@ class _Publication:
             raise ObservationError('reconfirmation_requires_current_evidence')
         self.title = page['title']  # Preserve the stable title, page ID, and existing links to the page.
         if self.state != 'reconfirmed' and previous[:3] == lines[:3]:
+            if self.state == OUTDATED and sequence is None:
+                self._bind_withdrawal_replay(previous, lines[4])
             return True, previous
         if self.finding.replace_page_id is None and previous[1] != lines[1]:
             raise ObservationError('title_conflict')
@@ -237,6 +242,7 @@ class _Publication:
                 if version != self.reconfirmation_version:
                     raise ObservationError('publication_labels_unconfirmed')
                 self._check_reconfirmation(number, state)
+                self.update_version = self.reconfirmation_version
                 return True, previous
             if state != OUTDATED:
                 raise ObservationError('reconfirmation_requires_outdated_label')
@@ -245,8 +251,11 @@ class _Publication:
             self.reconfirmation_version = version + 1
             marker = f'{RECONFIRMATION}{number} for event {self.key} at version {self.reconfirmation_version}'
             lines = (*lines[:6], marker, *lines[6:])
+        elif self.state == OUTDATED and sequence is None:
+            marker = f'{TERMINAL_WITHDRAWAL}{self.key} at version {version + 1}'
+            lines = (*lines[:6], marker, *lines[6:])
         try:
-            self.submitted_version = version + 1
+            self.update_version = version + 1
             self.write('UPDATE_PAGE', id=page_id, title=self.title, spaceId=self.target.space_id,
                        body=storage(lines), version={'number': version + 1})
         except ConnectionNeedsAttention:
@@ -259,16 +268,24 @@ class _Publication:
 
     def _publication_page(self, destination, page_id, created):
         client = self.owner.client
-        # A keyed reconfirmation replay resumes an earlier body mutation, unlike an ordinary duplicate.
-        number = 1 if created else (self.reconfirmation_version or self.submitted_version)
+        # Keyed directive replay resumes an earlier body mutation, unlike an ordinary duplicate.
+        number = 1 if created else self.update_version
         if not isinstance(client, ServiceConfluence) or number is None:
             return destination.page(page_id)
         try:
             page = destination.page(page_id)
         except (ValueError, TimeoutError):
-            return client.pause('publication_author_unverified')
+            return client.pause(AUTHOR_UNVERIFIED)
         self.owner.verify_author(page, number, created=created)
         return page
+
+    def _bind_withdrawal_replay(self, content, source):
+        marker = _TERMINAL_WITHDRAWAL.fullmatch(''.join(content[6:7]))
+        if marker is not None and marker[1] == self.key:
+            self.update_version = int(marker[2])
+        elif content[4] in (source, self.legacy_source) and isinstance(self.owner.client, ServiceConfluence):
+            # A same-source body without the matching binding cannot prove this event's revision.
+            self.owner.client.pause(AUTHOR_UNVERIFIED)
 
     def _event_binding(self, content, source):
         if content[2] != 'Evidence state: reconfirmed':
