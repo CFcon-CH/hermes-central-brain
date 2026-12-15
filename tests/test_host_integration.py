@@ -340,6 +340,17 @@ class HostTests(unittest.TestCase):
             plugin._observe(*args)
         hold.assert_not_called()
 
+    def test_ordinary_tracked_line_preserves_publication_error_mapping(self):
+        api, brain = self.lifecycle_fixture()
+        self.dispatch.side_effect = api.dispatch
+        plugin = sys.modules[type(brain).__module__]
+        cfg, generation = plugin.configured()
+        args = (cfg, brain.scope, generation, 'session', str(uuid4()), BRIEF, 'observed', model(FOUND), None)
+        error = sys.modules[f'{plugin.__package__}.central_brain.observation_writer'].ObservationError
+        with patch.object(plugin.TrackedPublication, 'publish', side_effect=plugin.ConnectorError('synthetic')):
+            with self.assertRaisesRegex(error, '^publication_unconfirmed$'):
+                plugin._observe(*args)
+
     def test_terminal_can_keep_saved_service_site_and_rejects_an_unknown_transport(self):
         plugin = self.plugin()
         self.seed()
@@ -636,8 +647,7 @@ class HostTests(unittest.TestCase):
         return plugin, brain
 
     def test_memory_mirror_queue_is_bounded_ordered_and_releases_writer_slots(self):
-        plugin, brain = self.foreground_writer()
-        provenance = {'session_id': 'session', 'write_origin': 'assistant_tool', 'execution_context': 'foreground'}
+        brain, plugin, provenance = self.mirror_fixture()
         for _ in range(4):
             self.assertTrue(brain._writer_slots.acquire(blocking=False))
         with self.assertLogs(plugin.logger, 'WARNING') as busy:
@@ -677,6 +687,48 @@ class HostTests(unittest.TestCase):
                          'Central Brain memory mirror: writer_unavailable: RuntimeError')
         self.assertEqual(received, [('first', BRIEF), ('second', revised)])
         self.assertTrue(brain._writer_slots.acquire(blocking=False))
+
+    def test_mirror_drain_releases_slots_even_on_base_exception(self):
+        brain, plugin, provenance = self.queued_mirror()
+        with patch.object(plugin, '_observe', side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                self.spawn.call_args.args[0]()
+        for _ in range(4):
+            self.assertTrue(brain._writer_slots.acquire(blocking=False))
+        brain._writer_slots.release()
+        self.spawn.reset_mock()
+        brain.on_memory_write('add', 'memory', BRIEF, metadata=provenance)
+        self.spawn.assert_called_once()
+
+    def test_mirror_drops_old_queue_on_switch_and_shutdown(self):
+        for shutdown in (False, True):
+            with self.subTest(shutdown=shutdown):
+                brain, plugin, provenance = self.queued_mirror()
+                drain = self.spawn.call_args.args[0]
+                if shutdown:
+                    brain.shutdown()
+                else:
+                    brain.on_session_switch('next-session')
+                    brain.on_turn_start(1, 'Synthetic fixture turn')
+                    brain.on_memory_write('add', 'memory', BRIEF, metadata=provenance | {'session_id': 'next-session'})
+                with patch.object(plugin, '_observe') as observe:
+                    drain()
+                sessions = [call.kwargs['mirror'].session_id for call in observe.call_args_list]
+                self.assertEqual(sessions, [] if shutdown else ['next-session'])
+
+    def queued_mirror(self):
+        brain, plugin, provenance = self.mirror_fixture()
+        brain.on_memory_write('add', 'memory', BRIEF, metadata=provenance)
+        return brain, plugin, provenance
+
+    def mirror_fixture(self):
+        self.seed()
+        plugin = self.plugin()
+        brain = plugin.CentralBrain(writer_complete=model(FOUND))
+        brain.initialize('session', hermes_home=self.home, agent_context='primary')
+        brain.on_turn_start(1, 'Synthetic fixture turn')
+        provenance = {'session_id': 'session', 'write_origin': 'assistant_tool', 'execution_context': 'foreground'}
+        return brain, plugin, provenance
 
     def deliver_lifecycle(self, brain, verb, messages):
         self.spawn.reset_mock()

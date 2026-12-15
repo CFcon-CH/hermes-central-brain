@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from threading import Lock
@@ -17,6 +17,7 @@ from .contracts import SearchState
 
 from .observation_writer import (MAX_CANDIDATES, ObservationError, ObservationWriter, marked_brief, remaining,
                                  safe_brief)
+from .publisher_v2 import publication_errors
 from .recall import _input, _plan
 
 POST_CREATE_RESERVE = 20.0
@@ -64,11 +65,7 @@ def _directive_uid(messages, normalized):
         return uid
     return None
 
-def publication_key(evidence, finding):
-    return _brief_key(evidence, finding.observation)
-
-
-def _brief_key(evidence, brief):
+def publication_key(evidence, brief):
     fields = ('central-brain-observation-v2', evidence.scope.site_id, evidence.scope.space_id,
               evidence.instance_id, evidence.session_id, evidence.turn_id, brief)
     return hashlib.sha256(json.dumps(fields, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
@@ -92,11 +89,14 @@ def run_observation(config, scope, evidence, complete, make_publisher, *, search
     work = deadline - POST_CREATE_RESERVE
     prior = None
     if tracked is not None:
+        if tracked.abandoned():
+            return None
         mirror = tracked.mirror
         withdraw = mirror is not None and mirror.withdraw
-        key = _brief_key(evidence, evidence.sanitized_brief)
+        key = publication_key(evidence, evidence.sanitized_brief)
         if tracked.claim is not None and not (withdraw and tracked.claim.state == 'active'):
-            return tracked.replay(key)
+            with publication_errors(enabled=mirror is None):
+                return tracked.replay(key)
         prior = tracked.prior_page()
         if withdraw:
             return tracked.publish(None, key, prior)
@@ -108,9 +108,10 @@ def run_observation(config, scope, evidence, complete, make_publisher, *, search
     finding, = findings  # Provisional schema allows at most one finding per admitted brief.
     if not is_current():
         raise ObservationError('auto_write_disabled_or_reconfigured')
-    key = publication_key(evidence, finding)
+    key = publication_key(evidence, finding.observation)
     if tracked is not None:
-        return tracked.publish(finding, key, prior)
+        with publication_errors(enabled=tracked.mirror is None):
+            return tracked.publish(finding, key, prior)
     return make_publisher().publish(scope, finding, idempotency_key=key, deadline=deadline)
 
 
@@ -127,16 +128,22 @@ class Journal:
     def path(self):
         return self._path
 
-    def _apply(self, ddl, statement, params, select, deadline):
+    @contextmanager
+    def transaction(self, deadline=None):
         try:
-            with closing(sqlite3.connect(self._path, timeout=min(2, remaining(deadline)))) as db, db:
-                db.execute(ddl)
-                changed = db.execute(statement, params).rowcount
-                if select is not None:
-                    return db.execute(select).fetchone()[0]
-                return changed == 1
+            timeout = 2 if deadline is None else min(2, remaining(deadline))
+            with closing(sqlite3.connect(self._path, timeout=timeout)) as db, db:
+                yield db
         except sqlite3.Error:
             raise ObservationError('publication_journal_unavailable') from None
+
+    def _apply(self, ddl, statement, params, select, deadline):
+        with self.transaction(deadline) as db:
+            db.execute(ddl)
+            changed = db.execute(statement, params).rowcount
+            if select is not None:
+                return db.execute(select).fetchone()[0]
+            return changed == 1
 
     def instance_id(self, deadline):
         return self._apply('CREATE TABLE IF NOT EXISTS instance (slot INTEGER PRIMARY KEY, id TEXT NOT NULL)',
@@ -162,10 +169,7 @@ class Journal:
                 return True
         if not self._path.exists():
             return False
-        try:
-            with closing(sqlite3.connect(self._path, timeout=2)) as db:
-                table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='connection_hold'").fetchone()
-                return table is not None and db.execute(
-                    'SELECT 1 FROM connection_hold WHERE generation=?', (generation,)).fetchone() is not None
-        except sqlite3.Error:
-            raise ObservationError('publication_journal_unavailable') from None
+        with self.transaction() as db:
+            table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='connection_hold'").fetchone()
+            return table is not None and db.execute(
+                'SELECT 1 FROM connection_hold WHERE generation=?', (generation,)).fetchone() is not None
