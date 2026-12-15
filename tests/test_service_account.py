@@ -108,18 +108,26 @@ class CheckTest(unittest.TestCase):
         self.oauth = OAuthFixture()
         self.client = self.oauth.client
         request = self.oauth.request
-        self.node = {'id': '9', 'spaceId': '4', 'status': 'current', 'title': 'Operations'}
+        self.node: dict[str, object] = {'id': '9', 'spaceId': '4', 'status': 'current', 'title': 'Operations'}
+        self.probes = []
         self.stamp = 0
         self.client.credential_revision = lambda: self.stamp
         self.draft = {'space_id': '4', 'space_key': 'FIXTURE', 'auto_write': False, 'recall': False}
 
         def reads(method, url, **kwargs):
+            self.probes.append((method, url))
+            if self.oauth.failure.get(url):
+                return request(method, url, **kwargs)
             if url.endswith('/spaces/4'):
                 return {'id': '4', 'key': 'FIXTURE', 'status': 'current', 'name': 'Fixture', 'homepageId': '2'}
             if '/search?' in url:
                 return {'results': [], 'size': 0, 'totalSize': 0, 'start': 0}
             if '/pages/9?' in url:
                 return self.node
+            if '/pages/2?' in url:
+                return self.node | {'id': '2'}
+            if url.endswith('/labels?limit=1'):
+                return {'results': []}
             return request(method, url, **kwargs)
 
         self.client._request = reads
@@ -136,6 +144,33 @@ class CheckTest(unittest.TestCase):
         with self.assertRaisesRegex(ConnectionNeedsAttention, '^service_account_required$'):
             draft_config(Binding(None, self.oauth.account, self.oauth.site), write)
         self.assertFalse(any(method != 'GET' and not url.endswith('/oauth/token') for method, url, _ in self.oauth.calls))
+
+    def test_check_probes_unadvertised_read_scopes_and_notices_only_for_writes(self):
+        self.oauth.omit_scope = True
+        model = {'provider': 'fixture', 'model': 'fixture'}
+        recall = self.draft | {'recall': True, 'ranker': model}
+        states = {}
+        self.assertFalse(check(self.client, recall, progress=states.__setitem__).write_enabled)
+        notice = 'service_account_write_scopes_unverified'
+        self.assertNotIn(notice, states)
+        self.assertTrue(any('/pages/2?' in url for _, url in self.probes))
+        self.assertFalse(any('/labels?' in url for _, url in self.probes))
+        self.node.update(authorId=self.oauth.account, version={'authorId': self.oauth.account})
+        write = recall | {'auto_write': True, 'writer': model, 'nodes': {'Operations': '9'}}
+        persist = Mock(return_value='saved')
+        setup = Setup(lambda: 'revision', persist)
+        verified = setup.verify('profile', 'caller', self.client, self.oauth.binding, write, 'revision', states.__setitem__)
+        self.assertEqual(states[notice], 'notice')
+        self.assertEqual(setup.apply('profile', 'caller', verified.id, 'fixture', True), 'saved')
+        self.assertTrue(any(url.endswith('/labels?limit=1') for _, url in self.probes))
+        self.assertFalse(any(method != 'GET' and not url.endswith('/oauth/token') for method, url in self.probes))
+        for part, scope in (('/user/current', 'content-details'), ('/search?', 'content-details'),
+                            ('/spaces/4', 'space'), ('/pages/9?', 'page'), ('/labels?', 'label')):
+            with self.subTest(scope=part):
+                url = next(url for _, url in self.probes if part in url)
+                self.oauth.failure[url] = [403]
+                with self.assertRaisesRegex(ConnectionNeedsAttention, f'^service_account_scope_missing:read:{scope}:confluence$'):
+                    check(self.client, write)
 
     def test_stale_apply_after_edit_or_credential_rotation_requires_new_check(self):
         persist = Mock(return_value='saved')

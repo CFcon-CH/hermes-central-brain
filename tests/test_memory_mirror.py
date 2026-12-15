@@ -108,6 +108,7 @@ class MirrorPublicationTests(unittest.TestCase):
         self.home = self.new_home()
         self.deadline = time.monotonic() + 60
         self.generation = 'fixture-generation'
+        self.scopes = PUBLISH_SCOPES
 
     def new_home(self):
         return Path(self.enterContext(TemporaryDirectory(dir=Path.cwd())))
@@ -129,7 +130,7 @@ class MirrorPublicationTests(unittest.TestCase):
                                 brief if event is None else event.brief, '2026-01-01T00:00:00Z')
         binding = config.target.binding
         assert isinstance(binding, ServiceBinding)
-        wire = service_fixture(self.cloud.dispatch, PUBLISH_SCOPES, WireError, alias='example', account=binding.account_id)
+        wire = service_fixture(self.cloud.dispatch, self.scopes, WireError, alias='example', account=binding.account_id)
         session = Session(lambda: Credentials('fixture', 'fixture'), lambda: 0, wire)
         client = ServiceConfluence(binding.identity, binding.account_id, binding.site, session, cloud=binding.cloud_id,
                                    request=wire, is_current=current, suspend=lambda: journal.suspend(self.generation))
@@ -174,6 +175,30 @@ class MirrorPublicationTests(unittest.TestCase):
             self.deliver()
         self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
         self.assertFalse(self.cloud.mutations('ADD_CONTENT_LABEL'))
+
+    def test_first_denied_write_with_omitted_scope_blocks_unrelated_publication(self):
+        self.scopes = None
+        original = self.cloud.dispatch
+        attempted = []
+
+        def deny_create(name, args, key):
+            if name.endswith('CREATE_PAGE'):
+                attempted.append(True)
+                raise WireError(403)
+            return original(name, args, key)
+
+        with (patch.object(self.cloud, 'dispatch', side_effect=deny_create),
+              self.assertRaisesRegex(ConnectionNeedsAttention, '^service_account_scope_missing:write$')):
+            self.deliver()
+        self.assertEqual(attempted, [True])
+        self.assertFalse(self.cloud.mutations('ADD_CONTENT_LABEL'))
+        self.assertTrue(Journal(self.home).suspended(self.generation))
+        unrelated = 'The synthetic scheduler has a separate worker.'
+        with self.assertRaisesRegex(ObservationError, '^auto_write_disabled_or_reconfigured$'):
+            self.deliver(brief=unrelated)
+        self.assertFalse(self.cloud.mutations('CREATE_PAGE'))
+        self.generation = uuid4().hex
+        self.assertFalse(self.deliver(brief=unrelated).duplicate)
 
     def test_unproven_publication_persists_hold_without_repeating_mutations(self):
         kinds = {'create': 'CREATE_PAGE', 'update': 'UPDATE_PAGE', 'label': 'ADD_CONTENT_LABEL',

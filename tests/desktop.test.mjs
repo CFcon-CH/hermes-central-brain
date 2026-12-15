@@ -156,6 +156,16 @@ test('Check and Review do not save; Apply uses the checked write-enabled draft',
   ui.unmount();
 });
 
+test('Review shows the anonymous notice when write scopes were not advertised', async () => {
+  const notice = 'service_account_write_scopes_unverified';
+  const ui = fixture({ check: ({ values }) => ({ ok: true, verification: 'verified', stages: { [notice]: 'notice' },
+    summary: { target: { space_id: '1', nodes: values.nodes }, features: values,
+      ranker: values.ranker, writer: values.writer } }) });
+  await throughCheck(ui, true);
+  ui.text(notice);
+  assert.equal(ui.button('Apply').disabled, false);
+});
+
 test('an uncertain Apply is reconciled once, not submitted again', async () => {
   const ui = fixture({ apply: () => { throw new Error('lost response'); } });
   await throughCheck(ui, false);

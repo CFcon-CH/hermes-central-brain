@@ -16,10 +16,11 @@ API_ORIGIN = 'https://api.atlassian.com'
 DETAILS = 'read:content-details:confluence'
 SPACE = 'read:space:confluence'
 PAGE = 'read:page:confluence'
+LABEL = 'read:label:confluence'
 SCOPES = {'GET_CURRENT_USER': (DETAILS,), 'CQL_SEARCH': (DETAILS,), 'GET_SPACES': (SPACE,),
           'GET_SPACE_BY_ID': (SPACE,), 'GET_PAGE_BY_ID': (PAGE,), 'GET_LABELS_FOR_PAGE': (PAGE,),
           'CREATE_PAGE': ('write:page:confluence',), 'UPDATE_PAGE': ('write:page:confluence',),
-          'ADD_CONTENT_LABEL': ('read:label:confluence', 'write:label:confluence')}
+          'ADD_CONTENT_LABEL': (LABEL, 'write:label:confluence')}
 RECALL_SCOPES = (DETAILS, SPACE, PAGE)
 PUBLISH_SCOPES = (*RECALL_SCOPES, *SCOPES['CREATE_PAGE'], *SCOPES['ADD_CONTENT_LABEL'])
 _BINDING_MISMATCH = 'connection_binding_mismatch'
@@ -29,9 +30,12 @@ _V1 = '/wiki/rest/api'
 
 
 def _scopes(token, required):
+    if token.scopes is None:
+        return False
     for scope in required:
         if scope not in token.scopes:
             raise ConnectionNeedsAttention('service_account_scope_missing:' + scope)
+    return True
 
 
 def _read_route(operation, args):
@@ -166,9 +170,17 @@ class ServiceConfluence:
                 raise ConnectionNeedsAttention('publication_author_unverified') from None
             raise
 
+    def _get(self, path, scope, cloud, token, deadline, *, params=None):
+        advertised = _scopes(token, (scope,))
+        try:
+            return self._gateway('GET', path, cloud=cloud, token=token, deadline=deadline, params=params)
+        except WireError as error:
+            if not advertised and error.status == 403:
+                raise ConnectionNeedsAttention('service_account_scope_missing:' + scope) from None
+            raise
+
     def _account_at(self, cloud, token, deadline):
-        _scopes(token, SCOPES['GET_CURRENT_USER'])
-        user = self._gateway('GET', _V1 + '/user/current', cloud=cloud, token=token, deadline=deadline)
+        user = self._get(_V1 + '/user/current', DETAILS, cloud, token, deadline)
         if user.get('type') != 'known' or user.get('accountId') != self._account:
             raise ConnectionNeedsAttention(_BINDING_MISMATCH)
         return ServiceBinding(self._identity, self._account, self._site, cloud)
@@ -198,8 +210,13 @@ class ServiceConfluence:
         return self._read_authenticated(self._until(), lambda binding, _token: binding)
 
     def check_scopes(self, auto_write):
-        self._read_authenticated(self._until(), lambda _, token: _scopes(
+        return self._read_authenticated(self._until(), lambda _, token: _scopes(
             token, PUBLISH_SCOPES if auto_write else RECALL_SCOPES))
+
+    def check_label_scope(self):
+        deadline = self._until()
+        self._read_authenticated(deadline, lambda binding, token: self._get(
+            _V2 + '/labels', LABEL, binding.cloud_id, token, deadline, params={'limit': 1}))
 
     def read(self, operation, args, *, site=None):
         return self._read(operation, args, site, retry=True)
@@ -214,8 +231,8 @@ class ServiceConfluence:
             return {'type': 'known', 'accountId': binding.account_id, '_links': {'base': binding.site}}
 
         def read_bound(binding, token):
-            _scopes(token, SCOPES[operation])
-            return self._gateway('GET', path, cloud=binding.cloud_id, token=token, deadline=deadline, params=params)
+            scope, = SCOPES[operation]
+            return self._get(path, scope, binding.cloud_id, token, deadline, params=params)
 
         data = self._read_authenticated(deadline, read_bound, retry=retry)
         if operation == 'CQL_SEARCH':
@@ -298,12 +315,15 @@ class ServiceConfluence:
             try:
                 response = self._session.use_if_current(token, deadline, dispatch)
             except WireError as error:
-                self._mutation_error(operation, token, deadline, error.status)
+                self._mutation_error(operation, token, deadline, error)
             if response is not None:
                 return response
         return self.pause(_NEEDS_ATTENTION)
 
-    def _mutation_error(self, operation, token, deadline, status) -> NoReturn:
+    def _mutation_error(self, operation, token, deadline, error) -> NoReturn:
+        status = error.status
+        if error.scope_denied or (status == 403 and token.scopes is None):
+            raise ConnectionNeedsAttention('service_account_scope_missing:write') from None
         if status in (401, 403):
             if status == 401:
                 self._session.reject(token, deadline)

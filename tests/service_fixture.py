@@ -9,7 +9,8 @@ def service_fixture(dispatch, scopes, wire_error, *, alias='fixture', account='p
         path = parsed.path
         if path.endswith('/oauth/token'):
             assert method == 'POST' and 'Authorization' not in headers
-            return {'access_token': 'fixture', 'expires_in': 900, 'token_type': 'Bearer', 'scope': ' '.join(scopes)}
+            grant = {'access_token': 'fixture', 'expires_in': 900, 'token_type': 'Bearer'}
+            return grant if scopes is None else grant | {'scope': ' '.join(scopes)}
         if path.endswith('/_edge/tenant_info'):
             assert method == 'GET' and 'Authorization' not in headers
             return {'cloudId': 'fixture-cloud'}

@@ -103,6 +103,11 @@ function StatusRows({ nodes, stages }) {
     jsx('li', { children: `${name}: ${stages[name] ?? 'Not run'}` }, name)) });
 }
 
+function WriteScopeNotice({ stages }) {
+  const code = 'service_account_write_scopes_unverified';
+  return stages[code] === 'notice' ? jsx('p', { role: 'status', children: code }) : null;
+}
+
 export function Settings({ ctx }) {
   const api = actions(ctx);
   const live = useRef(true);
@@ -276,10 +281,12 @@ export function Settings({ ctx }) {
       button(expanded ? 'Show fewer nodes' : 'Show more nodes', () => setExpanded(!expanded), busy),
     ] }),
     Check: () => jsxs('div', { className: 'grid gap-2', children: [jsx('p', { children: checkLimits }),
+      jsx(WriteScopeNotice, { stages }),
       jsx(StatusRows, { nodes: draft.auto_write ? Object.keys(draft.nodes).filter((name) => draft.nodes[name].trim()) : [], stages }),
       button('Check', check, busy)] }),
     Review: () => jsxs('div', { className: 'grid gap-2', children: [
       review(checked.summary, choices.find((row) => row.id === checked.summary.target.space_id)),
+      jsx(WriteScopeNotice, { stages }),
       jsx('p', { children: checkLimits }),
     ] }),
   };

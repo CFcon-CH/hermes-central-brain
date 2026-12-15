@@ -45,8 +45,9 @@ class FixtureHttpError(Exception):
     pass
 
 
-def oauth_fixture(fixture):
-    wire = service_fixture(fixture.dispatch, SCOPES, FixtureHttpError, alias=ALIAS, account='fixture-account')
+def oauth_fixture(fixture, *, omit_scope):
+    wire = service_fixture(fixture.dispatch, None if omit_scope else SCOPES, FixtureHttpError,
+                           alias=ALIAS, account='fixture-account')
     grants = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -58,7 +59,13 @@ def oauth_fixture(fixture):
             body = self.rfile.read(int(self.headers.get('Content-Length', 0))) or None
             if hostname == 'auth.atlassian.com':
                 grants.append(True)
-            data = wire(self.command, f'https://{hostname}/{path}', headers=self.headers, body=body, deadline=None)
+            if path.endswith('/api/v2/labels?limit=1'):
+                assert self.command == 'GET' and hostname == 'api.atlassian.com'
+                assert self.headers.get('Authorization') == 'Bearer fixture'
+                data = {'results': []}
+            else:
+                data = wire(self.command, f'https://{hostname}/{path}', headers=self.headers, body=body, deadline=None)
+
             raw = json.dumps(data).encode()
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
@@ -177,7 +184,19 @@ def desktop(home, fixture):
         assert client.post(prefix + '/status', json=legacy).json()['connection'] == 'connected'
 
 
-def setup_cli(fixture):
+def fixture_credential_reason(plugin, path):
+    # Use the same validator from the disposable plugin copy, never print native errors.
+    with patch.object(sys, 'path', [str(plugin), *sys.path]):
+        from central_brain.credential_file import CredentialFile, _CredentialFileError
+
+    try:
+        CredentialFile(path).read()
+    except _CredentialFileError as error:
+        return error._reason
+    return 'file_passed'
+
+
+def setup_cli(fixture, plugin, credential, *, omit_scope):
     from hermes_cli.main import main
 
     answers = ['', 'codex', fixture.site, fixture.space['id'], 'yes', 'yes', 'fixture', 'ranking', 'fixture', 'writing',
@@ -192,7 +211,10 @@ def setup_cli(fixture):
     if 'Saved.' not in output:
         failure = re.search(r'^Connection needs attention \(([a-z_]+(?::[a-z:-]+)?)\)\.', output, re.MULTILINE)
         reason = failure[1] if failure else 'no_connection_reason'
+        if reason == 'credentials_invalid':
+            reason += ':' + fixture_credential_reason(plugin, credential)
         raise AssertionError(f'Native OAuth setup did not save ({reason})')
+    assert ('service_account_write_scopes_unverified: notice' in output) == omit_scope
 
 
 def native_memory_mirror(agent, provider):
@@ -324,10 +346,12 @@ def child(index):
 
     from hermes_cli.config import load_config, save_config
     config = load_config()
+    credential = Path(os.environ.pop('FIXTURE_CREDENTIAL_FILE'))
     config.setdefault('memory', {})['service_accounts'] = {
-        'codex': {'credentials_file': os.environ.pop('FIXTURE_CREDENTIAL_FILE'), 'account_id': 'fixture-account'}}
+        'codex': {'credentials_file': str(credential), 'account_id': 'fixture-account'}}
     save_config(config)
-    server, thread, opener, grants = oauth_fixture(fixture)
+    omit_scope = index == 2
+    server, thread, opener, grants = oauth_fixture(fixture, omit_scope=omit_scope)
     try:
         with (patch('socket.socket.connect', new=loopback_connect),
               patch.object(OpenerDirector, 'open', opener),
@@ -337,7 +361,7 @@ def child(index):
               patch('tools.connectors.managed.portal_accounts', return_value=fixture.accounts)):
             desktop(home, fixture)
             legacy.reset_mock()
-            setup_cli(fixture)
+            setup_cli(fixture, home / 'plugins' / 'central-brain', credential, omit_scope=omit_scope)
             native_hooks(fixture)
             assert grants
             legacy.assert_not_called()
@@ -356,14 +380,16 @@ def provision_fixture(directory):
     if os.name == 'nt':
         raw = subprocess.check_output(['whoami', '/user', '/fo', 'csv', '/nh'], text=True)
         sid = next(csv.reader(raw.strip().splitlines()))[1]
-        subprocess.run(['icacls', str(file), '/inheritance:r', '/grant:r', f'*{sid}:(R)'], check=True,
+        subprocess.run(['icacls', str(file), '/inheritance:r', '/grant:r', f'*{sid}:(R)', '*S-1-5-32-544:(F)',
+                        '*S-1-5-18:(F)'], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return file
 
 
 def main():
     with (TemporaryDirectory(prefix='.hermes-smoke-', dir=PACKAGE) as temp,
-          TemporaryDirectory(prefix='central-brain-fixture-') as provisioning, ThreadPoolExecutor(2) as pool):
+          TemporaryDirectory(prefix='central-brain-fixture-', dir=os.environ.get('RUNNER_TEMP')) as provisioning,
+          ThreadPoolExecutor(2) as pool):
         futures = []
         for index in (1, 2):
             home = Path(temp) / f'profile-{index}'
