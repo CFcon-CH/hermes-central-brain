@@ -2,13 +2,12 @@
 from dataclasses import dataclass, field
 from http.client import HTTPException
 import json
-from math import isfinite
 import re
 from threading import Lock
 from time import monotonic
 from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, parse_http_list
 
 from .transport import ConnectionNeedsAttention
 
@@ -17,6 +16,7 @@ RESPONSE_LIMIT = 2_000_000
 CREDENTIAL_LIMIT = 16_384
 _TOKEN = re.compile(r'[a-zA-Z0-9._~+/=-]{1,16384}')
 _NEXT = re.compile(r'<([^<>]+)>\s*;\s*rel\s*=\s*(?:"next"|next)(?:\s*[,;]|\s*$)', re.IGNORECASE)
+_SCOPE_DENIAL = re.compile(r'error\s*=\s*"insufficient_scope"', re.IGNORECASE)
 
 
 @dataclass(frozen=True, repr=False)
@@ -41,14 +41,20 @@ def parse_credentials(raw):
 
 
 class WireError(Exception):
-    def __init__(self, status=0):
+    def __init__(self, status=0, *, scope_denied=False):
         super().__init__('http_unavailable')
         self.status = status
+        self.scope_denied = scope_denied
 
 
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def _insufficient_scope(challenge):
+    scheme, _, params = challenge.partition(' ')
+    return scheme.lower() == 'bearer' and any(_SCOPE_DENIAL.fullmatch(param) for param in parse_http_list(params))
 
 
 def https_request(method, url, *, headers, body, deadline):
@@ -78,8 +84,9 @@ def https_request(method, url, *, headers, body, deadline):
             data['_next_header'] = successors[0]
         return data
     except HTTPError as error:
+        challenges = error.headers.get_all('WWW-Authenticate', ()) if error.headers is not None else ()
         error.close()
-        raise WireError(error.code) from None
+        raise WireError(error.code, scope_denied=any(_insufficient_scope(value) for value in challenges)) from None
     except (OSError, HTTPException, ValueError, TypeError, RecursionError):
         raise WireError(status) from None
 
@@ -88,7 +95,7 @@ def https_request(method, url, *, headers, body, deadline):
 class Token:
     value: str = field(repr=False)
     expires: float
-    scopes: frozenset[str]
+    scopes: frozenset[str] | None
 
 
 class Session:
@@ -134,14 +141,15 @@ class Session:
             del credentials
         if not isinstance(data, dict):
             raise ConnectionNeedsAttention('token_unavailable')
-        value, kind, ttl, scope = (data.get(key) for key in ('access_token', 'token_type', 'expires_in', 'scope'))
+        value, kind, ttl = (data.get(key) for key in ('access_token', 'token_type', 'expires_in'))
         if not isinstance(value, str) or not _TOKEN.fullmatch(value) or str(kind).lower() != 'bearer':
             raise ConnectionNeedsAttention('token_unavailable')
-        # No expiry means the grant may only be used by its immediate caller.
-        expires = start
-        if type(ttl) in (int, float) and 0 < ttl <= 10**9 and isfinite(ttl):
-            expires += ttl - min(30, ttl / 10)
-        return Token(value, expires, frozenset(scope.split()) if isinstance(scope, str) else frozenset())
+        if type(ttl) not in (int, float) or not 0 < ttl <= 10**9:
+            raise ConnectionNeedsAttention('token_unavailable')
+        expires = start + (ttl - min(30, ttl / 10))
+        scope = data.get('scope')
+        scopes = frozenset(scope.split() if isinstance(scope, str) else ()) if 'scope' in data else None
+        return Token(value, expires, scopes)
 
     def reject(self, token, deadline):
         self._acquire(deadline)

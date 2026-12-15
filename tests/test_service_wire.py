@@ -28,6 +28,21 @@ class Response(BytesIO):
 
 
 class WireTests(TestCase):
+    def test_wire_recognizes_only_the_standard_insufficient_scope_marker(self):
+        for challenge, expected in ((None, False), ('Bearer realm="fixture"', False),
+                                    ('Basic error="insufficient_scope"', False),
+                                    ('Bearer realm="fixture, error=insufficient_scope"', False),
+                                    ('Bearer error="insufficient_scope", scope="fixture"', True)):
+            headers = Message()
+            if challenge is not None:
+                headers['WWW-Authenticate'] = challenge
+            reply = HTTPError(TOKEN_ENDPOINT, 401, 'fixture', headers, BytesIO())
+            with (patch('central_brain.service_account.build_opener') as opener,
+                  self.assertRaisesRegex(WireError, '^http_unavailable$') as caught):
+                opener.return_value.open.side_effect = reply
+                https_request('GET', TOKEN_ENDPOINT, headers={}, body=None, deadline=monotonic() + 1)
+            self.assertIs(caught.exception.scope_denied, expected)
+
     def test_https_bounds_response_and_closes_errors(self):
         expect = {'_next_header': '/wiki/api/v2/spaces?cursor=next'}
         valid = '<' + expect['_next_header'] + '>; rel="next"'
@@ -70,8 +85,9 @@ class OAuthFixture:
         self.site, self.cloud, self.account = SITE, CLOUD, ACCOUNT
         self.binding = ServiceBinding('codex', ACCOUNT, SITE, CLOUD)
         self.stamp, self.clock, self.grants = 0, 0, 0
-        self.scope = ' '.join(PUBLISH_SCOPES)
-        self.expiry = 60
+        self.scope: str | None = ' '.join(PUBLISH_SCOPES)
+        self.omit_scope = False
+        self.expiry: int | float | None = 60
         self.calls = []
         self.response = self.replace = self.last = None
         self.failure = {}
@@ -86,11 +102,12 @@ class OAuthFixture:
     def request(self, method, url, *, headers, body, deadline):
         self.calls.append((method, url, headers.get('Authorization')))
         if self.failure.get(url):
-            raise WireError(self.failure[url].pop(0))
+            fault = self.failure[url].pop(0)
+            raise fault if isinstance(fault, WireError) else WireError(fault)
         if url == TOKEN_ENDPOINT:
             self.grants += 1
             return {'access_token': f'fixture-{self.grants}', 'expires_in': self.expiry,
-                    'token_type': 'Bearer', 'scope': self.scope}
+                    'token_type': 'Bearer'} | ({} if self.omit_scope else {'scope': self.scope})
         if url.endswith('/_edge/tenant_info'):
             return {'cloudId': self.cloud, 'site': self.site}
         if url.endswith('/user/current'):
@@ -121,16 +138,16 @@ class TransportTests(TestCase):
 
     def test_token_validation_and_expiry_fail_closed(self):
         for data in ([], {}, {'access_token': 'unsafe token', 'token_type': 'bearer'},
-                     {'access_token': 'fixture', 'token_type': 'other'}):
+                     {'access_token': 'fixture', 'token_type': 'other'},
+                     {'access_token': 'fixture', 'token_type': 'bearer'}):
             session = Session(lambda: Credentials('fixture', 'fixture'), lambda: 0, Mock(return_value=data))
             with self.assertRaisesRegex(ConnectionNeedsAttention, '^token_unavailable$'):
                 session.token(monotonic() + 1)
         for ttl in (None, float('inf'), float('nan'), 0, True):
             fixture = OAuthFixture()
-            fixture.expiry, fixture.scope = ttl, None
-            self.assertFalse(fixture.session.token(10).scopes)
-            fixture.session.token(10)
-            self.assertEqual(fixture.grants, 2)
+            fixture.expiry = ttl
+            with self.assertRaisesRegex(ConnectionNeedsAttention, '^token_unavailable$'):
+                fixture.session.token(10)
         for status in (400, 500):
             fixture = OAuthFixture()
             fixture.failure[TOKEN_ENDPOINT] = [status]
@@ -266,6 +283,27 @@ class TransportTests(TestCase):
         with self.assertRaisesRegex(ConnectionNeedsAttention, '^connection_needs_attention$'):
             fixture.mutate()
 
+    def test_unadvertised_write_scope_denial_latches_without_readback_or_retry(self):
+        self._assert_write_scope_hold(403, omit_scope=True)
+
+    def test_explicit_scope_denial_latches_even_on_non_403_status(self):
+        self._assert_write_scope_hold(WireError(401, scope_denied=True), omit_scope=False)
+
+    def _assert_write_scope_hold(self, fault, *, omit_scope):
+        fixture = OAuthFixture()
+        fixture.omit_scope = omit_scope
+        path = fixture.guard_url().split('/wiki/', 1)[0] + '/wiki/rest/api/content/' + LABEL['id'] + '/label'
+        fixture.failure[path] = [fault]
+        with self.assertRaisesRegex(ConnectionNeedsAttention, '^service_account_scope_missing:write$'):
+            fixture.mutate(self.fail)
+        self.assertEqual(fixture.holds, [True])
+        self.assertEqual([url for method, url, _ in fixture.calls if method == 'POST' and url != TOKEN_ENDPOINT], [path])
+        snapshot = fixture.calls[:]
+        with self.assertRaisesRegex(ConnectionNeedsAttention, '^connection_needs_attention$'):
+            fixture.mutate(self.fail)
+        self.assertEqual(fixture.calls, snapshot)
+        self.assertEqual(fixture.client.identity(), fixture.binding)
+
     def test_proof_from_a_superseded_generation_cannot_suspend_its_replacement(self):
         fixture = OAuthFixture()
 
@@ -337,6 +375,13 @@ class TransportTests(TestCase):
         fixture.stamp += 1
         with self.assertRaisesRegex(ConnectionNeedsAttention, '^service_account_scope_missing:read:content-details:confluence$'):
             fixture.client.identity()
+
+    def test_present_but_empty_scope_is_not_an_unadvertised_grant(self):
+        for scope in ('', None):
+            fixture = OAuthFixture()
+            fixture.scope = scope
+            with self.assertRaisesRegex(ConnectionNeedsAttention, '^service_account_scope_missing:read:content-details:confluence$'):
+                fixture.client.identity()
 
     def test_rebuilds_pagination_at_bound_gateway(self):
         fixture = OAuthFixture()

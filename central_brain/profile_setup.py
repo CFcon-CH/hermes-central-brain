@@ -189,7 +189,7 @@ def configured():
 
 
 def write_confirmation(memory, config):
-    """Invalidate manual edits to a checked binding or its local provisioning."""
+    """Detect accidental edits to a checked binding; trust the local profile owner."""
     try:
         profile = os.path.normcase(str(_home()))
         value = json.dumps([profile, memory.get(GENERATION), config.to_dict(), memory.get('service_accounts')],

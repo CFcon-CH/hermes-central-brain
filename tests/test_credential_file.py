@@ -14,6 +14,21 @@ from central_brain.transport import ConnectionNeedsAttention
 
 
 class CredentialFileTests(TestCase):
+    def test_windows_file_dispatch_and_anonymous_native_rejection(self):
+        with (TemporaryDirectory() as directory, patch.object(local, '_WINDOWS', True),
+              patch.object(local, '_windows_path') as drive, patch.object(local, '_windows_acl') as acl):
+            path = Path(directory).resolve() / 'fixture'
+            path.write_bytes(b'fixture:value\nsecret:fixture')
+            file = local.CredentialFile(path)
+            self.assertEqual(file.read().client, 'value')
+            drive.assert_called_with(path)
+            acl.assert_called_once()
+            acl.side_effect = OSError('synthetic private data')
+            with self.assertRaisesRegex(local._CredentialFileError, '^credentials_invalid$') as caught:
+                file.read()
+            self.assertEqual(caught.exception._reason, 'acl_unavailable')
+            self.assertTrue(caught.exception.__suppress_context__)
+
     def test_reads_bounded_local_file_and_rejects_repository_and_large_files(self):
         with TemporaryDirectory() as directory, patch.object(local, '_windows_path'), patch.object(local, '_windows_acl'):
             root = Path(directory).resolve()
@@ -26,14 +41,21 @@ class CredentialFileTests(TestCase):
                                       st_size=info.st_size, st_nlink=1)
             lstat = type(file).lstat
             with (patch.object(local, '_WINDOWS', False), patch.object(local, '_DARWIN', False),
+                  patch.object(local, '_LINUX', False),
                   patch.object(local, '_stamp', return_value=(0,)),
                   patch.object(os, 'geteuid', return_value=info.st_uid, create=True),
                   patch.object(type(file), 'lstat', lambda path: private if path == file else lstat(path))):
                 self.assertEqual(local.CredentialFile(file).read().client, 'value')
             (root / '.git').touch()
-            with self.assertRaisesRegex(ConnectionNeedsAttention, '^credentials_invalid$'):
+            with self.assertRaisesRegex(local._CredentialFileError, '^credentials_invalid$') as rejected:
                 local.CredentialFile(file).stat()
+            self.assertEqual(rejected.exception._reason, 'repository_ancestor')
             (root / '.git').unlink()
+            fresh = root / 'other'
+            self.assertFalse(local._exists(fresh))
+            with self.assertRaisesRegex(local._CredentialFileError, '^credentials_invalid$') as missing:
+                local.CredentialFile(fresh).stat()
+            self.assertEqual(missing.exception._reason, 'stat_unavailable')
             (root / 'HEAD').touch()
             (root / 'objects').mkdir()
             (root / 'refs').mkdir()
@@ -41,10 +63,6 @@ class CredentialFileTests(TestCase):
                 local.CredentialFile(file).stat()
             with self.assertRaisesRegex(ConnectionNeedsAttention, '^credentials_invalid$'):
                 local.CredentialFile(Path('relative')).read()
-            fresh = root / 'other'
-            self.assertFalse(local._exists(fresh))
-            with self.assertRaisesRegex(ConnectionNeedsAttention, '^credentials_invalid$'):
-                local.CredentialFile(fresh).stat()
 
     def test_reparse_directory_and_inode_changes_fail_closed(self):
         with TemporaryDirectory() as directory, patch.object(local, '_windows_path'), patch.object(local, '_windows_acl'):
@@ -171,20 +189,27 @@ class CredentialFileTests(TestCase):
         security = SimpleNamespace(OpenProcessToken=Mock(), TOKEN_QUERY=1, GetTokenInformation=Mock(return_value=('owner', 0)),
                                    TokenUser=1, GetSecurityInfo=Mock(return_value=descriptor), SE_FILE_OBJECT=1,
                                    OWNER_SECURITY_INFORMATION=1, DACL_SECURITY_INFORMATION=2,
-                                   ACCESS_ALLOWED_ACE_TYPE=0, ACCESS_DENIED_ACE_TYPE=1)
+                                   ACCESS_ALLOWED_ACE_TYPE=0, ACCESS_DENIED_ACE_TYPE=1,
+                                   ConvertStringSidToSid={'S-1-5-32-544': 'administrators', 'S-1-5-18': 'system'}.__getitem__)
         others = {'win32security': security, 'win32api': SimpleNamespace(GetCurrentProcess=Mock()),
                   'msvcrt': SimpleNamespace(get_osfhandle=Mock(return_value=1))}
         with patch.dict(sys.modules, others):
             acl.GetAceCount.return_value = 2
             acl.GetAce.side_effect = lambda index: (((1, 0), 1, 'group'), ((0, 0), 1, 'owner'))[index]
             local._windows_acl(0)
+            descriptor.GetSecurityDescriptorOwner.return_value = 'administrators'
+            acl.GetAceCount.return_value = 3
+            acl.GetAce.side_effect = lambda i: ((0, 0x10), 1, ('owner', 'administrators', 'system')[i])
+            local._windows_acl(0)
             for access in (((0, 0), 1, 'group'), ((3, 0), 1, 'owner')):
                 acl.GetAce.side_effect = None
                 acl.GetAce.return_value = access
-                with self.assertRaises(ValueError):
+                with self.assertRaises(local._CredentialFileError) as caught:
                     local._windows_acl(0)
-            for owner, dacl in (('other', acl), ('owner', None)):
+                self.assertEqual(caught.exception._reason, 'windows_dacl')
+            for owner, dacl in (('other', acl), ('system', acl), ('owner', None)):
                 descriptor.GetSecurityDescriptorOwner.return_value = owner
                 descriptor.GetSecurityDescriptorDacl.return_value = dacl
-                with self.assertRaises(ValueError):
+                with self.assertRaises(local._CredentialFileError) as caught:
                     local._windows_acl(0)
+                self.assertEqual(caught.exception._reason, 'windows_owner' if dacl is not None else 'windows_null_dacl')

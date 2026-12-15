@@ -19,6 +19,12 @@ _LOCAL_LINUX = frozenset({0xEF53, 0x9123683E, 0x58465342, 0x2FC12FC1, 0x01021994
                           0xF2F52010, 0x3153464A, 0x52654973})
 
 
+class _CredentialFileError(ConnectionNeedsAttention):
+    def __init__(self, reason):
+        super().__init__('credentials_invalid')
+        self._reason = reason  # Fixed sub-reason for offline tests, never surfaced by setup.
+
+
 def _darwin_local(path):
     # Darwin exposes MNT_LOCAL in statfs (not its portable statvfs flags).
     import ctypes as c
@@ -83,15 +89,20 @@ def _windows_acl(fd):
         token.Close()
     flags = security.OWNER_SECURITY_INFORMATION | security.DACL_SECURITY_INFORMATION
     descriptor = security.GetSecurityInfo(get_osfhandle(fd), security.SE_FILE_OBJECT, flags)
+    administrators = security.ConvertStringSidToSid('S-1-5-32-544')
+    if descriptor.GetSecurityDescriptorOwner() not in (sid, administrators):
+        raise _CredentialFileError('windows_owner') from None
     acl = descriptor.GetSecurityDescriptorDacl()
-    if descriptor.GetSecurityDescriptorOwner() != sid or acl is None:
-        raise ValueError
+    if acl is None:
+        raise _CredentialFileError('windows_null_dacl') from None
+    allowed = (sid, administrators, security.ConvertStringSidToSid('S-1-5-18'))
     for index in range(acl.GetAceCount()):
-        kind, _ = acl.GetAce(index)[0]
+        ace = acl.GetAce(index)
+        kind, _ = ace[0]
         if kind == security.ACCESS_DENIED_ACE_TYPE:
             continue
-        if kind != security.ACCESS_ALLOWED_ACE_TYPE or acl.GetAce(index)[-1] != sid:
-            raise ValueError
+        if kind != security.ACCESS_ALLOWED_ACE_TYPE or ace[-1] not in allowed:
+            raise _CredentialFileError('windows_dacl') from None
 
 
 def _stamp(info):
@@ -115,48 +126,60 @@ class CredentialFile:
     def stat(self):
         try:
             return self._stat()
+        except _CredentialFileError:
+            raise
         except Exception:  # noqa: BLE001 -- Native errors may include the credential path.
-            raise ConnectionNeedsAttention('credentials_invalid') from None
+            raise _CredentialFileError('stat_unavailable') from None
 
     def _stat(self):
         path = self.path
         if not path.is_absolute() or '..' in path.parts or str(path).startswith(('//', '\\\\')):
-            raise ValueError
-        if _WINDOWS:
-            _windows_path(path)
-        elif _DARWIN:
-            _darwin_local(path)
-        elif _LINUX:
-            _linux_local(path)
+            raise _CredentialFileError('path_format') from None
+        try:
+            if _WINDOWS:
+                _windows_path(path)
+            elif _DARWIN:
+                _darwin_local(path)
+            elif _LINUX:
+                _linux_local(path)
+        except Exception:  # noqa: BLE001 -- Do not expose a native error or path.
+            raise _CredentialFileError('local_volume') from None
         for ancestor in (*reversed(path.parents), path):
             info = ancestor.lstat()
             if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
-                raise ValueError
+                raise _CredentialFileError('link_or_reparse_point') from None
             if ancestor != path and (_exists(ancestor / '.git') or _exists(ancestor / 'HEAD')
                                      and _exists(ancestor / 'objects') and _exists(ancestor / 'refs')):
-                raise ValueError
+                raise _CredentialFileError('repository_ancestor') from None
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > CREDENTIAL_LIMIT:
-            raise ValueError
+            raise _CredentialFileError('file_type_link_count_or_size') from None
         if not _WINDOWS and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
-            raise ValueError
+            raise _CredentialFileError('posix_mode_or_owner') from None
         return _stamp(info)
 
     def read(self):
+        reason = 'open_unavailable'
         try:
             before = self.stat()
             fd = os.open(self.path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
                          | getattr(os, 'O_NONBLOCK', 0))
             with os.fdopen(fd, 'rb') as stream:
+                reason = 'file_changed'
                 if before != _stamp(os.fstat(stream.fileno())) or before != self.stat():
                     raise ValueError
+                reason = 'acl_unavailable'
                 if _WINDOWS:
                     _windows_acl(stream.fileno())
                 elif _DARWIN:
                     _darwin_acl(stream.fileno())
+                reason = 'read_unavailable'
                 raw = stream.read(CREDENTIAL_LIMIT + 1)
                 if len(raw) > CREDENTIAL_LIMIT or before != _stamp(os.fstat(stream.fileno())):
                     raise ValueError
+            reason = 'credential_format'
             return parse_credentials(raw)
+        except _CredentialFileError:
+            raise
         except Exception:  # noqa: BLE001 -- No native descriptors, paths or parser context cross this boundary.
-            raise ConnectionNeedsAttention('credentials_invalid') from None
+            raise _CredentialFileError(reason) from None

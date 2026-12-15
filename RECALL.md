@@ -4,6 +4,8 @@ Enable **Auto-Recall** in Desktop setup or `hermes memory setup central-brain` i
 
 Recall reads through the one checked transport for the profile: the selected OAuth service account or an explicitly retained legacy Hermes connector. It never switches credentials after an authorization, tenant or pagination failure. A publication hold does not by itself block independently verified recall.
 
+If an OAuth grant omits `scope`, setup verifies the required read operations with GET probes, including a current page in the selected space. A denied probe blocks Check; the absence of `scope` alone does not.
+
 ## Triggers and privacy
 
 Use `Work brief: Investigate gateway migration`, or ask a relevant technical question such as `Implement the migration for the gateway cache`. For a work brief, only the text after the prefix is considered for search. Without a prefix, the plugin looks for a knowledge signal or a technical action and topic. Small talk, bot turns and subagent turns do not trigger recall. The plugin never reads past turns or tools to build the query; it takes at most 320 normalized characters from the current input.

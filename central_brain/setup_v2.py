@@ -177,8 +177,8 @@ def check(client, draft, expected=None, progress=lambda stage, state: None):
         raise ConnectionNeedsAttention('connection_binding_mismatch')
     progress('connection', 'passed')
     config = draft_config(binding, draft)
-    if isinstance(client, ServiceConfluence):
-        client.check_scopes(config.features.auto_write)
+    service = client if isinstance(client, ServiceConfluence) else None
+    needs_probes = service is not None and not service.check_scopes(config.features.auto_write)
     destination = Destination(client, config.target)
     progress('space', 'passed')
     destination.search(limit=1)
@@ -192,4 +192,9 @@ def check(client, draft, expected=None, progress=lambda stage, state: None):
         progress(name, 'passed')
     if not config.target.nodes and isinstance(binding, ServiceBinding):
         progress('nodes', 'skipped')
+    if needs_probes and not config.target.nodes:
+        destination.page(numeric_id(destination.space.get('homepageId')))
+    if needs_probes and config.features.auto_write:
+        client.check_label_scope()
+        progress('service_account_write_scopes_unverified', 'notice')
     return config
