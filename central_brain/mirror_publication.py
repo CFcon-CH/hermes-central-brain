@@ -78,15 +78,23 @@ class TrackedPublication:
             raise ObservationError('ambiguous_fact')
         return ids
 
-    def _shared(self, also=(), *, mismatch='memory_binding_mismatch'):
-        ids = self._ids(' AND label = ' + cql_string(self.label), 25)
+    def _shared(self, brief, also=(), *, mismatch='memory_binding_mismatch'):
+        label = 'cb-digest-' + brief_digest(brief)
+        ids = self._ids(' AND label = ' + cql_string(label), 25)
         matches = {}
         for page_id in sorted(ids | set(also), key=int):
-            entry = self._page(page_id, self.brief, mismatch=mismatch)
-            if self.label not in entry[3]:
+            entry = self._page(page_id, brief, mismatch=mismatch)
+            if label not in entry[3]:
                 raise ObservationError(mismatch)
             matches[page_id] = entry
         return matches
+
+    @staticmethod
+    def _require_withdrawn(matches, except_id=None):
+        # An inactive match can also be inconsistent; require positive proof of withdrawal.
+        for page_id, (_, body, _, labels) in matches.items():
+            if page_id != except_id and (body[2] != 'Evidence state: outdated' or latest_state(labels)[1] != OUTDATED):
+                raise ObservationError('ambiguous_fact')
 
 
     def _finding(self, node, *, outdated=False, page_id=None, turn=None):
@@ -158,7 +166,7 @@ class TrackedPublication:
                 return self._receipt(numeric_id(page['id']), True, key)
             return None
         if claim.state == 'adopting':
-            shared = self._shared((claim.page_id,) if claim.page_id is not None else ())
+            shared = self._shared(self.brief, (claim.page_id,) if claim.page_id is not None else ())
             if not shared:
                 raise ObservationError('publication_reconciliation_required')
             page_id, version = self._winner(shared, key)
@@ -179,7 +187,7 @@ class TrackedPublication:
         version = page_version(entry[0])
         if claim.state == 'creating':
             claim = self.journal.verified_create(self.digest, claim, page_id, version, self.deadline)
-            page_id, version = self._winner(self._shared((page_id,)), key)
+            page_id, version = self._winner(self._shared(self.brief, (page_id,)), key)
         self.journal.finish(self.digest, claim, page_id, version, 'withdrawn' if outdated else 'active', self.deadline)
         return self._receipt(page_id, True, key)
 
@@ -208,13 +216,14 @@ class TrackedPublication:
         for related in finding.related_page_ids:
             self.destination.page(related)
         self.destination.node(finding.node, publication.parent)
-        shared = self._shared(mismatch='ambiguous_fact' if prior is not None else 'memory_binding_mismatch')
+        shared = {}
         if prior is not None:
-            # An inactive match can also be inconsistent; require positive proof of withdrawal.
-            for other_id, (_, body, _, labels) in shared.items():
-                if other_id != page_id and (body[2] != 'Evidence state: outdated' or latest_state(labels)[1] != OUTDATED):
-                    raise ObservationError('ambiguous_fact')
-        elif shared:
+            previous_matches = self._shared(self.mirror.previous, mismatch='ambiguous_fact')
+            self._require_withdrawn(previous_matches, except_id=page_id)
+            if not self.mirror.withdraw and (incoming := self._shared(self.brief, mismatch='ambiguous_fact')):
+                self._require_withdrawn(incoming)
+                raise ObservationError('reconfirmation_requires_current_evidence')
+        elif shared := self._shared(self.brief):
             pending_state = 'adopting'
         else:
             page_id = publication._match(self.destination)
@@ -248,7 +257,7 @@ class TrackedPublication:
         previous = (self.previous_digest, self.prior) if self.prior is not None else None
         if not self.journal.begin(self.digest, pending, self.deadline, previous=previous):
             raise ObservationError('publication_claim_changed')
-        if shared and prior is None:
+        if shared:
             page_id, version = self._winner(shared, key)
             receipt = self._receipt(page_id, True, key)
         else:
@@ -257,7 +266,7 @@ class TrackedPublication:
             page_id = receipt.page_id
             if pending_state == 'creating':
                 pending = self.journal.verified_create(self.digest, pending, page_id, pending_version, self.deadline)
-                page_id, version = self._winner(self._shared((page_id,)), key)
+                page_id, version = self._winner(self._shared(self.brief, (page_id,)), key)
                 if page_id != receipt.page_id:
                     receipt = self._receipt(page_id, True, key)
             else:
