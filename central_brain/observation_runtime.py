@@ -51,11 +51,12 @@ def automatic_capture(context, session_id, user, assistant, turn_author, *, mess
 
 
 def _directive_uid(messages, normalized):
-    # Hermes stamps the incoming user row once and passes it in the completed-turn snapshot.
-    # Never search backwards for matching text: it might match an earlier occurrence.
+    # Hermes passes mid-turn steers as typed user rows, separate from the originating input.
+    # Check only the latest non-steer user row; matching older text could bind a previous turn.
     if not isinstance(messages, list):
         return None
-    row = next((row for row in reversed(messages) if isinstance(row, dict) and row.get('role') == 'user'), {})
+    row = next((row for row in reversed(messages) if isinstance(row, dict)
+                and row.get('role') == 'user' and row.get('display_kind') != 'steer'), {})
     uid = row.get('message_uid')
     if _input(row.get('content')) == normalized and isinstance(uid, str) and re.fullmatch('[0-9a-f]{32}', uid):
         return uid

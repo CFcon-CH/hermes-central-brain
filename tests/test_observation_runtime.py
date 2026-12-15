@@ -106,12 +106,14 @@ class ObservationRuntimeTests(unittest.TestCase):
                 self.assertIsNone(automatic_capture('primary', 'session', private, None, None,
                                                     messages=[row | {'content': private}]))
 
-    def test_lifecycle_admission_requires_identity_of_the_latest_user_row(self):
+    def test_lifecycle_admission_requires_identity_of_the_originating_user_row(self):
         from central_brain.observation_runtime import automatic_capture
         directive = 'Central Brain evidence reconfirmed: ' + BRIEF
         row = {'role': 'user', 'content': directive, 'message_uid': uuid4().hex}
+        steer = row | {'display_kind': 'steer', 'message_uid': uuid4().hex}
+        unrelated = row | {'content': 'An unrelated user turn.'}
         for messages in (None, [None], [row | {'message_uid': None}], [row | {'message_uid': 'a' * 31}],
-                         [row, row | {'content': 'An unrelated user turn.'}], [row, row | {'message_uid': None}]):
+                         [row, unrelated], [row, row | {'message_uid': None}], [steer], [row, unrelated, steer]):
             with self.subTest(messages=messages):
                 self.assertIsNone(automatic_capture('primary', 'session', directive, 'Completed.', None, messages=messages))
 
