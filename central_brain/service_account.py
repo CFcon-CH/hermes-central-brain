@@ -15,7 +15,6 @@ TOKEN_ENDPOINT = 'https://auth.atlassian.com/oauth/token'
 RESPONSE_LIMIT = 2_000_000
 CREDENTIAL_LIMIT = 16_384
 _TOKEN = re.compile(r'[a-zA-Z0-9._~+/=-]{1,16384}')
-_NEXT = re.compile(r'<([^<>]+)>\s*;\s*rel\s*=\s*(?:"next"|next)(?:\s*[,;]|\s*$)', re.IGNORECASE)
 _SCOPE_DENIAL = re.compile(r'error\s*=\s*"insufficient_scope"', re.IGNORECASE)
 
 
@@ -57,6 +56,44 @@ def _insufficient_scope(challenge):
     return scheme.lower() == 'bearer' and any(_SCOPE_DENIAL.fullmatch(param) for param in parse_http_list(params))
 
 
+def _split_link(value, separator):
+    """Split in one pass, leaving quoted values and URI references intact."""
+    start, closing = 0, None
+    delimiters = {'<': '>', '"': '"'}
+    chars = enumerate(value)
+    for index, char in chars:
+        if closing == '"' and char == '\\':
+            next(chars, None)
+        elif closing is not None:
+            if char == closing:
+                closing = None
+        elif char == separator:
+            yield value[start:index].strip()
+            start = index + 1
+        else:
+            closing = delimiters.get(char)
+    yield value[start:].strip()
+
+
+def _is_next_relation(params):
+    for parameter in _split_link(params, ';'):
+        key, _, value = parameter.partition('=')
+        if key.strip().lower() == 'rel':
+            return value.strip().lower() in ('next', '"next"')
+    return False
+
+
+def _successors(headers):
+    for header in headers:
+        for entry in _split_link(header, ','):
+            target, end, params = entry.partition('>')
+            if not end or not target.startswith('<') or len(target) == 1 or '<' in target[1:]:
+                continue
+            params = params.lstrip()
+            if params.startswith(';') and _is_next_relation(params[1:]):
+                yield target[1:]
+
+
 def https_request(method, url, *, headers, body, deadline):
     timeout = min(8, deadline - monotonic())
     if timeout <= 0 or not url.startswith('https://'):
@@ -72,7 +109,7 @@ def https_request(method, url, *, headers, body, deadline):
                 if len(raw) + len(chunk) > RESPONSE_LIMIT or monotonic() >= deadline:
                     raise ValueError
                 raw.extend(chunk)
-            successors = _NEXT.findall(','.join(response.headers.get_all('Link', [])))
+            successors = list(_successors(response.headers.get_all('Link', ())))
         if monotonic() >= deadline:
             raise ValueError
         data = json.loads(raw)
