@@ -184,12 +184,33 @@ test('connection recovery and space retry do not select an arbitrary space', asy
   ui.draw();
   await flush();
   ui.text('Connection status unavailable');
+  ui.text('Reason: status_request_failed');
   assert.equal(ui.button('Continue').disabled, true);
   await ui.click('Refresh');
   await ui.click('Continue');
   ui.text('Listing failed');
   await ui.click('Retry spaces');
   assert.equal(ui.button('Continue').disabled, true);
+});
+
+test('an ambiguous connection shows an anonymous reason and accepts an explicit alias', async () => {
+  const ui = fixture({ status: (body) => {
+    if (!body) return { connection: 'selection_required', reason: 'ALIAS_REQUIRED' };
+    assert.deepEqual(body, { alias: 'other-fixture' });
+    return status;
+  } });
+  ui.draw();
+  await flush();
+  ui.text('Choose a Confluence account');
+  ui.text('Reason: ALIAS_REQUIRED');
+  ui.text('In the terminal, connect with hermes connectors connect confluence --alias <name> and check with hermes connectors accounts confluence. Then refresh here.');
+  assert.equal(ui.button('Continue').disabled, true);
+  ui.input('Confluence account alias', ' other-fixture ');
+  await ui.click('Use alias');
+  assert.equal(ui.calls.at(-1).options.method, 'POST');
+  assert.doesNotMatch(ui.calls.at(-1).path, /other-fixture/);
+  await ui.click('Continue');
+  assert.equal(ui.calls.at(-1).route, 'spaces');
 });
 
 test('invalid model stays on its step and a changed connection clears the draft', async () => {

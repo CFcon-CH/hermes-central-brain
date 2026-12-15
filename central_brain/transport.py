@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Protocol
 from uuid import uuid4
 
+ALIAS_REQUIRED = 'ALIAS_REQUIRED'
 _SITE = re.compile(r'https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.atlassian\.net')
 _READS = frozenset({'GET_CURRENT_USER', 'GET_SPACES', 'GET_SPACE_BY_ID', 'CQL_SEARCH',
                     'GET_PAGE_BY_ID', 'GET_LABELS_FOR_PAGE'})
@@ -80,8 +81,8 @@ class Confluence:
             wire = json.loads(raw)
             if 'error' in wire:
                 code = wire['error'].get('code') if isinstance(wire['error'], dict) else None
-                if code in ('ALIAS_UNKNOWN', 'ALIAS_REQUIRED', 'CONNECTION_REQUIRED', 'CONNECTION_EXPIRED'):
-                    raise ConnectionNeedsAttention('connection_needs_attention')
+                if code in (ALIAS_REQUIRED, 'ALIAS_UNKNOWN', 'CONNECTION_REQUIRED', 'CONNECTION_EXPIRED'):
+                    raise ConnectionNeedsAttention(ALIAS_REQUIRED if code == ALIAS_REQUIRED else 'connection_needs_attention')
                 if operation == 'ADD_CONTENT_LABEL' and code in ('CONFLICT', 'LABEL_ALREADY_EXISTS'):
                     raise LabelConflict('publication_label_conflict')
                 raise ConnectorError('connector_call_failed')

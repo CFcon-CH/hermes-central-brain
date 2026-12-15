@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SPACE = {'id': '20', 'key': 'TEST', 'name': 'Knowledge', 'status': 'current', 'homepageId': '1'}
 DRAFT = {'space_id': '20', 'space_key': 'TEST', 'recall': False, 'auto_write': False}
 OWNER = ('owner', None, None, None, None)
+ACCOUNTS = [{'status': 'active', 'active': True, 'alias': 'fixture'},
+            {'status': 'active', 'active': False, 'alias': 'second-fixture'}]
 
 
 def module(name, **members):
@@ -91,7 +93,7 @@ class HostTests(unittest.TestCase):
     @staticmethod
     def row(**changes):
         return {'connector': 'confluence', 'connected': True, 'enabled': True,
-                'accounts': [{'active': True, 'alias': 'fixture'}], **changes}
+                'accounts': ACCOUNTS[:1], **changes}
 
     @staticmethod
     def connector(name, params, _request_id):
@@ -118,15 +120,109 @@ class HostTests(unittest.TestCase):
         missing_accounts = self.row()
         del missing_accounts['accounts']
         for rows, code in (([], 'connection_missing'), ([self.row(connected=False)], 'connection_missing'),
-                           ([missing_accounts], 'connection_status_unavailable'),
-                           ([self.row(accounts={})], 'connection_status_unavailable'),
-                           ([self.row(enabled=False)], 'connection_status_unavailable'),
-                           ([self.row(accounts=[{'active': True}] * 2)], 'connection_status_unavailable')):
+                           ([missing_accounts], 'connection_accounts_unavailable'),
+                           ([self.row(accounts={})], 'connection_status_invalid'),
+                           ([self.row(enabled=False)], 'connection_disabled'),
+                           ([self.row(enabled=None)], 'connection_status_invalid'),
+                           ([self.row(connected=False, connectionStatus='pending')], 'account_pending'),
+                           ([self.row(accounts=[{'status': 'pending', 'active': False}])], 'account_pending'),
+                           ([self.row(accounts=[{'status': 'expired'}])], 'connection_missing')):
             with self.subTest(code=code), self.assertRaisesRegex(ConnectionNeedsAttention, code):
                 self.status.return_value = json.dumps({'connectors': rows})
                 active_client()
         self.status.return_value = json.dumps({'connectors': [self.row(accounts=[])]})
         self.assertIsNone(active_client().alias)
+
+    def test_multiple_authorized_accounts_require_a_selection_without_saved_binding(self):
+        api = self.dashboard()
+        self.status.return_value = json.dumps({'connectors': [self.row(accounts=ACCOUNTS)]})
+        with self.assertLogs(level='WARNING') as logs:
+            result = api.status(OWNER)
+        self.assertEqual(result['connection'], 'selection_required')
+        self.assertEqual(result['reason'], 'ALIAS_REQUIRED')
+        self.assertNotIn('draft', result)
+        self.assertIn('ALIAS_REQUIRED', logs.output[0])
+        self.assertNotIn('fixture', str(logs.output + [result]))
+        self.dispatch.assert_not_called()
+
+    def test_dashboard_status_uses_saved_alias_even_when_it_is_not_hermes_default(self):
+        api = self.dashboard()
+        self.seed()
+        for default_flag in (False, True):
+            with self.subTest(default_flag=default_flag):
+                accounts = [ACCOUNTS[0] | {'active': default_flag}, ACCOUNTS[1] | {'active': True}]
+                self.status.return_value = json.dumps({'connectors': [self.row(accounts=accounts)]})
+                self.assertEqual(api.status(OWNER)['connection'], 'connected')
+                self.assertEqual(self.dispatch.call_args.args[1], {'connector_alias': 'fixture'})
+
+    def test_explicit_desktop_selection_does_not_save_or_route_an_unknown_alias(self):
+        api = self.dashboard()
+        self.status.return_value = json.dumps({'connectors': [self.row(accounts=ACCOUNTS)]})
+        for payload in ({}, {'alias': ' '}, {'alias': 'not-an-active-fixture'}):
+            with self.subTest(payload=payload), self.assertLogs(level='WARNING') as logs:
+                self.assertEqual(api.select_account(payload, OWNER)['reason'], 'connection_alias_not_active')
+            self.assertNotIn('not-an-active-fixture', str(logs.output))
+        self.dispatch.assert_not_called()
+        result = api.select_account({'alias': ' second-fixture '}, OWNER)
+        self.assertEqual(result['connection'], 'connected')
+        self.assertNotIn('alias', result)
+        self.assertEqual(self.dispatch.call_args.args[1], {'connector_alias': 'second-fixture'})
+        self.save_config.assert_not_called()
+
+    def test_host_unavailable_and_exception_have_distinct_safe_reasons(self):
+        from tools.connectors import connectors_available
+
+        from central_brain.profile_setup import active_client
+        from central_brain.transport import ConnectionNeedsAttention
+
+        connectors_available.return_value = False
+        with self.assertRaisesRegex(ConnectionNeedsAttention, '^hosted_connectors_unavailable$'):
+            active_client()
+        self.status.assert_not_called()
+        connectors_available.return_value = True
+        self.status.side_effect = RuntimeError('synthetic private detail')
+        with self.assertRaisesRegex(ConnectionNeedsAttention, '^connection_status_lookup_failed$'):
+            active_client()
+
+    def test_pending_and_retired_accounts_do_not_count_as_active(self):
+        from central_brain.profile_setup import active_client
+
+        accounts = ACCOUNTS[:1] + [{'status': 'pending', 'active': True, 'alias': 'pending-fixture'},
+                                   ACCOUNTS[1] | {'retired': True}]
+        self.status.return_value = json.dumps({'connectors': [self.row(accounts=accounts)]})
+        self.assertEqual(active_client().alias, 'fixture')
+
+    def test_dashboard_and_terminal_hide_host_error_details(self):
+        from central_brain.profile_setup import active_client
+        from central_brain.setup_service import Setup
+        from central_brain.wizard_v2 import terminal_setup
+
+        self.status.return_value = json.dumps({'error': 'synthetic private host detail'})
+        api = self.dashboard()
+        say = Mock()
+        with self.assertLogs(level='WARNING') as logs:
+            result = api.status(OWNER)
+            terminal_setup(Setup(lambda: 'missing', Mock()), active_client, str(self.home), say=say)
+        self.assertEqual(result['connection'], 'unavailable')
+        self.assertEqual(result['reason'], 'connector_gateway_status_error')
+        self.assertIn(result['reason'], say.call_args.args[0])
+        self.assertIn('hermes connectors connect confluence --alias <name>', say.call_args.args[0])
+        self.assertIn('hermes connectors accounts confluence', say.call_args.args[0])
+        self.assertEqual(len(logs.output), 2)
+        self.assertNotIn('synthetic private host detail', str([result, say.call_args, logs.output]))
+
+    def test_terminal_selects_an_alias_and_binds_it_only_on_apply(self):
+        plugin = self.plugin()
+        self.status.return_value = json.dumps({'connectors': [self.row(accounts=ACCOUNTS)]})
+        answers = ['second-fixture', '20', 'no', 'no', 'CHECK', 'APPLY']
+        with (patch('builtins.input', side_effect=answers) as ask, redirect_stdout(StringIO()) as report,
+              self.assertLogs(level='WARNING') as logs):
+            plugin.CentralBrain().post_setup(str(self.home), {})
+        self.assertIn('ALIAS_REQUIRED', report.getvalue())
+        self.assertIn('ALIAS_REQUIRED', logs.output[0])
+        self.assertIn('alias', ask.call_args_list[0].args[0])
+        self.assertEqual(plugin.configured()[0].target.binding.alias, 'second-fixture')
+        self.assertTrue(all(call.args[1]['connector_alias'] == 'second-fixture' for call in self.dispatch.call_args_list))
 
     def test_profile_persistence_checks_revision_and_reads_back(self):
         from central_brain.profile_setup import configured, persist, revision
@@ -267,6 +363,8 @@ class HostTests(unittest.TestCase):
         from test_search_v2 import SearchV2Tests
 
         api, brain = self.lifecycle_fixture()
+        accounts = [ACCOUNTS[0], ACCOUNTS[1] | {'alias': api.config.target.binding.alias}]
+        self.status.return_value = json.dumps({'connectors': [self.row(accounts=accounts)]})
         search = SearchV2Tests()
         search.calls = []
 
@@ -315,6 +413,11 @@ class HostTests(unittest.TestCase):
         self.assertNotIn('UPDATE_PAGE', [op for op, _ in api.calls])
         self.assertIn('cb-state-5-confirmed', api.labels)
         self.assertEqual(search.query(api).state.value, 'hits')
+        mutations = [call.args[1] for call in self.dispatch.call_args_list
+                     if call.args[0].endswith(('__UPDATE_PAGE', '__ADD_CONTENT_LABEL'))]
+        self.assertTrue(mutations)
+        self.assertEqual({args['connector_alias'] for args in mutations}, {api.config.target.binding.alias})
+        self.status.assert_not_called()
 
     def test_upgrade_does_not_rebind_a_pre_uid_reconfirmation(self):
         api, brain = self.lifecycle_fixture()
@@ -408,8 +511,9 @@ class HostTests(unittest.TestCase):
         terminal_setup(Setup(lambda: 'missing', Mock()), active_client, str(self.home), say=say)
         self.assertIn('Setup could not verify', say.call_args.args[0])
         self.status.return_value = '{"connectors":[]}'
-        terminal_setup(Setup(lambda: 'missing', Mock()), active_client, str(self.home), say=say)
-        self.assertIn('Connection needs attention', say.call_args.args[0])
+        with self.assertLogs(level='WARNING'):
+            terminal_setup(Setup(lambda: 'missing', Mock()), active_client, str(self.home), say=say)
+        self.assertIn('Connection needs attention (connection_missing)', say.call_args.args[0])
 
     def test_dashboard_auth_and_check_apply_reconciliation(self):
         api = self.dashboard()
@@ -452,13 +556,13 @@ class HostTests(unittest.TestCase):
         generation = api.profile.configured()[1]
         journal = api.runtime.Journal(self.home)
         journal.suspend(generation)
-        for error, state in ((api.transport.ConnectionNeedsAttention('connection_missing'), 'disconnected'),
-                             (api.transport.ConnectionNeedsAttention('connection_status_unavailable'), 'unavailable'),
-                             (OSError(), 'unavailable')):
-            with self.subTest(state=state), patch.object(api.profile, 'active_client', side_effect=error):
-                result = api.status(OWNER)
-                self.assertEqual(result['connection'], state)
-                self.assertTrue(result['writing_paused'])
+        with (patch.object(api.profile, 'revision', side_effect=OSError('synthetic private detail')),
+              self.assertLogs(level='WARNING') as logs):
+            result = api.status(OWNER)
+        self.assertEqual(result['connection'], 'unavailable')
+        self.assertEqual(result['reason'], 'connection_profile_io_error')
+        self.assertNotIn('synthetic private detail', str([result, logs.output]))
+        self.assertTrue(result['writing_paused'])
         (self.home / 'central-brain-publications.sqlite3').write_bytes(b'invalid database')
         self.assertTrue(api.status(OWNER)['writing_paused'])
         with patch.object(api, 'monotonic', return_value=0) as clock:

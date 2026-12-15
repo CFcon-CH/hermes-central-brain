@@ -10,7 +10,7 @@ Both plugin halves must be enabled. If the desktop surface is unavailable, offer
 
 ## Flow and validation
 
-1. **Connection.** Ask Hermes for the active hosted Confluence connection. Only Connected enables Continue. Distinguish a missing connection from unavailable status. In either case point to **Settings > Connections**; offer Open Connections when host navigation supports it and Refresh on return. Never select an arbitrary connection. If the binding changes or disappears later, return here, clear the target and mappings, and invalidate the check.
+1. **Connection.** Use the saved alias, or the sole active hosted Confluence account if no alias is saved. If several are active and no alias is saved, show `ALIAS_REQUIRED` and ask the user to enter an alias. Pending and retired accounts are not selectable. Only Connected enables Continue. To connect, use `hermes connectors connect confluence --alias <name>`; to check accounts, use `hermes connectors accounts confluence`. Offer Refresh and show safe reason codes without account details. If the binding changes or disappears later, return here, clear the target and mappings, and invalidate the check.
 2. **Space.** Load accessible current spaces through that connection. Display a searchable list, no default; distinguish duplicate titles with a stable space ID. Keep the selected ID and connection binding, never infer a match from title alone. Handle loading, empty, failure and retry separately. Reject incomplete or inconsistent pagination. A change of space clears all mappings. A missing or changed selection at Check requires reselection.
 3. **Automation.** Both switches start off on every setup, including reconfiguration. Preserve deliberate choices on Back. Auto-Recall adds short source-linked context on relevant primary turns. Auto-Write independently searches for related facts and sends a sanitized brief and limited context to the authorized writer. Once applied, enabled actions run automatically in the background without a prompt per turn. Both off is valid. Disabling writing clears the draft writer and mappings; after Continue omit Nodes and renumber Check and Review. Do not change live settings while editing.
 4. **Recall model.** Use connector search with model ranking, not a second sign-in or a silent transport fallback. Require an explicit ranking provider and model if either switch is on, including writing alone. Require a separate writer target when writing is on. With both off show neither input pair and clear unused targets. Trim both fields; reject incomplete pairs. Provider must fully match `[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}` excluding `auto` and `default` ignoring case. Model must fully match `[a-zA-Z0-9][a-zA-Z0-9_.:/@-]{0,255}` without `://`. Hermes must authorize model overrides at runtime.
@@ -24,7 +24,8 @@ Use authenticated, profile-aware `ctx.rest` requests to the plugin’s `plugin_a
 
 | Operation | Result and constraints |
 |---|---|
-| `GET /setup/status` | Current revision and connection state. No automatic enablement. |
+| `GET /setup/status` | Connection state; return a profile-scoped draft and revision when connected, otherwise an anonymous reason code. No automatic enablement. |
+| `POST /setup/status` | Same contract with an explicitly supplied alias in the request body. Selects a connection for this draft only; does not save. |
 | `GET /setup/spaces` | Bounded, paged space choices for this binding only. |
 | `POST /setup/validate` | Normalize step inputs or return field errors. No save. |
 | `POST /setup/check` | Validate complete draft and revision; return stage results and, on success only, a short-lived verification ID and summary. |

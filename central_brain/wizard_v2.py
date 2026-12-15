@@ -2,8 +2,12 @@
 from uuid import uuid4
 
 from .onboarding import NODES, SetupError
+from .profile_setup import ALIAS_NOT_ACTIVE, report_connection_failure
 from .setup_v2 import discover_spaces
-from .transport import ConnectorError
+from .transport import ALIAS_REQUIRED, ConnectorError
+
+ACCOUNTS_HELP = 'Check accounts with hermes connectors accounts confluence.'
+CONNECT_HELP = 'Connect with hermes connectors connect confluence --alias <name>.'
 
 
 def _yes(ask, title):
@@ -17,13 +21,27 @@ def _model(ask, kind):
     return {'provider': ask(kind + ' provider: '), 'model': ask(kind + ' model: ')}
 
 
+def _select_connection(client_factory, ask, say):
+    try:
+        client = client_factory()
+        return client, client.identity()
+    except ConnectorError as error:
+        reason = str(error)
+        if reason not in (ALIAS_REQUIRED, ALIAS_NOT_ACTIVE):
+            raise
+        report_connection_failure(reason)
+        say(f'Choose a Confluence account ({reason}). {ACCOUNTS_HELP}')
+        alias = ask('Confluence account alias: ').strip()
+        client = client_factory(alias)
+        return client, client.identity()
+
+
 def terminal_setup(service, client_factory, profile, *, ask=input, say=print):
     caller = uuid4().hex
     try:
         revision = service.revision()
-        client = client_factory()
-        binding = client.identity()
-        say('Connected to the active Hermes Confluence connection.')
+        client, binding = _select_connection(client_factory, ask, say)
+        say('Connected to Hermes Confluence.')
         choices = discover_spaces(client, binding)
         if not choices:
             raise SetupError('No current Confluence spaces are accessible')
@@ -63,8 +81,10 @@ def terminal_setup(service, client_factory, profile, *, ask=input, say=print):
             say('Save could not be confirmed. Check Hermes memory status before retrying.')
     except (EOFError, KeyboardInterrupt):
         say('Setup cancelled; nothing saved.')
-    except ConnectorError:
-        say('Connection needs attention in Hermes Settings > Connections. Nothing saved.')
+    except ConnectorError as error:
+        reason = str(error)
+        report_connection_failure(reason)
+        say(f'Connection needs attention ({reason}). {CONNECT_HELP} {ACCOUNTS_HELP} Nothing saved.')
     except (SetupError, OSError):
         say('Setup could not verify the selected settings. Nothing saved.')
     finally:

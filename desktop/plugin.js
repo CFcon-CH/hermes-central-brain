@@ -2,7 +2,7 @@ import { Button, Input, Switch, host, useValue } from '@hermes/plugin-sdk';
 import { useEffect, useRef, useState } from 'react';
 import { jsx, jsxs } from 'react/jsx-runtime';
 
-const connectionHelp = 'Manage the Confluence connection in Hermes Settings > Connections, then Refresh.';
+const connectionHelp = 'In the terminal, connect with hermes connectors connect confluence --alias <name> and check with hermes connectors accounts confluence. Then refresh here.';
 const checkLimits = 'Check only verifies read access. It does not prove write permissions or model access.';
 const blankModel = () => ({ provider: '', model: '' });
 export const emptyDraft = () => ({ space_id: '', space_key: '', recall: false, auto_write: false,
@@ -71,12 +71,17 @@ function review(summary, choice) {
     jsxs('div', { children: [jsx('dt', { children: title }), jsx('dd', { children: value, className: 'break-words' })] }, title)) });
 }
 
-function recovery(state, refresh, paused) {
+function recovery(state, status, refresh, alias, setAlias) {
   const text = { connected: 'Connected to Hermes Confluence', disconnected: 'No Confluence connection',
-    unavailable: 'Connection status unavailable', loading: 'Checking connection…' };
+    unavailable: 'Connection status unavailable', loading: 'Checking connection…',
+    selection_required: 'Choose a Confluence account' };
   return jsxs('div', { children: [jsx('p', { role: 'status', children: text[state] }),
-    paused && jsx('p', { role: 'alert', children: 'Automatic writing is paused. Check and apply the connection again.' }),
-    jsx('p', { children: connectionHelp }), button('Refresh', refresh, state === 'loading')] });
+    status?.reason && jsx('p', { children: `Reason: ${status.reason}` }),
+    status?.writing_paused && jsx('p', { role: 'alert', children: 'Automatic writing is paused. Check and apply the connection again.' }),
+    jsx('p', { children: connectionHelp }),
+    state === 'selection_required' && field('Confluence account alias', alias, setAlias),
+    state === 'selection_required' && button('Use alias', () => refresh({ alias: alias.trim() }), !alias.trim()),
+    button('Refresh', () => refresh(), state === 'loading')] });
 }
 
 function StatusRows({ nodes, stages }) {
@@ -93,6 +98,7 @@ export function Settings({ ctx }) {
   const operation = useRef(null);
   const [state, setState] = useState('Connection');
   const [connection, setConnection] = useState('loading');
+  const [alias, setAlias] = useState('');
   const [draft, setDraft] = useState(emptyDraft);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -126,18 +132,22 @@ export function Settings({ ctx }) {
     setChoices([]); setSearch(''); setExpanded(false);
   }
 
-  function refresh() {
+  function refresh(selection) {
     return run(async () => {
       if (active.current?.draft) await api('discard', { draft: active.current.draft });
       if (!live.current) return;
+      active.current = null;
       clear(); setState('Connection'); setConnection('loading');
       try {
-        const status = await api('status');
+        const status = await api('status', selection);
         if (!live.current) return;
         active.current = status;
         setConnection(status.connection);
       } catch {
-        if (live.current) setConnection('unavailable');
+        if (live.current) {
+          active.current = { reason: 'status_request_failed' };
+          setConnection('unavailable');
+        }
       }
     });
   }
@@ -223,7 +233,7 @@ export function Settings({ ctx }) {
   ] });
 
   const content = {
-    Connection: () => recovery(connection, refresh, active.current?.writing_paused),
+    Connection: () => recovery(connection, active.current, refresh, alias, setAlias),
     Space: () => chooseSpace(choices, draft, edit, search, setSearch),
     Automation: () => jsxs('div', { className: 'grid gap-4', children: [
       toggle('Auto-Recall', 'Add short, source-linked context to relevant primary turns.', draft.recall, (value) => edit('recall', value)),
