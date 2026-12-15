@@ -19,8 +19,9 @@ LABEL = {'id': '9', 'labels': [{'prefix': 'global', 'name': 'fixture'}]}
 
 
 class Response(BytesIO):
-    def __init__(self, data, links=()):
+    def __init__(self, data, links=(), *, status=200):
         super().__init__(data)
+        self.status = status
         self.headers = Message()
         for link in links:
             self.headers['Link'] = link
@@ -31,7 +32,7 @@ class WireTests(TestCase):
         expect = {'_next_header': '/wiki/api/v2/spaces?cursor=next'}
         valid = '<' + expect['_next_header'] + '>; rel="next"'
         cases = [(Response(b'{}', [valid]), expect), (Response(b'[]'), []),
-                 (Response(b'null'), None), (Response(b'[', [valid]), None),
+                 (Response(b'null'), None), (Response(b'[', [valid]), None), (Response(b'', status=204), None),
                  (Response(b'[]', [valid]), None), (Response(b'{}', [valid, valid]), None),
                  (Response(b' ' * 2_000_001), None), (OSError('private'), None),
                  (HTTPError(TOKEN_ENDPOINT, 302, 'private', None, BytesIO()), None)]
@@ -46,7 +47,8 @@ class WireTests(TestCase):
                 if expected is None:
                     with self.assertRaisesRegex(WireError, '^http_unavailable$') as error:
                         send()
-                    self.assertEqual(error.exception.status, 302 if isinstance(result, HTTPError) else 0)
+                    expected_status = result.getcode() if isinstance(result, HTTPError) else getattr(result, 'status', 0)
+                    self.assertEqual(error.exception.status, expected_status)
                 else:
                     self.assertEqual(send(), expected)
                 proxy, redirect = build.call_args.args
@@ -222,6 +224,22 @@ class TransportTests(TestCase):
         with self.assertRaisesRegex(ConnectionNeedsAttention, '^publication_author_unverified$'):
             fixture.client.pause('publication_author_unverified')
         self.assertFalse(fixture.holds)
+
+    def test_successful_create_with_unusable_response_holds_without_retry(self):
+        for response in ([], {'_links': []}, {'id': 'invalid'}, WireError(204)):
+            with self.subTest(response=response):
+                fixture = OAuthFixture()
+                path = fixture.guard_url().split('/wiki/', 1)[0] + '/wiki/api/v2/pages'
+                if isinstance(response, WireError):
+                    fixture.failure[path] = [response.status]
+                else:
+                    fixture.response = response
+                args = {'title': 'Fixture', 'spaceId': '1', 'parentId': '2', 'body': {'storage': {}}}
+                with self.assertRaisesRegex(ConnectionNeedsAttention, '^publication_author_unverified$'):
+                    fixture.client.write(fixture.binding, 'CREATE_PAGE', args)
+                self.assertEqual(fixture.holds, [True])
+                self.assertEqual([url for method, url, _ in fixture.calls if method == 'POST' and url != TOKEN_ENDPOINT],
+                                 [path])
 
     def test_no_mutation_replay_for_auth_failures_conflict_or_uncertainty(self):
         for status, error, reason in ((401, ConnectionNeedsAttention, 'connection_needs_attention'),

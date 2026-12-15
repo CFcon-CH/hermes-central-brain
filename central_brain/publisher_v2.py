@@ -259,13 +259,15 @@ class _Publication:
 
     def _publication_page(self, destination, page_id, created):
         client = self.owner.client
-        if not isinstance(client, ServiceConfluence) or not (created or self.submitted_version is not None):
+        # A keyed reconfirmation replay resumes an earlier body mutation, unlike an ordinary duplicate.
+        number = 1 if created else (self.reconfirmation_version or self.submitted_version)
+        if not isinstance(client, ServiceConfluence) or number is None:
             return destination.page(page_id)
         try:
             page = destination.page(page_id)
         except (ValueError, TimeoutError):
             return client.pause('publication_author_unverified')
-        self.owner.verify_author(page, 1 if created else self.submitted_version, created=created)
+        self.owner.verify_author(page, number, created=created)
         return page
 
     def _event_binding(self, content, source):

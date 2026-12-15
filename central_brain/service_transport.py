@@ -5,9 +5,9 @@ import json
 from threading import Lock
 from time import monotonic
 from typing import NoReturn
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit
 
-from .onboarding import numeric_id
+from .onboarding import cursor_link, numeric_id
 from .service_account import WireError, https_request
 from .transport import (ConnectionNeedsAttention, ConnectorError, LabelConflict, ServiceBinding,
                         _READS, _WRITES, validate_account, validate_cloud, validate_site)
@@ -68,21 +68,15 @@ def _write_route(operation, args):
 
 def _params(link, base, site, path):
     try:
-        if not isinstance(link, str) or len(link) > 8192 or not link.isprintable():
-            raise ValueError
-        parsed = urlsplit(link)
-        origin = f'{parsed.scheme}://{parsed.netloc}' if parsed.scheme or parsed.netloc else ''
+        origin, link_path, value = cursor_link(link)
         prefix = urlsplit(base).path
         valid_paths = (path, path.removeprefix('/wiki'), prefix + path)
-        if (origin not in ('', API_ORIGIN, site) or parsed.path not in valid_paths or parsed.fragment
-                or (origin == API_ORIGIN and parsed.path != prefix + path)
-                or (origin == site and parsed.path != path)):
-            raise ValueError
-        value, = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=32)['cursor']
-        if not 0 < len(value) <= 4096 or not value.isprintable():
+        if (origin not in ('', API_ORIGIN, site) or link_path not in valid_paths
+                or (origin == API_ORIGIN and link_path != prefix + path)
+                or (origin == site and link_path != path)):
             raise ValueError
         return urlencode({'cursor': value})
-    except (ValueError, KeyError):
+    except ValueError:
         raise ConnectorError('read_unavailable') from None
 
 
@@ -157,7 +151,16 @@ class ServiceConfluence:
                               deadline=deadline)
         if method == 'POST' and isinstance(reply, list) and path.endswith('/label'):
             return {'results': reply}
-        return _normalize(reply, base, self._site, cloud, path)
+        create = method == 'POST' and path == _V2 + '/pages'
+        try:
+            result = _normalize(reply, base, self._site, cloud, path)
+            if create:
+                numeric_id(result.get('id'))
+            return result
+        except ValueError:
+            if create:
+                self.pause('publication_author_unverified')
+            raise
 
     def _account_at(self, cloud, token, deadline):
         _scopes(token, SCOPES['GET_CURRENT_USER'])
@@ -269,6 +272,9 @@ class ServiceConfluence:
             if status == 401:
                 self._session.reject(token, deadline)
             self.pause(_NEEDS_ATTENTION)
+        if operation == 'CREATE_PAGE' and 200 <= status < 300:
+            # The create was acknowledged, but its page cannot be located for readback.
+            self.pause('publication_author_unverified')
         if operation == 'ADD_CONTENT_LABEL' and status == 409:
             raise LabelConflict('publication_label_conflict') from None
         raise ConnectorError('publication_reconciliation_required') from None

@@ -57,8 +57,10 @@ def https_request(method, url, *, headers, body, deadline):
         raise WireError
     request = Request(url, data=body, headers={'Accept': 'application/json'} | headers, method=method)
     # No env proxies, no redirects, no tracing, and default certificate/host verification.
+    status = 0
     try:
         with build_opener(ProxyHandler({}), _NoRedirect()).open(request, timeout=timeout) as response:
+            status = response.status
             raw = bytearray()
             for chunk in iter(lambda: response.read1(65536), b''):
                 if len(raw) + len(chunk) > RESPONSE_LIMIT or monotonic() >= deadline:
@@ -79,7 +81,7 @@ def https_request(method, url, *, headers, body, deadline):
         error.close()
         raise WireError(error.code) from None
     except (OSError, HTTPException, ValueError, TypeError, RecursionError):
-        raise WireError from None
+        raise WireError(status) from None
 
 
 @dataclass(frozen=True)

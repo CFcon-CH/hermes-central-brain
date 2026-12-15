@@ -1,5 +1,6 @@
 """Coordinate exact-brief claims around the existing guarded observation publisher."""
-from dataclasses import replace
+from dataclasses import asdict, replace
+import json
 from uuid import NAMESPACE_URL, uuid5
 
 from .contracts import Candidate, Finding, PublicationReceipt
@@ -19,6 +20,7 @@ class TrackedPublication:
         self.digest = brief_digest(self.brief)
         self.label = 'cb-digest-' + self.digest
         self.target = publisher.config.target
+        self.binding_digest = brief_digest(json.dumps(asdict(self.target.binding), sort_keys=True))
         self.destination = Destination(publisher.client, self.target)
         self.claim = journal.lookup(self.digest, deadline)
         self.prior = None
@@ -166,6 +168,10 @@ class TrackedPublication:
             if self._active(body, labels) and self.label in labels:
                 return self._receipt(numeric_id(page['id']), True, key)
             return None
+        if claim.state not in ('adopting', 'creating', 'replacing-to', 'withdrawing'):
+            return None
+        if claim.binding_digest != self.binding_digest:
+            raise ObservationError('publication_claim_binding_mismatch')
         if claim.state == 'adopting':
             shared = self._shared(self.brief, (claim.page_id,) if claim.page_id is not None else ())
             if not shared:
@@ -173,8 +179,7 @@ class TrackedPublication:
             page_id, version = self._winner(shared, key)
             self.journal.finish(self.digest, claim, page_id, version, 'active', self.deadline)
             return self._receipt(page_id, True, key)
-        if claim.state not in ('creating', 'replacing-to', 'withdrawing'):
-            return None
+
         page_id = claim.page_id or self._created_page(claim)
         entry = self._page(page_id, self.brief, claim.version)
         _, body, node, _ = entry
@@ -256,7 +261,7 @@ class TrackedPublication:
             if not changed:
                 event = valid_uuid(body[4].rpartition(' turn ')[2])
         old_digest = self.previous_digest if self.prior is not None and not finding.outdated else None
-        pending = Claim(pending_state, page_id, pending_version, event, sequence, old_digest)
+        pending = Claim(pending_state, page_id, pending_version, event, sequence, old_digest, self.binding_digest)
         previous = (self.previous_digest, self.prior) if self.prior is not None else None
         if not self.journal.begin(self.digest, pending, self.deadline, previous=previous):
             raise ObservationError('publication_claim_changed')

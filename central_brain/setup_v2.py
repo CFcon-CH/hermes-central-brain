@@ -1,9 +1,8 @@
 """Shared setup validation and site/space-bound Confluence reads."""
 from functools import partial
-from urllib.parse import parse_qs, urlsplit
 
 from .contracts import ConfigV2, ConnectorTarget, FeatureFlags, ModelTarget
-from .onboarding import NODES, SetupError, cql_string, node_map, numeric_id, obj, records
+from .onboarding import NODES, SetupError, cql_string, cursor_link, node_map, numeric_id, obj, records
 from .service_transport import ServiceConfluence
 from .transport import ConnectionNeedsAttention, ServiceBinding, validate_account
 
@@ -64,14 +63,9 @@ def cursor(data, site, path):
     if link is None:
         return None
     try:
-        if not isinstance(link, str) or len(link) > 8192 or not link.isprintable():
-            raise ValueError
-        parsed = urlsplit(link)
-        origin = f'{parsed.scheme}://{parsed.netloc}' if parsed.scheme or parsed.netloc else ''
-        values = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=32).get('cursor', [])
-        if (origin in ('', site) and parsed.path in (path, '/wiki' + path) and not parsed.fragment
-                and len(values) == 1 and 0 < len(values[0]) <= 4096 and values[0].isprintable()):
-            return values[0]
+        origin, link_path, value = cursor_link(link)
+        if origin in ('', site) and link_path in (path, '/wiki' + path):
+            return value
     except ValueError:
         pass
     raise SetupError('Invalid pagination cursor')
