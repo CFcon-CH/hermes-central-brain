@@ -22,7 +22,7 @@ from .recall import _input, _plan
 POST_CREATE_RESERVE = 20.0
 
 
-def automatic_capture(context, session_id, user, assistant, turn_author, *, messages=None):
+def automatic_capture(context, session_id, user, assistant, turn_author, *, messages=None, on_privacy_skip=None):
     if context != 'primary' or (turn_author is not None and
                                 (not isinstance(turn_author, dict) or turn_author.get('is_bot'))):
         return None
@@ -33,13 +33,13 @@ def automatic_capture(context, session_id, user, assistant, turn_author, *, mess
         if normalized is not None and normalized.startswith(prefix):
             candidate = normalized[len(prefix):]
             _, blocked = _plan(normalized)
-            if blocked is None and safe_brief(candidate):
+            if blocked is None and safe_brief(candidate, on_privacy_skip=on_privacy_skip):
                 disposition, brief = action, candidate
             break
     else:
         _, blocked = _plan(normalized)
         if blocked is None:
-            brief = marked_brief(assistant)
+            brief = marked_brief(assistant, on_privacy_skip=on_privacy_skip)
     if brief is None:
         return None
     legacy = str(uuid5(NAMESPACE_URL, 'central-brain:' + json.dumps([session_id, user, brief], ensure_ascii=True)))
@@ -80,7 +80,8 @@ def related_pages(search, scope, brief, deadline):
         raise ObservationError('privacy_skip')
     result = search.search(scope, brief, limit=MAX_CANDIDATES, deadline=deadline)
     if result.state == SearchState.UNAVAILABLE:
-        raise ObservationError('related_search_unavailable')
+        code = 'related_search_unavailable'
+        raise ObservationError(f'{code}: {result.reason}' if result.reason else code)
     return result.hits
 
 

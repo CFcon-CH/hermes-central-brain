@@ -16,11 +16,12 @@ from .central_brain.fact_journal import FactJournal
 from .central_brain.memory_mirror import admit_memory_write
 from .central_brain.mirror_publication import TrackedPublication
 from .central_brain.observation_runtime import Journal, automatic_capture, run_observation
+from .central_brain.observation_writer import ObservationError
 from .central_brain.onboarding import SetupError
 from .central_brain.profile_setup import NAME, configured, persist, profile_client, revision, stored_config
 from .central_brain.publisher_v2 import Publisher
 from .central_brain.recall import TurnRecall
-from .central_brain.search import BoundedCalls, profile_rank, require_profile_scope
+from .central_brain.search import BoundedCalls, SearchFailure, profile_rank, require_profile_scope
 from .central_brain.search_v2 import ConnectorSearch
 from .central_brain.setup_service import Setup
 from .central_brain.service_transport import client_budget
@@ -31,6 +32,18 @@ WRITER_TASK = 'central_brain_observation_writer'
 RANKER_TASK = 'central_brain_ranker'
 MIRROR_QUEUE_LIMIT = 16
 logger = logging.getLogger(__name__)
+
+
+def _log_writer_failure(source, error):
+    code = str(error) if isinstance(error, (ObservationError, SearchFailure)) else type(error).__name__
+    if code == 'privacy_skip':
+        _log_privacy_skip(source)
+    else:
+        logger.warning('Central Brain %s: writer_unavailable: %s', source, code)
+
+
+def _log_privacy_skip(source):
+    logger.info('Central Brain %s: privacy_skip', source)
 
 
 class CentralBrain(MemoryProvider):
@@ -82,7 +95,7 @@ class CentralBrain(MemoryProvider):
                 or not isinstance(session_id, str) or not 0 < len(session_id) <= 512):
             return
         evidence = automatic_capture(self._agent_context, session_id, user_content, assistant_content, turn_author,
-                                     messages=messages)
+                                     messages=messages, on_privacy_skip=partial(_log_privacy_skip, 'observation'))
         if evidence is None:
             return
         if not self._writer_slots.acquire(blocking=False):
@@ -99,8 +112,8 @@ class CentralBrain(MemoryProvider):
         try:
             _observe(config, scope, self._generation, session_id, turn_id, brief, disposition,
                      self._writer_complete, self._ranker_complete, legacy_turn_id=legacy_turn_id, alive=self._active)
-        except Exception:
-            logger.warning('Central Brain observation: writer_unavailable')
+        except Exception as error:
+            _log_writer_failure('observation', error)
         finally:
             self._writer_slots.release()
 
@@ -133,7 +146,8 @@ class CentralBrain(MemoryProvider):
         with self._mirror_lock:
             if not self._mirror_turn:
                 return
-            event = admit_memory_write(self._mirror_session, action, content, metadata)
+            event = admit_memory_write(self._mirror_session, action, content, metadata,
+                                       on_privacy_skip=partial(_log_privacy_skip, 'memory mirror'))
             if event is None:
                 return
             if len(self._mirror_queue) >= MIRROR_QUEUE_LIMIT:
@@ -166,8 +180,8 @@ class CentralBrain(MemoryProvider):
                 context.run(_observe, self.config, self.scope, self._generation, event.session_id, event.turn_id,
                             event.brief, 'observed', self._writer_complete, self._ranker_complete, mirror=event,
                             alive=self._active)
-            except Exception:
-                logger.warning('Central Brain memory mirror: writer_unavailable')
+            except Exception as error:
+                _log_writer_failure('memory mirror', error)
 
     def prefetch(self, query: str, *, session_id: str = '') -> str:
         started = time.monotonic()

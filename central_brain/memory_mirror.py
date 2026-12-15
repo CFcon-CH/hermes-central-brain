@@ -20,7 +20,7 @@ class MemoryWrite:
     withdraw: bool
 
 
-def admit_memory_write(session, action, content, metadata):
+def admit_memory_write(session, action, content, metadata, *, on_privacy_skip=None):
     if (not isinstance(session, str) or not SESSION.fullmatch(session) or not isinstance(metadata, dict)
             or metadata.get('session_id') != session or metadata.get('write_origin') != 'assistant_tool'
             or metadata.get('execution_context') != 'foreground' or metadata.get('tool_name', 'memory') != 'memory'):
@@ -28,16 +28,16 @@ def admit_memory_write(session, action, content, metadata):
     previous = None
     withdraw = action == 'remove'
     if action == 'add':
-        if not safe_brief(content):
+        if not safe_brief(content, on_privacy_skip=on_privacy_skip):
             return None
     elif action in ('replace', 'remove'):
         previous = metadata.get('previous_content')
-        if not safe_brief(previous):
+        if not safe_brief(previous, on_privacy_skip=on_privacy_skip):
             return None
         if action == 'replace':
             if not isinstance(content, str) or not content or content == previous:
                 return None  # A missing post-patch payload is not evidence of a privacy-filtered replacement.
-            withdraw = not safe_brief(content)
+            withdraw = not safe_brief(content, on_privacy_skip=on_privacy_skip)
     else:
         return None
     call_id = metadata.get('tool_call_id')

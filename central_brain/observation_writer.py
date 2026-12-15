@@ -6,6 +6,7 @@ import math
 import re
 import time
 import unicodedata
+from datetime import date
 from pathlib import Path
 
 from .contracts import Candidate, ConfigV2, Finding, Scope, TurnEvidence
@@ -23,13 +24,14 @@ REVISION_TOKEN = re.compile(rf'(?<![\w./@-])({_NAME})@([0-9a-f]{{40}})(-dirty)?(
 BOUND_REVISION = re.compile(rf'{_NAME}@[0-9a-f]{{40}}')
 # Kherep's fixed line for a dirty tree: the raw `<name>@<sha>` of uncommitted work is never written.
 DIRTY_BINDING = 'no exact binding: dirty tree'
-# Fail closed on recognizable private material; not a general DLP classifier. Only `<name>@<sha>`
-# bindings are masked first; each repository name segment is still checked.
+# Fail closed on recognizable private material; not a general DLP classifier.
 PRIVATE = re.compile(
     r'https?://|www\.|@|[a-z]:\\|(?:^|\s)/\w|[<>`]|'
     r'\b(?:pass(?:word|wd)|secret|token|api[-_ ]?key|authorization|bearer|private[-_ ]?key|redacted)\b|'
-    r'\b(?:\d[ .()+-]*){7,}\b|\b[A-Za-z0-9_+/=-]{25,}\b', re.I,
+    r'\b[A-Za-z0-9_+/=-]{25,}\b', re.I,
 )
+PHONE = re.compile(r'\b(?:\d[ .()+-]*){7,}\b')
+DATE = re.compile(r'\b(?a:\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})\b')
 SESSION = re.compile(r'[a-z0-9][a-z0-9._-]{0,79}')
 TIMESTAMP = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z')
 EVIDENCE = ('confirmed', 'assumed')  # An observation run never refutes or supersedes existing pages.
@@ -46,20 +48,41 @@ def remaining(deadline: float) -> float:
     return seconds
 
 
-def safe_brief(text: str) -> bool:
+def _mask_date(match: re.Match) -> str:
+    token = match[0]
+    # Do not take a date-shaped substring out of a longer phone number.
+    before = match.string[:match.start()].rstrip(' .()-')[-1:]
+    after = match.string[match.end():].lstrip(' .()+-')[:1]
+    if before == '+' or before.isdecimal() or after.isdecimal():
+        return token
+    try:
+        if '.' in token:
+            day, month, year = map(int, token.split('.'))
+            date(year, month, day)
+        else:
+            date.fromisoformat(token)
+    except ValueError:
+        return token
+    return ' '
+
+
+def safe_brief(text: str, *, on_privacy_skip=None) -> bool:
     if not isinstance(text, str) or not 20 <= len(text) <= MAX_BRIEF:
         return False
     normalized = unicodedata.normalize('NFKC', text)
     masked = REVISION_TOKEN.sub(lambda match: ' ' + match[1].replace('/', ' ') + ' ', normalized)
-    return (text == text.strip() and text.isprintable() and normalized.isprintable()
-            and not PRIVATE.search(masked))
+    admitted = (text == text.strip() and text.isprintable() and normalized.isprintable()
+                and not PRIVATE.search(masked) and not PHONE.search(DATE.sub(_mask_date, masked)))
+    if not admitted and on_privacy_skip is not None:
+        on_privacy_skip()
+    return admitted
 
 
-def marked_brief(reply: str) -> str | None:
+def marked_brief(reply: str, *, on_privacy_skip=None) -> str | None:
     if not isinstance(reply, str) or len(reply) > 32_768:
         return None
     lines = [line[len(MARKER):] for line in reply.splitlines() if line.startswith(MARKER)]
-    return lines[0] if len(lines) == 1 and safe_brief(lines[0]) else None
+    return lines[0] if len(lines) == 1 and safe_brief(lines[0], on_privacy_skip=on_privacy_skip) else None
 
 
 def candidate_ids(value: object) -> bool:

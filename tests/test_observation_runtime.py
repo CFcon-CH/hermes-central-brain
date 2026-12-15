@@ -47,8 +47,12 @@ class ObservationRuntimeTests(unittest.TestCase):
     def test_search_runs_before_writing_and_failure_is_unknown_not_empty(self):
         from central_brain.observation_writer import ObservationError
         complete = model({'findings': []})
-        with self.assertRaisesRegex(ObservationError, '^related_search_unavailable$'):
-            self.run_observation(complete, Mock(), search=searching(state=SearchState.UNAVAILABLE))
+        for reason, diagnostic in ((None, 'related_search_unavailable'), ('timeout', 'related_search_unavailable: timeout')):
+            search = Mock(search=Mock(return_value=SearchResult(SearchState.UNAVAILABLE, reason=reason)))
+            publisher = Mock()
+            with self.subTest(reason=reason), self.assertRaisesRegex(ObservationError, f'^{diagnostic}$'):
+                self.run_observation(complete, publisher, search=search)
+            publisher.assert_not_called()
         with self.assertRaisesRegex(ObservationError, '^privacy_skip$'):
             self.run_observation(complete, Mock(), search=searching(),
                                  turn=replace(TURN, sanitized_brief='Mail person@example.invalid now.'))
