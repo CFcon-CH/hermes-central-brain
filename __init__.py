@@ -18,7 +18,7 @@ from .central_brain.mirror_publication import TrackedPublication
 from .central_brain.observation_runtime import Journal, automatic_capture, run_observation
 from .central_brain.onboarding import SetupError
 from .central_brain.profile_setup import NAME, configured, persist, profile_client, revision, stored_config
-from .central_brain.publisher_v2 import Publisher
+from .central_brain.publisher_v2 import Publisher, publication_errors
 from .central_brain.recall import TurnRecall
 from .central_brain.search import BoundedCalls, profile_rank, require_profile_scope
 from .central_brain.search_v2 import ConnectorSearch
@@ -155,19 +155,24 @@ class CentralBrain(MemoryProvider):
                 logger.warning('Central Brain memory mirror: writer_start_failed')
 
     def _drain_mirror(self):
-        while True:
-            with self._mirror_lock:
-                if not self._mirror_queue:
-                    self._mirror_running = False
-                    self._writer_slots.release()
-                    return
-                context, event = self._mirror_queue.popleft()
+        with self._mirror_lock:
             try:
-                context.run(_observe, self.config, self.scope, self._generation, event.session_id, event.turn_id,
-                            event.brief, 'observed', self._writer_complete, self._ranker_complete, mirror=event,
-                            alive=self._active)
-            except Exception:
-                logger.warning('Central Brain memory mirror: writer_unavailable')
+                while self._mirror_queue:
+                    context, event = self._mirror_queue.popleft()
+                    self._mirror_lock.release()
+                    try:
+                        context.run(_observe, self.config, self.scope, self._generation, event.session_id,
+                                    event.turn_id, event.brief, 'observed', self._writer_complete,
+                                    self._ranker_complete, mirror=event, alive=self._active)
+                    except Exception:
+                        logger.warning('Central Brain memory mirror: writer_unavailable')
+                    finally:
+                        self._mirror_lock.acquire()
+            finally:
+                # Keep the empty-queue check and release atomic with respect to enqueuing.
+                self._mirror_queue.clear()
+                self._mirror_running = False
+                self._writer_slots.release()
 
     def prefetch(self, query: str, *, session_id: str = '') -> str:
         started = time.monotonic()
@@ -196,14 +201,13 @@ class CentralBrain(MemoryProvider):
         with self._mirror_lock:
             self._mirror_turn = False
             self._mirror_session = new_session_id
+            self._mirror_queue.clear()
         if self._recall is not None:
             self._recall.switch(new_session_id)
 
     def shutdown(self) -> None:
         self._generation = None
         self.on_session_switch('')
-        with self._mirror_lock:
-            self._mirror_queue.clear()
         self._recall = None
 
     def _active(self):
@@ -280,8 +284,9 @@ def _observe(config, scope, generation, session_id, turn_id, brief, disposition,
     make_publisher = partial(Publisher, config, scope, client, reserve=journal.reserve, legacy_turn_id=legacy_turn_id)
     try:
         with client_budget(client, deadline):
-            tracked = (TrackedPublication(make_publisher(), FactJournal(journal, scope), evidence, mirror, deadline)
-                       if disposition == 'observed' else None)
+            with publication_errors(enabled=mirror is None):
+                tracked = (TrackedPublication(make_publisher(), FactJournal(journal, scope), evidence, mirror, deadline)
+                           if disposition == 'observed' else None)
             return run_observation(config, scope, evidence, complete, make_publisher, tracked=tracked,
                                    search=_search_adapter(config, scope, ranker_complete, client), is_current=is_current,
                                    deadline=deadline)

@@ -80,10 +80,11 @@ class ObservationRuntimeTests(unittest.TestCase):
     def test_replay_keys_separate_instances_and_turns(self):
         from central_brain.observation_runtime import ObservationWriter, publication_key
         finding, = ObservationWriter(CFG, SCOPE, model(FOUND)).extract(TURN, deadline=deadline())
-        key = publication_key(TURN, finding)
-        self.assertEqual(key, publication_key(TURN, finding))
-        self.assertNotEqual(key, publication_key(replace(TURN, instance_id='other-instance'), finding))
-        self.assertNotEqual(key, publication_key(replace(TURN, turn_id='other-turn'), finding))
+        brief = finding.observation
+        key = publication_key(TURN, brief)
+        self.assertEqual(key, publication_key(TURN, brief))
+        self.assertNotEqual(key, publication_key(replace(TURN, instance_id='other-instance'), brief))
+        self.assertNotEqual(key, publication_key(replace(TURN, turn_id='other-turn'), brief))
 
     def test_ledger_reserves_at_most_once_across_workers_and_recovers_instance(self):
         from central_brain.observation_runtime import Journal

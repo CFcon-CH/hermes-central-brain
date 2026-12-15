@@ -40,9 +40,24 @@ Page decisions per operation:
 | Replace | Resolve the full `metadata.previous_content` through the journal, then directly verify the managed page, mapped parent, and exact prior finding; include it within the candidate limit even if search missed it. Pin `replace_page_id` to that verified related ID, rejecting conflicting model choices or placement, and update the same ID and title at the next version. Never fall back to create. If a supplied replacement fails `safe_brief`, withdraw only the verified prior fact without sending the rejected text to a model or connector. An absent replacement payload does not trigger withdrawal. |
 | Remove | Use `metadata.previous_content`, not the possibly empty `content`. Verify the same binding and prior finding, send the existing publisher a withdrawn finding for that page only, mark the body outdated, then append `cb-state-<n>-outdated` with the next global sequence. Preserve history; never delete. Repair a missing label only against the matching withdrawal revision. |
 
-A missing previous entry, unknown binding, ambiguous match, or changed revision stops the mutation. A substring is not identity. An add or replace cannot reconfirm a withdrawn or superseded fact.
+A missing previous entry, unknown binding, ambiguous match, or changed revision stops the mutation. A substring is not identity. An add or replace cannot reconfirm a withdrawn or superseded fact. When a replacement points back to a locally withdrawn or superseded digest, it withdraws only the verified prior binding rather than reviving the historical fact.
 
 Ordering and replay: a bounded FIFO with one context-preserving background drain per provider runs under the existing writer semaphore. Enqueue never waits, and no database, model, or network work happens on the callback thread. Writer deadlines are respected, slots are released on failure, and only safe status codes are reported on overflow or failure. A missed notification cannot roll back Hermes. The profile SQLite journal holds a unique claim per site, space, and exact brief digest, shared with ordinary observation lines, claimed atomically before mutation; it retains page ID, revision, and state, not text, and keeps superseded and withdrawn keys so stale deliveries cannot recreate pages. Replays, including concurrent line capture, reuse the verified result or stop. Pending writes are reconciled by authoritative readback; an uncertain create is never repeated and a second withdrawal number is never allocated. Explicit reconfirmation event keys stay separate.
+
+### Recovering a stuck local claim
+
+A pending body write is eligible for label repair only if the verified revision, author, managed body, original mapped parent/node and stable title still match. Older pending body claims without placement proof cannot be repaired automatically. No reconciliation sends another body update for the original event.
+
+If a body never landed or a later Confluence edit invalidated the claim, an operator can abandon it locally. Stop all Hermes writers for the affected profile and back up its `central-brain-publications.sqlite3`. Verify the exact site, numeric space ID, digest, and current page/history in Confluence before abandoning; a local clear neither repairs nor reverses a remote change. Use the full lowercase digest from the `cb-digest-…` label or compute SHA-256 locally from the exact UTF-8 sanitized brief (no trailing newline). Do not paste the brief into the command or share the journal.
+
+From the plugin checkout, inspect the selected claim and then repeat the command with the exact reported `event` to abandon it:
+
+```sh
+python -m central_brain.claim_repair --profile "$PROFILE" --site "$SITE" --space "$SPACE_ID" "$DIGEST"
+python -m central_brain.claim_repair --profile "$PROFILE" --site "$SITE" --space "$SPACE_ID" "$DIGEST" --clear-event "$EVENT"
+```
+
+For a pending replacement, select the **incoming** digest. The tool removes the paired `replacing` claim only if it still belongs to that event; it does not remove historical `superseded` or `withdrawn` claims. It records the abandoned event so redelivery cannot mutate or retry it. It does not clear create reservations or a connection hold. If the connection is held, follow the normal Check and Apply procedure after resolving the cause. A fresh capture still has to pass normal publication and reconciliation checks.
 
 ### Two hubs sharing a space
 

@@ -1,5 +1,5 @@
 """Versioned, add-only publication through the bound Hermes connection."""
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import partial
 import re
 import sys
@@ -15,6 +15,8 @@ from .setup_v2 import Destination
 from .transport import ConnectionNeedsAttention, ConnectorError, LabelConflict
 
 OUTDATED = 'outdated'
+EVIDENCE_STATE_PREFIX = 'Evidence state: '
+OUTDATED_LINE = EVIDENCE_STATE_PREFIX + OUTDATED
 MARKER = 'Central Brain observation v2'
 STATES = ('assumed', 'confirmed', 'reconfirmed', OUTDATED)
 STATE_PREFIX = 'cb-state-'
@@ -76,7 +78,7 @@ def managed_content(page):
     if storage[offset:].strip():
         return None
     if len(lines) >= 6 and lines[0] == MARKER and lines[1].startswith('Finding: '):
-        state = lines[2].removeprefix('Evidence state: ')
+        state = lines[2].removeprefix(EVIDENCE_STATE_PREFIX)
         if state in STATES:
             return tuple(lines)
     return None
@@ -90,7 +92,7 @@ def content_lines(finding, state, page_id=None, *, memory=False, duplicate_clean
         provenance = 'Origin: Central Brain duplicate reconciliation'
     elif memory and finding.outdated:
         provenance = 'Origin: relayed from a Hermes memory write; withdrawn by Central Brain'
-    return (MARKER, 'Finding: ' + finding.observation, 'Evidence state: ' + state,
+    return (MARKER, 'Finding: ' + finding.observation, EVIDENCE_STATE_PREFIX + state,
             provenance,
             source_line(finding.session_id, finding.turn_id),
             'Timestamp: ' + finding.observed_at,
@@ -112,6 +114,19 @@ def page_version(page):
     return version
 
 
+@contextmanager
+def publication_errors(*, enabled=True):
+    if not enabled:
+        yield
+        return
+    try:
+        yield
+    except (ObservationError, ConnectionNeedsAttention):
+        raise
+    except (ConnectorError, SetupError, TypeError, KeyError, RecursionError):
+        raise ObservationError('publication_unconfirmed') from None
+
+
 class Publisher:
     def __init__(self, config, scope, client, *, reserve, legacy_turn_id=None):
         self.config, self.scope, self.client, self.reserve = config, scope, client, reserve
@@ -119,13 +134,8 @@ class Publisher:
 
     def publish(self, scope, finding, *, idempotency_key, deadline):
         publication = self.prepare(scope, finding, idempotency_key, deadline)
-        try:
-            with client_budget(self.client, deadline):
-                return publication.run()
-        except (ObservationError, ConnectionNeedsAttention):
-            raise
-        except (ConnectorError, SetupError, TypeError, KeyError, RecursionError):
-            raise ObservationError('publication_unconfirmed') from None
+        with publication_errors(), client_budget(self.client, deadline):
+            return publication.run()
 
     def prepare(self, scope, finding, idempotency_key, deadline):
         target = self.config.target
@@ -136,6 +146,12 @@ class Publisher:
         if finding.replace_page_id is not None and finding.replace_page_id not in finding.related_page_ids:
             raise ObservationError('invalid_replacement_target')
         return _Publication(self, finding, idempotency_key, deadline)
+
+    def page_url(self, page_id):
+        return f'{self.config.target.site}/wiki/pages/viewpage.action?pageId={page_id}'
+
+    def receipt(self, page_id, key, duplicate):
+        return PublicationReceipt(self.scope, page_id, self.page_url(page_id), key, duplicate)
 
     def verify_pending(self, verify):
         """Run the complete verifier for a previously attempted body mutation."""
@@ -181,7 +197,7 @@ class _Publication:
             return client.write(self.target.binding, operation, args, verify=verify)
         return verify(client.write(self.target.binding, operation, args))
 
-    def _match(self, destination):
+    def match(self, destination):
         rows, more = destination.search(' AND title = ' + cql_string(self.title), limit=2)
         ids = [numeric_id(row['content']['id']) for row in rows]
         if more or len(ids) > 1:
@@ -195,7 +211,7 @@ class _Publication:
         remaining(self.deadline)
         destination = Destination(self.owner.client, self.target, publication=True)
         destination.node(self.finding.node, self.parent)
-        page_id = self._match(destination)
+        page_id = self.match(destination)
         for related in self.finding.related_page_ids:
             destination.page(related)
         return self.commit(destination, page_id)
@@ -220,8 +236,8 @@ class _Publication:
                                        parentId=self.parent, body={'storage': storage(lines)})
         else:
             duplicate, page = self._update(destination, page_id, lines, expected=expected, sequence=sequence)
-        self._add_labels(destination, page_id, page, extra_labels=extra_labels, sequence=sequence)
-        return self.receipt(page_id, duplicate)
+        self.add_labels(destination, page_id, page, extra_labels=extra_labels, sequence=sequence)
+        return self.owner.receipt(page_id, self.key, duplicate)
 
     def _verified_page(self, destination, page_id, lines, *, created=False, duplicate=False, expected=None):
         number = 1 if created else self.update_version
@@ -241,10 +257,6 @@ class _Publication:
         verify = partial(self._verified_page, destination, page_id, lines, duplicate=True, expected=expected)
         return True, verify() if self.update_version is None else self.owner.verify_pending(verify)
 
-    def receipt(self, page_id, duplicate):
-        return PublicationReceipt(self.owner.scope, page_id,
-                                  f'{self.target.site}/wiki/pages/viewpage.action?pageId={page_id}', self.key, duplicate)
-
     def _update(self, destination, page_id, lines, *, expected=None, sequence=None):
         page = destination.page(page_id)
         if expected is not None and not matching_revision(page, expected):
@@ -256,7 +268,7 @@ class _Publication:
         if sequence is not None and (number + 1 != sequence or state == OUTDATED):
             raise ObservationError('publication_state_sequence_unavailable')
         self._check_sequence(number, advance=state != numbered_state(self.state))
-        withdrawn = state == OUTDATED or previous[2] == 'Evidence state: outdated' or (number > 0 and state is None)
+        withdrawn = state == OUTDATED or previous[2] == OUTDATED_LINE or (number > 0 and state is None)
         if withdrawn and self.state not in (OUTDATED, 'reconfirmed'):
             raise ObservationError('reconfirmation_requires_current_evidence')
         self.title = page['title']  # Preserve the stable title, page ID, and existing links to the page.
@@ -339,7 +351,7 @@ class _Publication:
         if (number, state) not in ((observed, OUTDATED), (observed + 1, 'confirmed')):
             raise ObservationError('publication_labels_unconfirmed')
 
-    def _add_labels(self, destination, page_id, page, *, extra_labels=(), sequence=None):
+    def add_labels(self, destination, page_id, page, *, extra_labels=(), sequence=None):
         desired = set(observation_labels(self.finding)) | {runtime_label(), *extra_labels}
         state = numbered_state(self.state)
         collided = None
