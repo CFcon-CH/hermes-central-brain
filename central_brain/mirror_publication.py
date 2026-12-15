@@ -22,7 +22,7 @@ class TrackedPublication:
         self.label = 'cb-digest-' + self.digest
         self.target = publisher.config.target
         self.binding_digest = brief_digest(json.dumps(asdict(self.target.binding), sort_keys=True))
-        self.destination = Destination(publisher.client, self.target)
+        self.destination = Destination(publisher.client, self.target, publication=True)
         self.claim = journal.lookup(self.digest, deadline)
         self.prior = None
         self.previous_digest = None
@@ -116,7 +116,6 @@ class TrackedPublication:
         page, _, _, _ = entry
         publication._same_revision(self.destination, page_id, page)
         publication._add_labels(self.destination, page_id, page, extra_labels=(self.label,), sequence=sequence)
-        publication._same_revision(self.destination, page_id, page)
 
     def _winner(self, matches, key):
         # Dict insertion order is numeric page-ID order, not CQL order.

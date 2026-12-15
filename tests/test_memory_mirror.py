@@ -175,6 +175,100 @@ class MirrorPublicationTests(unittest.TestCase):
         self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
         self.assertFalse(self.cloud.mutations('ADD_CONTENT_LABEL'))
 
+    def test_unproven_publication_persists_hold_without_repeating_mutations(self):
+        kinds = {'create': 'CREATE_PAGE', 'update': 'UPDATE_PAGE', 'label': 'ADD_CONTENT_LABEL',
+                 'withdraw': 'UPDATE_PAGE', 'mirror-replace': 'UPDATE_PAGE'}
+        faults = ('wire', 'tenant', 'account', '401', '403', 'revision', 'author', 'unexpected')
+        for kind, operation in kinds.items():
+            for fault in faults + (('labels',) if kind == 'label' else ()):
+                with self.subTest(kind=kind, fault=fault):
+                    self._assert_mutation_holds(kind, operation, fault)
+
+    def _assert_mutation_holds(self, kind, operation, fault):
+        self.cloud, self.home, self.generation = CloudFixture(), self.new_home(), uuid4().hex
+        run = self._prepare_mutation(kind)
+        original = self.cloud.dispatch
+        attempts = []
+        proof_faults = []
+        proof_read = 'GET_LABELS_FOR_PAGE' if kind == 'label' and fault not in ('revision', 'author') else 'GET_PAGE_BY_ID'
+
+        def dispatch(name, args, key):
+            result = original(name, args, key)
+            if name.endswith(operation):
+                attempts.append(name)
+                if fault == 'wire':
+                    raise WireError(500)
+                if fault == 'tenant':
+                    return reply({'cloudId': 'different-fixture-cloud'})
+            elif attempts and not proof_faults:
+                if fault == 'account' and name.endswith('GET_CURRENT_USER'):
+                    proof_faults.append(fault)
+                    return user('different-fixture-account')
+                if name.endswith(proof_read) and fault != 'account':
+                    proof_faults.append(fault)
+                    if fault in ('401', '403'):
+                        raise WireError(int(fault))
+                    if fault == 'unexpected':
+                        raise RuntimeError('Synthetic private detail')
+                    if fault == 'labels':
+                        return reply({'results': [], '_links': self.cloud.origin})
+                    return self._alter_proof(kind, fault, args['id'])
+            return result
+
+        def mutations():
+            return [name for name, _ in self.cloud.calls if name in {'CREATE_PAGE', 'UPDATE_PAGE', 'ADD_CONTENT_LABEL'}]
+
+        before = mutations()
+        author_or_revision = 'publication_readback_mismatch' if kind == 'label' else 'publication_author_unverified'
+        reason = {'tenant': 'connection_binding_mismatch', 'account': 'connection_binding_mismatch',
+                  '401': 'connection_needs_attention', '403': 'connection_needs_attention',
+                  'revision': author_or_revision, 'author': author_or_revision,
+                  'labels': 'publication_labels_unconfirmed'}.get(fault, 'publication_reconciliation_required')
+        with (patch.object(self.cloud, 'dispatch', side_effect=dispatch),
+              self.assertRaisesRegex(ConnectionNeedsAttention, f'^{reason}$')):
+            run()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(mutations(), [*before, operation])
+        journal = Journal(self.home)
+        self.assertTrue(journal.suspended(self.generation))
+        unrelated = 'The synthetic scheduler has a separate worker.'
+        with self.assertRaisesRegex(ObservationError, '^auto_write_disabled_or_reconfigured$'):
+            self.deliver(brief=unrelated)
+        self.assertEqual(mutations(), [*before, operation])
+
+        self.generation = uuid4().hex  # A fresh CHECK/APPLY; never implicitly clear the old generation.
+        outcome = run()
+        self.assertTrue(outcome.duplicate)
+        self.assertEqual(mutations().count(operation), before.count(operation) + 1)
+        self.assertFalse(self.deliver(brief=unrelated).duplicate)
+
+    def _prepare_mutation(self, kind):
+        if kind == 'create':
+            return self.deliver
+        page_id = self.deliver().page_id
+        if kind == 'withdraw':
+            return partial(self.deliver, 'remove', '', prior=BRIEF)
+        if kind == 'mirror-replace':
+            return partial(self.deliver, 'replace', REVISED, prior=BRIEF)
+        label = 'cb-digest-' + brief_digest(BRIEF)
+        self.cloud.tags[page_id].remove(label)
+        if kind == 'update':
+            page = self.cloud.pages[page_id]
+            body = managed_content(page)
+            page['body'] = {'storage': storage((*body[:2], 'Evidence state: confirmed', *body[3:]))}
+            self.cloud.tags[page_id].remove('cb-state-1-assumed')
+            self.cloud.tags[page_id].add('cb-state-1-confirmed')
+        self.home = self.new_home()
+        return self.deliver
+
+    def _alter_proof(self, kind, fault, page_id):
+        page = self.cloud.pages[page_id]
+        if fault == 'revision':
+            return reply(page | {'version': {'number': page['version']['number'] + 1}})
+        if kind == 'create':
+            return reply(page | {'authorId': 'different-fixture-account'})
+        return reply(page | {'version': page['version'] | {'authorId': 'different-fixture-account'}})
+
     def test_reconfirmation_replay_checks_the_event_revision_author(self):
         self.cloud.base.publish()
         self.cloud.base.publish(replace(self.cloud.base.finding, outdated=True))
@@ -292,6 +386,7 @@ class MirrorPublicationTests(unittest.TestCase):
         journal = Journal(self.home)
         with closing(sqlite3.connect(journal.path)) as db, db:
             db.execute('ALTER TABLE fact_claim DROP COLUMN binding_digest')
+        self.generation = uuid4().hex
         self.assertTrue(self.deliver().duplicate)
         with self.assertRaisesRegex(ObservationError, '^publication_claim_binding_mismatch$'):
             self.deliver(brief=REVISED)
@@ -382,6 +477,7 @@ class MirrorPublicationTests(unittest.TestCase):
         with self.assertRaises(ConnectorError):
             self.deliver()
         self.assertNotIn('cb-state-2-outdated', self.cloud.tags['100'])
+        self.generation = uuid4().hex
         page_id = self.cloud.mutations('UPDATE_PAGE')[0]['id']
         page = self.cloud.pages[page_id]
         body = managed_content(page)
@@ -451,6 +547,7 @@ class MirrorPublicationTests(unittest.TestCase):
         with self.assertRaises(ConnectorError):
             self.deliver()
         self.cloud.pages.clear()
+        self.generation = uuid4().hex
         with self.assertRaisesRegex(ObservationError, 'publication_reconciliation_required'):
             self.deliver()
         self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
@@ -481,6 +578,8 @@ class MirrorPublicationTests(unittest.TestCase):
         page = self.cloud.pages[page_id]
         labels = self.cloud.mutations('ADD_CONTENT_LABEL')
         journal = Journal(self.home)
+        if journal.suspended(self.generation):
+            self.generation = uuid4().hex
         for number in (page['version']['number'] + 1, None):
             with self.subTest(number=number):
                 self.cloud.pages[page_id] = page | {'version': {'number': number}}
@@ -501,6 +600,7 @@ class MirrorPublicationTests(unittest.TestCase):
         self.cloud.fail_next.add('ADD_CONTENT_LABEL')
         with self.assertRaises(ConnectorError):
             retry()
+        self.generation = uuid4().hex
         with self.assertRaisesRegex(ObservationError, 'memory_binding_changed'):
             self.deliver('replace', 'A different synthetic replacement for this fact.', prior=BRIEF)
         label = 'cb-digest-' + brief_digest(REVISED)
@@ -598,6 +698,7 @@ class MirrorPublicationTests(unittest.TestCase):
             self.deliver()
         self.cloud.pages['101'] = self.cloud.pages.pop('100') | {'id': '101'}
         self.cloud.pages['100'] = self.cloud.pages['101'] | {'id': '100'}
+        self.generation = uuid4().hex
         with self.assertRaisesRegex(ObservationError, 'publication_reconciliation_required'):
             self.deliver()
         self.assertEqual(self.cloud.mutations('ADD_CONTENT_LABEL'), [])
@@ -610,6 +711,7 @@ class MirrorPublicationTests(unittest.TestCase):
         page = self.cloud.pages['100']
         body = managed_content(page)
         page['body'] = {'storage': storage((*body[:4], 'Source: unrelated fixture', *body[5:]))}
+        self.generation = uuid4().hex
         with self.assertRaisesRegex(ObservationError, 'publication_reconciliation_required'):
             self.deliver('remove', '', prior=BRIEF)
         self.assertEqual(len(self.cloud.mutations('UPDATE_PAGE')), 1)
