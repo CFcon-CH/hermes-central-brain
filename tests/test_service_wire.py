@@ -43,12 +43,28 @@ class WireTests(TestCase):
                 https_request('GET', TOKEN_ENDPOINT, headers={}, body=None, deadline=monotonic() + 1)
             self.assertIs(caught.exception.scope_denied, expected)
 
+    def test_link_header_parses_only_next_relation_parameters(self):
+        target = '/wiki/api/v2/spaces?cursor=one,two'
+        cases = (
+            (f'</prev>; rel=prev, <{target}> ; title="next, page; revised"; ReL = NeXt', target),
+            (f'<{target}>; rel="NeXt"; title="a \\"quote\\""', target),
+            (f'<{target}>; title="page; rel=next"', None),
+            ('not-a-link; rel=next, <>; rel=next, <nested<target>>; rel=next', None),
+            (f'<{target}>, </last>; rel=next-page', None),
+        )
+        for link, expected in cases:
+            with self.subTest(link=link), patch('central_brain.service_account.build_opener') as opener:
+                opener.return_value.open.return_value = Response(b'{}', [link])
+                data = https_request('GET', TOKEN_ENDPOINT, headers={}, body=None, deadline=monotonic() + 1)
+                self.assertEqual(data, {} if expected is None else {'_next_header': expected})
+
     def test_https_bounds_response_and_closes_errors(self):
         expect = {'_next_header': '/wiki/api/v2/spaces?cursor=next'}
         valid = '<' + expect['_next_header'] + '>; rel="next"'
         cases = [(Response(b'{}', [valid]), expect), (Response(b'[]'), []),
                  (Response(b'null'), None), (Response(b'[', [valid]), None), (Response(b'', status=204), None),
                  (Response(b'[]', [valid]), None), (Response(b'{}', [valid, valid]), None),
+                 (Response(b'{}', [valid + ', ' + valid]), None),
                  (Response(b' ' * 2_000_001), None), (OSError('private'), None),
                  (HTTPError(TOKEN_ENDPOINT, 302, 'private', None, BytesIO()), None)]
         for result, expected in cases:
