@@ -135,6 +135,14 @@ class CredentialFile:
         path = self.path
         if not path.is_absolute() or '..' in path.parts or str(path).startswith(('//', '\\\\')):
             raise _CredentialFileError('path_format') from None
+        for ancestor in (*reversed(path.parents), path):
+            info = ancestor.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+                raise _CredentialFileError('link_or_reparse_point') from None
+            if ancestor != path and (_exists(ancestor / '.git') or _exists(ancestor / 'HEAD')
+                                     and _exists(ancestor / 'objects') and _exists(ancestor / 'refs')):
+                raise _CredentialFileError('repository_ancestor') from None
+        info = path.lstat()
         try:
             if _WINDOWS:
                 _windows_path(path)
@@ -144,14 +152,6 @@ class CredentialFile:
                 _linux_local(path)
         except Exception:  # noqa: BLE001 -- Do not expose a native error or path.
             raise _CredentialFileError('local_volume') from None
-        for ancestor in (*reversed(path.parents), path):
-            info = ancestor.lstat()
-            if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
-                raise _CredentialFileError('link_or_reparse_point') from None
-            if ancestor != path and (_exists(ancestor / '.git') or _exists(ancestor / 'HEAD')
-                                     and _exists(ancestor / 'objects') and _exists(ancestor / 'refs')):
-                raise _CredentialFileError('repository_ancestor') from None
-        info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > CREDENTIAL_LIMIT:
             raise _CredentialFileError('file_type_link_count_or_size') from None
         if not _WINDOWS and (info.st_uid != os.geteuid() or info.st_mode & 0o077):

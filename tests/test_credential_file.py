@@ -29,6 +29,30 @@ class CredentialFileTests(TestCase):
             self.assertEqual(caught.exception._reason, 'acl_unavailable')
             self.assertTrue(caught.exception.__suppress_context__)
 
+    def test_stat_failure_takes_precedence_over_volume_check(self):
+        platforms = (('_WINDOWS', '_windows_path'), ('_DARWIN', '_darwin_local'), ('_LINUX', '_linux_local'))
+        with TemporaryDirectory() as directory:
+            for platform, probe in platforms:
+                path = Path(directory).resolve() / platform
+                file = local.CredentialFile(path)
+                with (self.subTest(platform=platform),
+                      patch.multiple(local, _WINDOWS=platform == '_WINDOWS',
+                                     _DARWIN=platform == '_DARWIN', _LINUX=platform == '_LINUX'),
+                      patch.object(local, probe, side_effect=ValueError) as check):
+                    with self.assertRaises(local._CredentialFileError) as missing:
+                        file.stat()
+                    self.assertEqual(missing.exception._reason, 'stat_unavailable')
+                    with (patch.object(type(path), 'lstat', side_effect=PermissionError),
+                          self.assertRaises(local._CredentialFileError) as denied):
+                        file.stat()
+                    self.assertEqual(denied.exception._reason, 'stat_unavailable')
+                    check.assert_not_called()
+                    path.touch()
+                    with self.assertRaises(local._CredentialFileError) as unsupported:
+                        file.stat()
+                    self.assertEqual(unsupported.exception._reason, 'local_volume')
+                    check.assert_called_once_with(path)
+
     def test_reads_bounded_local_file_and_rejects_repository_and_large_files(self):
         with TemporaryDirectory() as directory, patch.object(local, '_windows_path'), patch.object(local, '_windows_acl'):
             root = Path(directory).resolve()
@@ -134,11 +158,6 @@ class CredentialFileTests(TestCase):
                     else:
                         with self.assertRaises(ValueError):
                             local._darwin_local(Path('fixture'))
-        with (patch.object(local, '_WINDOWS', False), patch.object(local, '_DARWIN', True),
-              patch.object(local, '_darwin_local', side_effect=ValueError) as check,
-              self.assertRaises(ConnectionNeedsAttention)):
-            local.CredentialFile(Path.cwd() / 'fixture').stat()
-        check.assert_called_once()
 
     def test_darwin_refuses_extended_acls_and_unverifiable_acl_reads(self):
         symbols = SimpleNamespace(acl_get_fd_np=Mock(return_value=0), acl_free=Mock())
@@ -175,11 +194,6 @@ class CredentialFileTests(TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         local._linux_local(Path('fixture'))
-        with (patch.object(local, '_WINDOWS', False), patch.object(local, '_DARWIN', False),
-              patch.object(local, '_LINUX', True), patch.object(local, '_linux_local', side_effect=ValueError) as check,
-              self.assertRaises(ConnectionNeedsAttention)):
-            local.CredentialFile(Path.cwd() / 'fixture').stat()
-        check.assert_called_once()
 
     def test_windows_acl_checks_actual_owner_and_each_access_rule(self):
         acl = Mock()
