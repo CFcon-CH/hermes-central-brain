@@ -1,9 +1,11 @@
 """Offline mirror tests: real journal and publisher, synthetic connector and model."""
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 import json
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import time
 import unittest
@@ -21,7 +23,7 @@ from central_brain.service_account import Credentials, Session, WireError
 from central_brain.service_transport import PUBLISH_SCOPES, ServiceConfluence
 from central_brain.transport import ConnectionNeedsAttention, ConnectorError, ServiceBinding
 from service_fixture import service_fixture
-from test_connector import reply
+from test_connector import reply, user
 from test_observation_runtime import searching
 import test_publisher_v2 as publisher_tests
 from test_writer import BRIEF, CFG, model
@@ -47,7 +49,9 @@ class CloudFixture:
 
     def dispatch(self, name, args, request_id):
         op = name.split('__')[-1]
-        if op in ('GET_CURRENT_USER', 'GET_SPACE_BY_ID') or op == 'GET_PAGE_BY_ID' and args['id'] == '11':
+        if op == 'GET_CURRENT_USER':
+            return user(self.config.target.binding.account_id)
+        if op == 'GET_SPACE_BY_ID' or op == 'GET_PAGE_BY_ID' and args['id'] == '11':
             return self.base.dispatch(name, args, request_id)
         self.calls.append((op, args))
         fail = op in self.fail_next
@@ -170,7 +174,51 @@ class MirrorPublicationTests(unittest.TestCase):
         self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
         self.assertFalse(self.cloud.mutations('ADD_CONTENT_LABEL'))
 
-    def test_pending_label_only_duplicate_needs_no_new_body_authorship(self):
+    def test_reconfirmation_replay_checks_the_event_revision_author(self):
+        api = self.cloud.base
+        api.publish()
+        api.publish(replace(api.finding, outdated=True))
+        binding = self.cloud.config.target.binding
+        assert isinstance(binding, ServiceBinding)
+        finding = replace(api.finding, reconfirmed=True)
+        journal = Journal(self.home)
+        original = api.dispatch
+
+        def authored(name, args, key):
+            raw = original(name, args, key)
+            if name.endswith('UPDATE_PAGE'):
+                assert api.known is not None
+                api.known['version']['authorId'] = 'peer-account'
+            return raw
+
+        def publish(generation):
+            wire = service_fixture(authored, PUBLISH_SCOPES, WireError, alias='example')
+            session = Session(lambda: Credentials('fixture', 'fixture'), lambda: 0, wire)
+            client = ServiceConfluence(binding.identity, binding.account_id, binding.site, session,
+                                       cloud=binding.cloud_id, request=wire,
+                                       is_current=lambda: not journal.suspended(generation),
+                                       suspend=lambda: journal.suspend(generation))
+            scope = Scope.bind(self.home, self.cloud.config.target)
+            publisher = Publisher(self.cloud.config, scope, client, reserve=journal.reserve)
+            return publisher.publish(scope, finding, idempotency_key='b' * 64, deadline=self.deadline)
+
+        for author, generation in ((None, 'initial'), ('peer-account', 'wrong'), (None, 'missing')):
+            with self.subTest(generation=generation):
+                assert api.known is not None
+                api.known['version']['authorId'] = author
+                with self.assertRaisesRegex(ConnectionNeedsAttention, '^publication_author_unverified$'):
+                    publish(generation)
+                self.assertTrue(journal.suspended(generation))
+                self.assertNotIn('cb-state-3-confirmed', api.labels)
+        assert api.known is not None
+        api.known['version']['authorId'] = binding.account_id
+        before = sum(op == 'UPDATE_PAGE' for op, _ in api.calls)
+        self.assertEqual(before, 2)  # Withdrawal and the one attempted reconfirmation.
+        self.assertTrue(publish('matching').duplicate)
+        self.assertIn('cb-state-3-confirmed', api.labels)
+        self.assertEqual(sum(op == 'UPDATE_PAGE' for op, _ in api.calls), before)
+
+    def test_pending_label_only_duplicate_is_bound_to_the_original_service(self):
         page = self.deliver().page_id
         self.cloud.tags[page].remove('cb-digest-' + brief_digest(BRIEF))
         self.cloud.pages[page]['authorId'] = 'peer-account'
@@ -178,8 +226,41 @@ class MirrorPublicationTests(unittest.TestCase):
         second = self.new_home()
         with self.assertRaises(ConnectorError):
             self.deliver(home=second)
+        original, generation = self.cloud.config, self.generation
+        assert isinstance(original.target.binding, ServiceBinding)
+        binding = replace(original.target.binding, identity='claude')
+        self.generation = 'new-checked-generation'
+        before = self.cloud.mutations('ADD_CONTENT_LABEL')
+        for changed in (binding, replace(original.target.binding, account_id='peer-account')):
+            with self.subTest(identity=changed.identity):
+                self.cloud.config = replace(original, target=replace(original.target, binding=changed))
+                with self.assertRaisesRegex(ObservationError, '^publication_claim_binding_mismatch$'):
+                    self.deliver(home=second)
+        self.assertEqual(self.cloud.mutations('ADD_CONTENT_LABEL'), before)
+        self.assertNotIn('cb-digest-' + brief_digest(BRIEF), self.cloud.tags[page])
+
+        # An explicit fresh generation of the original binding can resume its own claim.
+        self.cloud.config = original
+        self.generation = generation + '-renewed'
         self.assertTrue(self.deliver(home=second).duplicate)
+        self.cloud.config = replace(original, target=replace(original.target, binding=binding))
+        self.assertTrue(self.deliver(home=second).duplicate)  # A finished claim is not unfinished work.
+        self.assertEqual(len(self.cloud.mutations('ADD_CONTENT_LABEL')), len(before) + 1)
         self.assertFalse(self.cloud.mutations('UPDATE_PAGE'))
+
+    def test_legacy_journal_retains_finished_claims_but_does_not_adopt_unbound_pending_work(self):
+        self.deliver()
+        self.cloud.fail_next.add('ADD_CONTENT_LABEL')
+        with self.assertRaises(ConnectorError):
+            self.deliver(brief=REVISED)
+        journal = Journal(self.home)
+        with closing(sqlite3.connect(journal.path)) as db, db:
+            db.execute('ALTER TABLE fact_claim DROP COLUMN binding_digest')
+        self.assertTrue(self.deliver().duplicate)
+        with self.assertRaisesRegex(ObservationError, '^publication_claim_binding_mismatch$'):
+            self.deliver(brief=REVISED)
+        self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 2)
+        self.assertEqual(len(self.cloud.mutations('ADD_CONTENT_LABEL')), 2)
 
     def test_missing_revision_object_fails_authorship_before_label_repair(self):
         page = self.deliver().page_id
@@ -285,6 +366,36 @@ class MirrorPublicationTests(unittest.TestCase):
         self.assertTrue(receipt.duplicate)
         self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
         self.assertIn('cb-digest-' + brief_digest(BRIEF), self.cloud.tags['100'])
+
+    def test_committed_create_without_locator_persists_hold_and_retains_claim(self):
+        original = self.cloud.dispatch
+
+        def no_locator(name, args, key):
+            raw = original(name, args, key)
+            return reply({}) if name.endswith('CREATE_PAGE') else raw
+
+        with (patch.object(self.cloud, 'dispatch', side_effect=no_locator),
+              self.assertRaisesRegex(ConnectionNeedsAttention, '^publication_author_unverified$')):
+            self.deliver()
+
+        journal = Journal(self.home)
+        store = FactJournal(journal, Scope.bind(self.home, self.cloud.config.target))
+        self.assertTrue(journal.suspended(self.generation))
+        claim = store.lookup(brief_digest(BRIEF), self.deadline)
+        assert claim is not None
+        self.assertEqual((claim.state, claim.page_id), ('creating', None))
+        self.assertFalse(self.cloud.mutations('ADD_CONTENT_LABEL'))
+        with self.assertRaisesRegex(ObservationError, '^auto_write_disabled_or_reconfigured$'):
+            self.deliver(brief=REVISED)
+        self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
+
+        self.generation = 'freshly-checked-and-applied'
+        receipt = self.deliver()
+        self.assertTrue(receipt.duplicate)
+        self.assertIn(receipt.page_id, self.cloud.pages)
+        self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
+        self.assertIn('cb-digest-' + brief_digest(BRIEF), self.cloud.tags[receipt.page_id])
+        self.assertFalse(self.deliver(brief=REVISED).duplicate)
 
     def test_missing_pending_page_is_not_recreated(self):
         self.cloud.fail_next.add('CREATE_PAGE')
