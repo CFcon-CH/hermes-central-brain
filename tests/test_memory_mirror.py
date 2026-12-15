@@ -17,7 +17,10 @@ from central_brain.mirror_publication import TrackedPublication
 from central_brain.observation_runtime import Journal, run_observation
 from central_brain.observation_writer import ObservationError
 from central_brain.publisher_v2 import Publisher, managed_content, storage
-from central_brain.transport import Confluence, ConnectorError
+from central_brain.service_account import Credentials, Session, WireError
+from central_brain.service_transport import PUBLISH_SCOPES, ServiceConfluence
+from central_brain.transport import ConnectionNeedsAttention, ConnectorError, ServiceBinding
+from service_fixture import service_fixture
 from test_connector import reply
 from test_observation_runtime import searching
 import test_publisher_v2 as publisher_tests
@@ -32,7 +35,9 @@ class CloudFixture:
     def __init__(self):
         self.base = publisher_tests.PublisherV2Tests()
         self.base.setUp()
-        self.config = replace(self.base.config, writer=CFG.writer)
+        binding = ServiceBinding('codex', self.base.binding.account_id, self.base.binding.site, 'fixture-cloud')
+        target = replace(self.base.config.target, binding=binding)
+        self.config = replace(self.base.config, target=target, writer=CFG.writer)
         self.calls, self.origin = self.base.calls, self.base.origin
         self.pages, self.tags = {}, defaultdict(set)
         self.next_id = '100'
@@ -97,6 +102,7 @@ class MirrorPublicationTests(unittest.TestCase):
         self.cloud = CloudFixture()
         self.home = self.new_home()
         self.deadline = time.monotonic() + 60
+        self.generation = 'fixture-generation'
 
     def new_home(self):
         return Path(self.enterContext(TemporaryDirectory(dir=Path.cwd())))
@@ -110,18 +116,84 @@ class MirrorPublicationTests(unittest.TestCase):
         config = self.cloud.config
         scope = Scope.bind(home, config.target)
         journal = Journal(home)
+        current = lambda: not journal.suspended(self.generation)
         event = None if line else admit_memory_write('session', action, brief, PROVENANCE | {'previous_content': prior})
         assert line or event is not None
         evidence = TurnEvidence(scope, journal.instance_id(self.deadline), 'session',
                                 str(uuid4()) if event is None else event.turn_id,
                                 brief if event is None else event.brief, '2026-01-01T00:00:00Z')
-        client = Confluence(self.cloud.dispatch, alias='example', is_current=lambda: True)
+        binding = config.target.binding
+        assert isinstance(binding, ServiceBinding)
+        wire = service_fixture(self.cloud.dispatch, PUBLISH_SCOPES, WireError, alias='example', account=binding.account_id)
+        session = Session(lambda: Credentials('fixture', 'fixture'), lambda: 0, wire)
+        client = ServiceConfluence(binding.identity, binding.account_id, binding.site, session, cloud=binding.cloud_id,
+                                   request=wire, is_current=current, suspend=lambda: journal.suspend(self.generation))
         publisher = Publisher(config, scope, client, reserve=journal.reserve)
         tracked = TrackedPublication(publisher, FactJournal(journal, scope), evidence, event, self.deadline)
         if writer is None:
             writer = model({'findings': [{'quote': brief, 'node': 'Operations'}]})
         return run_observation(config, scope, evidence, writer, lambda: publisher, search=search or searching(),
-                               is_current=lambda: True, deadline=self.deadline, tracked=tracked)
+                               is_current=current, deadline=self.deadline, tracked=tracked)
+
+    def test_peer_created_page_uses_revision_author_and_missing_proof_pauses_new_work(self):
+        page = self.deliver().page_id
+        original = self.cloud.dispatch
+        def authored(name, args, key):
+            raw = original(name, args, key)
+            if name.endswith('UPDATE_PAGE'):
+                current = self.cloud.pages[page]
+                current['authorId'] = 'peer-account'
+                if current['version']['number'] == 3:
+                    current['version']['authorId'] = None
+            return raw
+        with patch.object(self.cloud, 'dispatch', side_effect=authored):
+            self.assertEqual(self.deliver('replace', REVISED, prior=BRIEF).page_id, page)
+            labels = len(self.cloud.mutations('ADD_CONTENT_LABEL'))
+            revised = 'The deployment uses a verified isolated scheduler.'
+            with self.assertRaisesRegex(ConnectionNeedsAttention, '^publication_author_unverified$'):
+                self.deliver('replace', revised, prior=REVISED)
+        self.assertEqual(self.cloud.pages[page]['authorId'], 'peer-account')
+        self.assertEqual(len(self.cloud.mutations('ADD_CONTENT_LABEL')), labels)
+        self.assertTrue(Journal(self.home).suspended(self.generation))
+        with self.assertRaisesRegex(ObservationError, 'auto_write_disabled_or_reconfigured'):
+            self.deliver()
+
+    def test_unavailable_fresh_readback_latches_hold(self):
+        original = self.cloud.dispatch
+        def unreadable(name, args, key):
+            if name.endswith('GET_PAGE_BY_ID') and args.get('id') == '100':
+                return '{"error":{"code":"UPSTREAM_ERROR"}}'
+            return original(name, args, key)
+        with (patch.object(self.cloud, 'dispatch', side_effect=unreadable),
+              self.assertRaisesRegex(ConnectionNeedsAttention, '^publication_author_unverified$')):
+            self.deliver()
+        self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
+        self.assertFalse(self.cloud.mutations('ADD_CONTENT_LABEL'))
+
+    def test_pending_label_only_duplicate_needs_no_new_body_authorship(self):
+        page = self.deliver().page_id
+        self.cloud.tags[page].remove('cb-digest-' + brief_digest(BRIEF))
+        self.cloud.pages[page]['authorId'] = 'peer-account'
+        self.cloud.fail_next.add('ADD_CONTENT_LABEL')
+        second = self.new_home()
+        with self.assertRaises(ConnectorError):
+            self.deliver(home=second)
+        self.assertTrue(self.deliver(home=second).duplicate)
+        self.assertFalse(self.cloud.mutations('UPDATE_PAGE'))
+
+    def test_missing_revision_object_fails_authorship_before_label_repair(self):
+        page = self.deliver().page_id
+        original = self.cloud.dispatch
+        def malformed(name, args, key):
+            raw = original(name, args, key)
+            if name.endswith('GET_PAGE_BY_ID') and args.get('id') == page and self.cloud.pages[page]['version']['number'] == 2:
+                # Bypass the shared fixture's normal hydrated author defaults.
+                return reply(self.cloud.pages[page] | {'version': {'authorId': self.cloud.config.target.binding.account_id}})
+            return raw
+        with (patch.object(self.cloud, 'dispatch', side_effect=malformed),
+              self.assertRaisesRegex(ConnectionNeedsAttention, '^publication_author_unverified$')):
+            self.deliver('replace', REVISED, prior=BRIEF)
+        self.assertTrue(Journal(self.home).suspended(self.generation))
 
     def test_reuses_digest_across_capture_paths_and_independent_hubs(self):
         page_id = self.deliver(line=True).page_id
@@ -467,8 +539,10 @@ class MirrorPublicationTests(unittest.TestCase):
                         self.cloud.pages[page_id]['version'] = {'number': 3}
                     return result
 
+                error = ObservationError if stage == 'preflight' else ConnectionNeedsAttention
+                reason = 'publication_readback_mismatch' if stage == 'preflight' else 'publication_author_unverified'
                 with (patch.object(self.cloud, 'dispatch', side_effect=concurrent_edit),
-                      self.assertRaisesRegex(ObservationError, 'publication_readback_mismatch')):
+                      self.assertRaisesRegex(error, reason)):
                     self.deliver('replace', REVISED, prior=BRIEF, home=home)
                 self.assertEqual(bool(self.cloud.mutations('UPDATE_PAGE')), stage == 'readback')
 

@@ -1,0 +1,284 @@
+"""Allowlisted Confluence REST operations over a profile's Atlassian session."""
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+import json
+from threading import Lock
+from time import monotonic
+from typing import NoReturn
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+from .onboarding import numeric_id
+from .service_account import WireError, https_request
+from .transport import (ConnectionNeedsAttention, ConnectorError, LabelConflict, ServiceBinding,
+                        _READS, _WRITES, validate_account, validate_cloud, validate_site)
+
+API_ORIGIN = 'https://api.atlassian.com'
+DETAILS = 'read:content-details:confluence'
+SPACE = 'read:space:confluence'
+PAGE = 'read:page:confluence'
+SCOPES = {'GET_CURRENT_USER': (DETAILS,), 'CQL_SEARCH': (DETAILS,), 'GET_SPACES': (SPACE,),
+          'GET_SPACE_BY_ID': (SPACE,), 'GET_PAGE_BY_ID': (PAGE,), 'GET_LABELS_FOR_PAGE': (PAGE,),
+          'CREATE_PAGE': ('write:page:confluence',), 'UPDATE_PAGE': ('write:page:confluence',),
+          'ADD_CONTENT_LABEL': ('read:label:confluence', 'write:label:confluence')}
+RECALL_SCOPES = (DETAILS, SPACE, PAGE)
+PUBLISH_SCOPES = (*RECALL_SCOPES, *SCOPES['CREATE_PAGE'], *SCOPES['ADD_CONTENT_LABEL'])
+_BINDING_MISMATCH = 'connection_binding_mismatch'
+_NEEDS_ATTENTION = 'connection_needs_attention'
+_V2 = '/wiki/api/v2'
+_V1 = '/wiki/rest/api'
+
+
+def _scopes(token, required):
+    for scope in required:
+        if scope not in token.scopes:
+            raise ConnectionNeedsAttention('service_account_scope_missing:' + scope)
+
+
+def _read_route(operation, args):
+    if operation == 'GET_CURRENT_USER':
+        return _V1 + '/user/current', {}
+    if operation == 'GET_SPACES':
+        return _V2 + '/spaces', {k: args[k] for k in ('status', 'limit', 'cursor') if k in args}
+    if operation == 'CQL_SEARCH':
+        if args.get('start', 0) != 0:
+            raise ConnectorError('read_unavailable')
+        return _V1 + '/search', {k: args[k] for k in ('cql', 'expand', 'limit', 'cursor') if k in args}
+    page_id = numeric_id(args.get('id'))
+    if operation == 'GET_SPACE_BY_ID':
+        return _V2 + '/spaces/' + page_id, {}
+    path = _V2 + '/pages/' + page_id
+    if operation == 'GET_LABELS_FOR_PAGE':
+        return path + '/labels', {k: args[k] for k in ('limit', 'cursor') if k in args}
+    query = {'body-format': 'storage', 'include-version': 'true', 'status': 'current'}
+    if 'version' in args:
+        query.update(status='historical', version=args['version'])
+    return path, query
+
+
+def _write_route(operation, args):
+    pages = _V2 + '/pages'
+    if operation == 'ADD_CONTENT_LABEL':
+        return 'POST', _V1 + '/content/' + numeric_id(args.get('id')) + '/label', args['labels']
+    common = {key: args[key] for key in ('spaceId', 'title')} | {'status': 'current'}
+    if operation == 'CREATE_PAGE':
+        return 'POST', pages, common | {'parentId': args['parentId'], 'body': args['body']['storage']}
+    page_id = numeric_id(args.get('id'))
+    return 'PUT', pages + '/' + page_id, common | {'id': page_id, 'body': args['body'], 'version': args['version']}
+
+
+def _params(link, base, site, path):
+    try:
+        if not isinstance(link, str) or len(link) > 8192 or not link.isprintable():
+            raise ValueError
+        parsed = urlsplit(link)
+        origin = f'{parsed.scheme}://{parsed.netloc}' if parsed.scheme or parsed.netloc else ''
+        prefix = urlsplit(base).path
+        valid_paths = (path, path.removeprefix('/wiki'), prefix + path)
+        if (origin not in ('', API_ORIGIN, site) or parsed.path not in valid_paths or parsed.fragment
+                or (origin == API_ORIGIN and parsed.path != prefix + path)
+                or (origin == site and parsed.path != path)):
+            raise ValueError
+        value, = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=32)['cursor']
+        if not 0 < len(value) <= 4096 or not value.isprintable():
+            raise ValueError
+        return urlencode({'cursor': value})
+    except (ValueError, KeyError):
+        raise ConnectorError('read_unavailable') from None
+
+
+def _normalize(data, base, site, cloud, path):
+    if not isinstance(data, dict):
+        raise ConnectorError('read_unavailable')
+    links = data.get('_links', {})
+    if not isinstance(links, dict):
+        raise ConnectorError('read_unavailable')
+    for obj in (data, links):
+        if obj.get('cloudId', cloud) != cloud or obj.get('site', site) != site:
+            raise ConnectionNeedsAttention(_BINDING_MISMATCH)
+    declared = links.get('base')
+    if declared is not None and (not isinstance(declared, str)
+                                 or declared.removesuffix('/').removesuffix('/wiki') not in (site, base)):
+        raise ConnectionNeedsAttention(_BINDING_MISMATCH)
+    # A canonical site is established by the unauthenticated tenant resolution and
+    # the HTTPS gateway request, not by a caller-supplied override or CQL row.
+    normalized = {'base': site}
+    cursors = {_params(link, base, site, path) for link in (links.get('next'), data.pop('_next_header', None)) if link is not None}
+    if len(cursors) > 1:
+        raise ConnectorError('read_unavailable')
+    if cursors:
+        normalized['next'] = path + '?' + cursors.pop()
+    return data | {'_links': normalized}
+
+
+class ServiceConfluence:
+    def __init__(self, identity, account, site, session, *, cloud=None, request=https_request,
+                 is_current=None, suspend=None, is_provisioned=lambda: True, credential_revision=lambda: None):
+        validate_site(site)
+        validate_account(account)
+        self._identity, self._account, self._site = identity, account, site
+        self._cloud = cloud
+        self._session, self._request = session, request
+        self.credential_revision = credential_revision
+        self._deadline = ContextVar('service_account_deadline', default=None)
+        self._is_provisioned, self._is_current, self._suspend = is_provisioned, is_current, suspend
+        self._hold = False
+        self._mutations = Lock()
+
+    @contextmanager
+    def budget(self, deadline):
+        marker = self._deadline.set(deadline)
+        try:
+            yield
+        finally:
+            self._deadline.reset(marker)
+
+    def _until(self):
+        deadline = self._deadline.get()
+        return monotonic() + 25 if deadline is None else deadline
+
+    def _tenant(self, deadline):
+        try:
+            data = self._request('GET', self._site + '/_edge/tenant_info', headers={}, body=None, deadline=deadline)
+        except WireError:
+            raise ConnectionNeedsAttention(_NEEDS_ATTENTION) from None
+        cloud = data.get('cloudId') if isinstance(data, dict) else None
+        validate_cloud(cloud)
+        if data.get('site', self._site) != self._site or (self._cloud is not None and self._cloud != cloud):
+            raise ConnectionNeedsAttention(_BINDING_MISMATCH)
+        return cloud
+
+    def _gateway(self, method, path, *, cloud, token, deadline, params=None, body=None):
+        base = API_ORIGIN + '/ex/confluence/' + cloud
+        url = base + path + ('?' + urlencode(params) if params else '')
+        headers = {'Authorization': 'Bearer ' + token.value}
+        if body is not None:
+            headers['Content-Type'] = 'application/json'
+        reply = self._request(method, url, headers=headers, body=None if body is None else json.dumps(body).encode(),
+                              deadline=deadline)
+        if method == 'POST' and isinstance(reply, list) and path.endswith('/label'):
+            return {'results': reply}
+        return _normalize(reply, base, self._site, cloud, path)
+
+    def _account_at(self, cloud, token, deadline):
+        _scopes(token, SCOPES['GET_CURRENT_USER'])
+        user = self._gateway('GET', _V1 + '/user/current', cloud=cloud, token=token, deadline=deadline)
+        if user.get('type') != 'known' or user.get('accountId') != self._account:
+            raise ConnectionNeedsAttention(_BINDING_MISMATCH)
+        return ServiceBinding(self._identity, self._account, self._site, cloud)
+
+    def _read_authenticated(self, deadline, operation, *, retry=True):
+        if not self._is_provisioned():
+            raise ConnectionNeedsAttention('service_account_unprovisioned')
+        cloud = self._tenant(deadline)
+        token = self._session.token(deadline)
+        try:
+            binding = self._account_at(cloud, token, deadline)
+            response = operation(binding, token)
+            if not self._is_provisioned():
+                raise ConnectionNeedsAttention(_BINDING_MISMATCH)
+            self._cloud = cloud
+            return response
+        except WireError as error:
+            if error.status == 401:
+                self._session.reject(token, deadline)
+                if retry:
+                    return self._read_authenticated(deadline, operation, retry=False)
+            if error.status in (401, 403):
+                raise ConnectionNeedsAttention(_NEEDS_ATTENTION) from None
+            raise ConnectorError('read_unavailable') from None
+
+    def identity(self):
+        return self._read_authenticated(self._until(), lambda binding, _token: binding)
+
+    def check_scopes(self, auto_write):
+        self._read_authenticated(self._until(), lambda _, token: _scopes(
+            token, PUBLISH_SCOPES if auto_write else RECALL_SCOPES))
+
+    def read(self, operation, args, *, site=None):
+        if operation not in _READS or (site is not None and site != self._site):
+            raise ConnectorError('read_unavailable')
+        deadline = self._until()
+        path, params = _read_route(operation, args)
+        if operation == 'GET_CURRENT_USER':
+            binding = self.identity()
+            return {'type': 'known', 'accountId': binding.account_id, '_links': {'base': binding.site}}
+
+        def read_bound(binding, token):
+            _scopes(token, SCOPES[operation])
+            return self._gateway('GET', path, cloud=binding.cloud_id, token=token, deadline=deadline, params=params)
+
+        data = self._read_authenticated(deadline, read_bound)
+        if operation == 'CQL_SEARCH':
+            return {'start': 0} | data  # Cursor-based first page; a contradictory start is still rejected.
+        return data
+
+    def write(self, expected, operation, args):
+        if operation not in _WRITES:
+            raise ConnectorError('unknown_service_account_write')
+        deadline = self._until()
+        if not self._mutations.acquire(timeout=max(0, deadline - monotonic())):
+            raise ConnectorError('publication_reconciliation_required')
+        try:
+            self._require_current()
+            method, path, body = _write_route(operation, args)
+            return self._mutate(operation, method, path, body, deadline, expected)
+        finally:
+            self._mutations.release()
+
+    def _require_current(self):
+        if self._hold:
+            raise ConnectionNeedsAttention(_NEEDS_ATTENTION)
+        if self._is_current is None or not self._is_current():
+            raise ConnectionNeedsAttention('auto_write_disabled_or_reconfigured')
+
+    def _guard(self, expected, deadline, *, retry=True):
+        try:
+            cloud = self._tenant(deadline)
+            token = self._session.token(deadline)
+            _scopes(token, PUBLISH_SCOPES)
+            binding = self._account_at(cloud, token, deadline)
+            if binding == expected and self._is_provisioned():
+                return cloud, token
+        except WireError as error:
+            if error.status == 401:
+                self._session.reject(token, deadline)
+                if retry:
+                    return self._guard(expected, deadline, retry=False)
+        except ConnectorError:
+            pass
+        self.pause(_NEEDS_ATTENTION)
+
+    def _mutate(self, operation, method, path, body, deadline, expected):
+        for _ in range(2):
+            cloud, token = self._guard(expected, deadline)
+
+            def dispatch(cloud=cloud, token=token):
+                self._require_current()
+                return self._gateway(method, path, deadline=deadline, body=body, cloud=cloud, token=token)
+
+            try:
+                response = self._session.use_if_current(token, deadline, dispatch)
+            except WireError as error:
+                self._mutation_error(operation, token, deadline, error.status)
+            if response is not None:
+                return response
+        return self.pause(_NEEDS_ATTENTION)
+
+    def _mutation_error(self, operation, token, deadline, status) -> NoReturn:
+        if status in (401, 403):
+            if status == 401:
+                self._session.reject(token, deadline)
+            self.pause(_NEEDS_ATTENTION)
+        if operation == 'ADD_CONTENT_LABEL' and status == 409:
+            raise LabelConflict('publication_label_conflict') from None
+        raise ConnectorError('publication_reconciliation_required') from None
+
+    def pause(self, reason) -> NoReturn:
+        self._hold = True
+        if self._is_current is not None and self._is_current() and self._suspend is not None:
+            self._suspend()
+        raise ConnectionNeedsAttention(reason) from None
+
+
+def client_budget(client, deadline):
+    return client.budget(deadline) if isinstance(client, ServiceConfluence) else nullcontext()

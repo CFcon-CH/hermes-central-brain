@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from central_brain.contracts import SearchResult, SearchState
@@ -19,6 +19,19 @@ def searching(*hits, state=None):
 
 
 class ObservationRuntimeTests(unittest.TestCase):
+    def test_unpersisted_hold_stops_other_workers_only_in_the_failed_generation(self):
+        from central_brain.observation_runtime import Journal
+        from central_brain.observation_writer import ObservationError
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            first, peer = Journal(Path(directory)), Journal(Path(directory))
+            with (patch.object(first, '_apply', side_effect=ObservationError('publication_journal_unavailable')),
+                  self.assertRaises(ObservationError)):
+                first.suspend('old')
+            self.assertTrue(peer.suspended('old'))
+            self.assertFalse(peer.suspended('new'))
+            first.suspend('old')
+            self.assertTrue(peer.suspended('old'))
+
     def run_observation(self, complete, publish, *, search=None, is_current=lambda: True, turn=TURN):
         from central_brain.observation_runtime import run_observation
         return run_observation(CFG, SCOPE, turn, complete, publish, search=search or searching(),
@@ -54,12 +67,11 @@ class ObservationRuntimeTests(unittest.TestCase):
     def test_replay_and_later_turn_reuse_the_same_verified_page(self):
         from central_brain.observation_runtime import run_observation
         from central_brain.publisher_v2 import Publisher
-        from central_brain.transport import Confluence
-        from test_publisher_v2 import PublisherV2Tests
+        from test_publisher_v2 import FakePublisherClient, PublisherV2Tests
         api = PublisherV2Tests()
         api.setUp()
         config = replace(api.config, writer=CFG.writer)
-        publisher = Publisher(config, api.scope, Confluence(api.dispatch, alias='example'), reserve=lambda *args: True)
+        publisher = Publisher(config, api.scope, FakePublisherClient(api.dispatch, alias='example'), reserve=lambda *args: True)
         for replay in (False, True):
             receipt = run_observation(config, api.scope, replace(TURN, scope=api.scope), model(FOUND),
                                       lambda: publisher, search=searching(), is_current=lambda: True, deadline=deadline())

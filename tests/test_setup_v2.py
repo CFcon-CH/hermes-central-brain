@@ -2,7 +2,7 @@ import unittest
 
 from central_brain import contracts, onboarding
 from central_brain.setup_v2 import Destination, check, discover_spaces, draft_config, listing
-from central_brain.transport import Binding, Confluence, ConnectionNeedsAttention
+from central_brain.transport import Binding, Confluence, ConnectionNeedsAttention, ServiceBinding
 from test_connector import reply, user, SITE
 
 
@@ -15,7 +15,16 @@ class SetupV2Tests(unittest.TestCase):
             self.calls.append(name.split('__')[-1])
             return next(responses)
 
-        return check(Confluence(dispatch, alias='example'), {
+        client = Confluence(dispatch, alias='example')
+        if changes.get('auto_write'):
+            original = client.identity
+
+            def identity():
+                bound = original()
+                return ServiceBinding('codex', bound.account_id, bound.site, 'fixture-cloud')
+
+            client.identity = identity
+        return check(client, {
             'space_id': '1', 'space_key': 'KB', 'recall': False, 'auto_write': False, **changes,
         })
 
@@ -24,10 +33,10 @@ class SetupV2Tests(unittest.TestCase):
                       'name': 'Knowledge', '_links': {'base': SITE}}
         self.search = {'results': [], 'size': 0, 'limit': 1, 'start': 0, 'totalSize': 0, '_links': {'base': SITE}}
 
-    def test_checked_empty_space_produces_v2_without_a_model_or_mutation(self):
+    def test_checked_empty_space_produces_v3_without_a_model_or_mutation(self):
         config = self.check([user(), reply(self.space), reply(self.search)])
         self.assertEqual(config.target.binding, Binding('example', 'account-1', SITE))
-        self.assertEqual(config.to_dict()['schema_version'], 2)
+        self.assertEqual(config.to_dict()['schema_version'], 3)
         self.assertEqual(contracts.ConfigV2.from_dict(config.to_dict()), config)
         self.assertEqual(self.calls, ['GET_CURRENT_USER', 'GET_SPACE_BY_ID', 'CQL_SEARCH'])
 
@@ -43,7 +52,7 @@ class SetupV2Tests(unittest.TestCase):
 
     def test_invalid_node_ancestry_aborts_read_only_check(self):
         page = {'id': '11', 'spaceId': '1', 'status': 'current', 'title': 'General', 'parentId': '12',
-                '_links': {'base': SITE}}
+                'authorId': 'fixture', 'version': {'authorId': 'fixture'}, '_links': {'base': SITE}}
         invalid = page | {'id': '12', 'title': 'Operations'}
         with self.assertRaises(onboarding.SetupError):
             self.check([user(), reply(self.space), reply(self.search), reply(page), reply(invalid)],
@@ -52,7 +61,8 @@ class SetupV2Tests(unittest.TestCase):
         self.assertEqual(self.calls[-2:], ['GET_PAGE_BY_ID', 'GET_PAGE_BY_ID'])
 
     def test_valid_mapping_reports_success_without_mutations(self):
-        page = {'id': '11', 'spaceId': '1', 'status': 'current', 'title': 'Operations', '_links': {'base': SITE}}
+        page = {'id': '11', 'spaceId': '1', 'status': 'current', 'title': 'Operations', 'authorId': 'fixture',
+                'version': {'authorId': 'fixture'}, '_links': {'base': SITE}}
         result = self.check([user(), reply(self.space), reply(self.search), reply(page)],
                             auto_write=True, ranker={'provider': 'rank', 'model': 'one'},
                             writer={'provider': 'write', 'model': 'two'}, nodes={'Operations': '11'})
@@ -61,7 +71,7 @@ class SetupV2Tests(unittest.TestCase):
 
     def test_invalid_draft_fields(self):
         base = {'space_id': '1', 'space_key': 'KB', 'recall': False, 'auto_write': False}
-        binding = Binding('example', 'account-1', SITE)
+        binding = ServiceBinding('codex', 'account-1', SITE, 'fixture-cloud')
         for changes, code in (
             ({'extra': True}, 'Invalid|invalid'),
             ({'space_key': '  '}, 'Invalid Confluence text field'),

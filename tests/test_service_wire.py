@@ -1,0 +1,305 @@
+"""Offline OAuth wire and guard fault injection; no network targets are used."""
+from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
+from io import BytesIO
+from time import monotonic
+from unittest import TestCase
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+
+from central_brain.service_account import Credentials, Session, TOKEN_ENDPOINT, WireError, https_request
+from central_brain.service_transport import PUBLISH_SCOPES, ServiceConfluence
+from central_brain.setup_v2 import discover_spaces
+from central_brain.transport import ConnectionNeedsAttention, ConnectorError, LabelConflict, ServiceBinding
+
+SITE = 'https://fixture.atlassian.net'
+ACCOUNT = 'fixture-account'
+CLOUD = 'fixture-cloud'
+LABEL = {'id': '9', 'labels': [{'prefix': 'global', 'name': 'fixture'}]}
+
+
+class Response(BytesIO):
+    def __init__(self, data, links=()):
+        super().__init__(data)
+        self.headers = Message()
+        for link in links:
+            self.headers['Link'] = link
+
+
+class WireTests(TestCase):
+    def test_https_bounds_response_and_closes_errors(self):
+        expect = {'_next_header': '/wiki/api/v2/spaces?cursor=next'}
+        valid = '<' + expect['_next_header'] + '>; rel="next"'
+        cases = [(Response(b'{}', [valid]), expect), (Response(b'[]'), []),
+                 (Response(b'null'), None), (Response(b'[', [valid]), None),
+                 (Response(b'[]', [valid]), None), (Response(b'{}', [valid, valid]), None),
+                 (Response(b' ' * 2_000_001), None), (OSError('private'), None),
+                 (HTTPError(TOKEN_ENDPOINT, 302, 'private', None, BytesIO()), None)]
+        for result, expected in cases:
+            transport = Mock()
+            if isinstance(result, Exception):
+                transport.open.side_effect = result
+            else:
+                transport.open.return_value = result
+            send = lambda: https_request('GET', TOKEN_ENDPOINT, headers={}, body=None, deadline=monotonic() + 1)
+            with patch('central_brain.service_account.build_opener', return_value=transport) as build:
+                if expected is None:
+                    with self.assertRaisesRegex(WireError, '^http_unavailable$') as error:
+                        send()
+                    self.assertEqual(error.exception.status, 302 if isinstance(result, HTTPError) else 0)
+                else:
+                    self.assertEqual(send(), expected)
+                proxy, redirect = build.call_args.args
+                self.assertEqual(proxy.proxies, {})
+                self.assertIsNone(redirect.redirect_request(None, None, 302, '', {}, SITE))
+        with self.assertRaises(WireError):
+            https_request('GET', TOKEN_ENDPOINT, headers={}, body=None, deadline=0)
+        with self.assertRaises(WireError):
+            https_request('GET', 'http://fixture.invalid', headers={}, body=None, deadline=monotonic() + 1)
+        for data in (b'{}', b''):
+            with (patch('central_brain.service_account.build_opener') as opener,
+                  patch('central_brain.service_account.monotonic', side_effect=(0, 2)), self.assertRaises(WireError)):
+                opener.return_value.open.return_value = Response(data)
+                https_request('GET', TOKEN_ENDPOINT, headers={}, body=None, deadline=1)
+
+
+class OAuthFixture:
+    def __init__(self):
+        self.site, self.cloud, self.account = SITE, CLOUD, ACCOUNT
+        self.binding = ServiceBinding('codex', ACCOUNT, SITE, CLOUD)
+        self.stamp, self.clock, self.grants = 0, 0, 0
+        self.scope = ' '.join(PUBLISH_SCOPES)
+        self.expiry = 60
+        self.calls = []
+        self.response = self.replace = self.last = None
+        self.failure = {}
+        self.current = self.provisioned = True
+        self.holds = []
+        self.session = Session(lambda: Credentials('fixture', 'fixture'), lambda: self.stamp, self.request,
+                               clock=lambda: self.clock)
+        self.client = ServiceConfluence('codex', ACCOUNT, SITE, self.session, cloud=CLOUD, request=self.request,
+                                       is_current=lambda: self.current, is_provisioned=lambda: self.provisioned,
+                                       suspend=lambda: self.holds.append(True))
+
+    def request(self, method, url, *, headers, body, deadline):
+        self.calls.append((method, url, headers.get('Authorization')))
+        if self.failure.get(url):
+            raise WireError(self.failure[url].pop(0))
+        if url == TOKEN_ENDPOINT:
+            self.grants += 1
+            return {'access_token': f'fixture-{self.grants}', 'expires_in': self.expiry,
+                    'token_type': 'Bearer', 'scope': self.scope}
+        if url.endswith('/_edge/tenant_info'):
+            return {'cloudId': self.cloud, 'site': self.site}
+        if url.endswith('/user/current'):
+            if self.replace is not None:
+                self.replace()
+            return {'type': 'known', 'accountId': self.account}
+        self.last = url
+        return self.response if self.response is not None else {}
+
+    def guard_url(self):
+        return 'https://api.atlassian.com/ex/confluence/' + CLOUD + '/wiki/rest/api/user/current'
+
+    def mutate(self):
+        return self.client.write(self.binding, 'ADD_CONTENT_LABEL', LABEL)
+
+
+class TransportTests(TestCase):
+    def test_one_token_refresh_per_overlapping_request_and_rotation(self):
+        fixture = OAuthFixture()
+        with ThreadPoolExecutor(8) as pool:
+            self.assertEqual(len(set(pool.map(fixture.session.token, [10] * 20))), 1)
+        self.assertEqual(fixture.grants, 1)
+        first = fixture.session.token(10)
+        fixture.stamp += 1
+        self.assertIsNot(first, fixture.session.token(10))
+        fixture.session.reject(first, 10)
+        self.assertEqual(fixture.grants, 2)
+
+    def test_token_validation_and_expiry_fail_closed(self):
+        for data in ([], {}, {'access_token': 'unsafe token', 'token_type': 'bearer'},
+                     {'access_token': 'fixture', 'token_type': 'other'}):
+            session = Session(lambda: Credentials('fixture', 'fixture'), lambda: 0, Mock(return_value=data))
+            with self.assertRaisesRegex(ConnectionNeedsAttention, '^token_unavailable$'):
+                session.token(monotonic() + 1)
+        for ttl in (None, float('inf'), float('nan'), 0, True):
+            fixture = OAuthFixture()
+            fixture.expiry, fixture.scope = ttl, None
+            self.assertFalse(fixture.session.token(10).scopes)
+            fixture.session.token(10)
+            self.assertEqual(fixture.grants, 2)
+        for status in (400, 500):
+            fixture = OAuthFixture()
+            fixture.failure[TOKEN_ENDPOINT] = [status]
+            with self.assertRaisesRegex(ConnectionNeedsAttention, '^token_unavailable$'):
+                fixture.session.token(10)
+        session = Session(lambda: Credentials('fixture', 'fixture'), Mock(side_effect=[0, 1]), OAuthFixture().request)
+        with self.assertRaisesRegex(ConnectionNeedsAttention, '^credentials_invalid$'):
+            session.token(monotonic() + 1)
+        fixture = OAuthFixture()
+        with self.assertRaisesRegex(ConnectionNeedsAttention, '^token_unavailable$'):
+            fixture.session.token(0)
+        fixture.session._lock.acquire()
+        try:
+            with self.assertRaisesRegex(ConnectionNeedsAttention, '^token_unavailable$'):
+                fixture.session.token(0)
+        finally:
+            fixture.session._lock.release()
+
+    def test_read_retry_rechecks_tenant_and_current_account_once(self):
+        for statuses, reason in (([401], None), ([401, 401], 'connection_needs_attention'),
+                                 ([403], 'connection_needs_attention'), ([500], 'read_unavailable')):
+            with self.subTest(statuses=statuses):
+                fixture = OAuthFixture()
+                fixture.failure[fixture.guard_url()] = statuses[:]
+                if reason is None:
+                    self.assertEqual(fixture.client.identity(), fixture.binding)
+                    self.assertEqual(fixture.grants, 2)
+                else:
+                    with self.assertRaisesRegex(ConnectorError, f'^{reason}$'):
+                        fixture.client.identity()
+
+    def test_mutation_restarts_guard_on_token_replacement(self):
+        fixture = OAuthFixture()
+        def rotate():
+            fixture.stamp += 1
+            fixture.replace = None
+        fixture.replace = rotate
+        fixture.response = []
+        self.assertEqual(fixture.mutate(), {'results': []})
+        identities = [auth for _, url, auth in fixture.calls if url.endswith('/user/current')]
+        self.assertEqual(identities, ['Bearer fixture-1', 'Bearer fixture-2'])
+        self.assertEqual(fixture.calls[-1][2], identities[-1])
+        fixture.replace = lambda: setattr(fixture, 'stamp', fixture.stamp + 1)
+        before = sum(method == 'POST' and url != TOKEN_ENDPOINT for method, url, _ in fixture.calls)
+        with self.assertRaisesRegex(ConnectionNeedsAttention, '^connection_needs_attention$'):
+            fixture.mutate()
+        self.assertEqual(sum(method == 'POST' and url != TOKEN_ENDPOINT for method, url, _ in fixture.calls), before)
+        self.assertEqual(fixture.holds, [True])
+
+    def test_each_label_guard_pins_both_tenant_and_account_and_latches(self):
+        for field in ('cloud', 'account', 'site'):
+            fixture = OAuthFixture()
+            fixture.mutate()
+            setattr(fixture, field, 'drift')
+            with self.assertRaisesRegex(ConnectionNeedsAttention, 'connection_needs_attention'):
+                fixture.mutate()
+            snapshot = list(fixture.calls)
+            with self.assertRaisesRegex(ConnectionNeedsAttention, 'connection_needs_attention'):
+                fixture.mutate()
+            self.assertEqual(fixture.calls, snapshot)
+            self.assertEqual(fixture.holds, [True])
+
+    def test_guard_restarts_after_one_rejected_current_user_read(self):
+        for statuses in ([401], [401, 401], [403]):
+            fixture = OAuthFixture()
+            fixture.failure[fixture.guard_url()] = list(statuses)
+            if len(statuses) == 1 and statuses[0] == 401:
+                fixture.mutate()
+                self.assertEqual(fixture.grants, 2)
+            else:
+                with self.assertRaisesRegex(ConnectionNeedsAttention, '^connection_needs_attention$'):
+                    fixture.mutate()
+                self.assertIsNone(fixture.last)
+        fixture = OAuthFixture()
+        fixture.provisioned = False
+        with self.assertRaises(ConnectionNeedsAttention):
+            fixture.mutate()
+        self.assertIsNone(fixture.last)
+        fixture = OAuthFixture()
+        fixture.failure[SITE + '/_edge/tenant_info'] = [503]
+        with self.assertRaisesRegex(ConnectionNeedsAttention, '^connection_needs_attention$'):
+            fixture.client.identity()
+
+    def test_reconfiguration_after_probe_prevents_dispatch_without_old_hold(self):
+        fixture = OAuthFixture()
+        fixture.replace = lambda: setattr(fixture, 'current', False)
+        with self.assertRaisesRegex(ConnectionNeedsAttention, '^auto_write_disabled_or_reconfigured$'):
+            fixture.mutate()
+        self.assertFalse(fixture.holds)
+        self.assertIsNone(fixture.last)
+        with self.assertRaisesRegex(ConnectionNeedsAttention, '^publication_author_unverified$'):
+            fixture.client.pause('publication_author_unverified')
+        self.assertFalse(fixture.holds)
+
+    def test_no_mutation_replay_for_auth_failures_conflict_or_uncertainty(self):
+        for status, error, reason in ((401, ConnectionNeedsAttention, 'connection_needs_attention'),
+                                      (403, ConnectionNeedsAttention, 'connection_needs_attention'),
+                                      (409, LabelConflict, 'publication_label_conflict'),
+                                      (500, ConnectorError, 'publication_reconciliation_required')):
+            fixture = OAuthFixture()
+            fixture.mutate()
+            fixture.failure[fixture.last] = [status]
+            count = len(fixture.calls)
+            with self.assertRaisesRegex(error, reason):
+                fixture.mutate()
+            self.assertEqual([url for method, url, _ in fixture.calls[count:] if method == 'POST'], [fixture.last])
+            self.assertEqual(bool(fixture.holds), status in (401, 403))
+
+    def test_refuses_requests_outside_allowlist_or_after_provisioning_change(self):
+        fixture = OAuthFixture()
+        for operation, args, site in (('UPDATE_PAGE', {}, None), ('CQL_SEARCH', {'start': 3}, None),
+                                      ('GET_SPACES', {}, 'https://other.atlassian.net')):
+            with self.assertRaisesRegex(ConnectorError, 'read_unavailable'):
+                fixture.client.read(operation, args, site=site)
+        with self.assertRaisesRegex(ConnectorError, 'unknown_service_account_write'):
+            fixture.client.write(fixture.binding, 'GET_SPACES', {})
+        self.assertFalse(fixture.calls)
+        fixture.provisioned = False
+        with self.assertRaisesRegex(ConnectionNeedsAttention, 'service_account_unprovisioned'):
+            fixture.client.identity()
+        fixture.provisioned = True
+        fixture.replace = lambda: setattr(fixture, 'provisioned', False)
+        with self.assertRaisesRegex(ConnectionNeedsAttention, 'connection_binding_mismatch'):
+            fixture.client.identity()
+        fixture.client._mutations.acquire()
+        try:
+            with fixture.client.budget(0), self.assertRaisesRegex(ConnectorError, 'publication_reconciliation_required'):
+                fixture.mutate()
+        finally:
+            fixture.client._mutations.release()
+
+    def test_check_scope_names_come_only_from_the_allowlist(self):
+        fixture = OAuthFixture()
+        fixture.scope = 'read:content-details:confluence read:space:confluence read:page:confluence private'
+        fixture.client.check_scopes(False)
+        with self.assertRaisesRegex(ConnectionNeedsAttention, '^service_account_scope_missing:write:page:confluence$'):
+            fixture.client.check_scopes(True)
+        self.assertEqual(fixture.client.read('GET_CURRENT_USER', {})['accountId'], ACCOUNT)
+        fixture.scope = 'private'
+        fixture.stamp += 1
+        with self.assertRaisesRegex(ConnectionNeedsAttention, '^service_account_scope_missing:read:content-details:confluence$'):
+            fixture.client.identity()
+
+    def test_rebuilds_pagination_at_bound_gateway(self):
+        fixture = OAuthFixture()
+        row = {'id': '7', 'key': 'FIXTURE', 'status': 'current', 'name': 'Fixture'}
+        continuation = '/wiki/api/v2/spaces?cursor=a%2Bb&status=archived'
+        base = 'https://api.atlassian.com/ex/confluence/' + CLOUD
+        fixture.response = {'results': [row], '_links': {'base': base + '/wiki', 'next': base + continuation},
+                            '_next_header': SITE + continuation}
+        original = fixture.client._request
+        def wire(method, url, **kwargs):
+            if 'cursor=' in url:
+                self.assertIn('status=current', url)
+                self.assertIn('cursor=a%2Bb', url)
+                fixture.response = {'results': []}
+            return original(method, url, **kwargs)
+        fixture.client._request = wire
+        self.assertEqual(discover_spaces(fixture.client, fixture.binding), [{'id': '7', 'key': 'FIXTURE', 'name': 'Fixture'}])
+        path = '/wiki/api/v2/spaces'
+        for link in (False, path + '?cursor=', path + '?cursor=a&cursor=b', path + '#fragment',
+                     'https://untrusted.invalid' + continuation, base + '/other' + continuation,
+                     'https://api.atlassian.com' + continuation, SITE + '/api/v2/spaces?cursor=next', path + '?unknown=x'):
+            fixture.response = {'_links': {'next': link}}
+            with self.assertRaisesRegex(ConnectorError, '^read_unavailable$'):
+                fixture.client.read('GET_SPACES', {})
+        for response, reason in (([], 'read_unavailable'), ({'_links': []}, 'read_unavailable'),
+                                 ({'_links': {'next': continuation}, '_next_header': path + '?cursor=other'}, 'read_unavailable'),
+                                 ({'_links': {'base': False}}, 'connection_binding_mismatch'),
+                                 ({'_links': {'base': 'https://other.atlassian.net'}}, 'connection_binding_mismatch'),
+                                 ({'cloudId': 'drift'}, 'connection_binding_mismatch')):
+            fixture.response = response
+            with self.assertRaisesRegex(ConnectorError, reason):
+                fixture.client.read('GET_SPACES', {})

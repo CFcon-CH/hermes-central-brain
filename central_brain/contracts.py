@@ -9,9 +9,9 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from .onboarding import SetupError, node_map, numeric_id
-from .transport import Binding, ConnectorError
+from .transport import Binding, ConnectorError, ServiceBinding
 
-CONFIG_VERSION = 2
+CONFIG_VERSION = 3
 ADAPTER_VERSION = 1
 RECALL_TIMEOUT_SECONDS = 7  # Stock Hermes allows 8 seconds for external prefetch.
 # Kherep evidence axis: every value is readable; an observation run writes only confirmed or assumed.
@@ -44,7 +44,7 @@ class FeatureFlags:
 
 @dataclass(frozen=True)
 class ConnectorTarget:
-    binding: Binding
+    binding: Binding | ServiceBinding
     space_id: str
     space_key: str
     nodes: dict[str, str]
@@ -67,6 +67,11 @@ class ConfigV2:
     ranker: ModelTarget | None = None
     writer: ModelTarget | None = None
     recall_timeout_seconds: int = RECALL_TIMEOUT_SECONDS
+    schema_version: int = CONFIG_VERSION
+
+    @property
+    def write_enabled(self):
+        return isinstance(self.target.binding, ServiceBinding) and self.features.auto_write
 
     def __post_init__(self):
         if type(self.recall_timeout_seconds) is not int or not 1 <= self.recall_timeout_seconds <= RECALL_TIMEOUT_SECONDS:
@@ -78,29 +83,49 @@ class ConfigV2:
 
     def to_dict(self):
         data = asdict(self)
-        return {'schema_version': CONFIG_VERSION, **{key: value for key, value in data.items() if value is not None}}
+        if self.schema_version == CONFIG_VERSION:
+            data['target']['binding']['transport'] = self.target.binding.transport
+        return {key: value for key, value in data.items() if value is not None}
 
     @classmethod
     def from_dict(cls, data):
         try:
-            if type(data['schema_version']) is not int or data['schema_version'] != CONFIG_VERSION:
+            version = data['schema_version']
+            if type(version) is not int or version not in (2, CONFIG_VERSION):
                 raise SetupError('Run Central Brain setup to replace legacy settings')
             if set(data) - {'schema_version', 'target', 'features', 'ranker', 'writer', 'recall_timeout_seconds'}:
                 raise SetupError('Invalid Central Brain configuration fields')
             target = dict(data['target'])
-            binding = Binding(**({'alias': None} | target.pop('binding')))
+            binding = _binding(version, target.pop('binding'))
             target.setdefault('nodes', {})
             flags = data['features']
             if flags.keys() != {'recall', 'auto_write'}:
                 raise SetupError('Both Central Brain feature flags must be specified')
             ranker = data.get('ranker')
             writer = data.get('writer')
+            if version == CONFIG_VERSION and isinstance(binding, Binding) and flags['auto_write'] is True:
+                raise SetupError('service_account_required')
             return cls(ConnectorTarget(binding=binding, **target), FeatureFlags(**flags),
                        None if ranker is None else ModelTarget(**ranker),
                        None if writer is None else ModelTarget(**writer),
-                       recall_timeout_seconds=data.get('recall_timeout_seconds', RECALL_TIMEOUT_SECONDS))
+                       recall_timeout_seconds=data.get('recall_timeout_seconds', RECALL_TIMEOUT_SECONDS),
+                       schema_version=version)
         except (TypeError, KeyError, AttributeError, ConnectorError):
-            raise SetupError('Invalid Central Brain v2 configuration; run setup') from None
+            raise SetupError('Invalid Central Brain configuration; run setup') from None
+
+
+def _binding(version, raw):
+    if version == 2:
+        return Binding(**({'alias': None} | raw))
+    if not isinstance(raw, dict):
+        raise SetupError('Invalid connection transport')
+    value = raw.copy()
+    tag = value.pop('transport')
+    if tag == Binding.transport:
+        return Binding(**({'alias': None} | value))
+    if tag == ServiceBinding.transport:
+        return ServiceBinding(**value)
+    raise SetupError('Invalid connection transport')
 
 
 @dataclass(frozen=True)

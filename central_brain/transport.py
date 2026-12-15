@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import Protocol
+from typing import ClassVar, Protocol
 from uuid import uuid4
 
 ALIAS_REQUIRED = 'ALIAS_REQUIRED'
@@ -12,6 +12,9 @@ _SITE = re.compile(r'https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.atlassian\.ne
 _READS = frozenset({'GET_CURRENT_USER', 'GET_SPACES', 'GET_SPACE_BY_ID', 'CQL_SEARCH',
                     'GET_PAGE_BY_ID', 'GET_LABELS_FOR_PAGE'})
 _WRITES = frozenset({'CREATE_PAGE', 'UPDATE_PAGE', 'ADD_CONTENT_LABEL'})
+IDENTITIES = ('codex', 'claude', 'localai')
+_ACCOUNT = re.compile(r'[a-zA-Z0-9:_-]{1,256}')
+_CLOUD = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}')
 
 
 class ConnectorError(ValueError):
@@ -46,8 +49,24 @@ def response_site(data: dict) -> str:
     return base
 
 
+def validate_account(account):
+    if not isinstance(account, str) or not _ACCOUNT.fullmatch(account):
+        raise ConnectionNeedsAttention('connection_identity_unverified')
+
+
+def validate_site(site):
+    if not isinstance(site, str) or not _SITE.fullmatch(site):
+        raise ConnectionNeedsAttention('connection_site_unverified')
+
+
+def validate_cloud(cloud):
+    if not isinstance(cloud, str) or not _CLOUD.fullmatch(cloud):
+        raise ConnectionNeedsAttention('connection_binding_mismatch')
+
+
 @dataclass(frozen=True)
 class Binding:
+    transport: ClassVar[str] = 'connector'
     alias: str | None
     account_id: str
     site: str
@@ -56,21 +75,34 @@ class Binding:
         if self.alias is not None and (not isinstance(self.alias, str) or
                                        not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}', self.alias)):
             raise ConnectionNeedsAttention('invalid_connection_alias')
-        if not isinstance(self.account_id, str) or not re.fullmatch(r'[a-zA-Z0-9:_-]{1,256}', self.account_id):
-            raise ConnectionNeedsAttention('connection_identity_unverified')
-        if not isinstance(self.site, str) or not _SITE.fullmatch(self.site):
-            raise ConnectionNeedsAttention('connection_site_unverified')
+        validate_account(self.account_id)
+        validate_site(self.site)
+
+
+@dataclass(frozen=True)
+class ServiceBinding:
+    transport: ClassVar[str] = 'service_account'
+    identity: str
+    account_id: str
+    site: str
+    cloud_id: str
+
+    def __post_init__(self):
+        if self.identity not in IDENTITIES:
+            raise ConnectionNeedsAttention('service_account_unprovisioned')
+        validate_account(self.account_id)
+        validate_site(self.site)
+        validate_cloud(self.cloud_id)
 
 
 class Confluence:
-    def __init__(self, dispatch: Dispatch = hermes_dispatch, *, alias=None, suspend=None, is_current=None):
+    def __init__(self, dispatch: Dispatch = hermes_dispatch, *, alias=None):
         self.dispatch = dispatch
         self.alias = alias
-        self.suspend = suspend
-        self.is_current = is_current
-        self.suspended = False
 
     def _call(self, operation: str, args: dict) -> dict:
+        if operation not in _READS:
+            raise ConnectorError('unknown_connector_read')
         if 'connector_alias' in args:
             raise ConnectorError('connector_alias_override')
         params = args if self.alias is None else args | {'connector_alias': self.alias}
@@ -83,13 +115,9 @@ class Confluence:
                 code = wire['error'].get('code') if isinstance(wire['error'], dict) else None
                 if code in (ALIAS_REQUIRED, 'ALIAS_UNKNOWN', 'CONNECTION_REQUIRED', 'CONNECTION_EXPIRED'):
                     raise ConnectionNeedsAttention(ALIAS_REQUIRED if code == ALIAS_REQUIRED else 'connection_needs_attention')
-                if operation == 'ADD_CONTENT_LABEL' and code in ('CONFLICT', 'LABEL_ALREADY_EXISTS'):
-                    raise LabelConflict('publication_label_conflict')
                 raise ConnectorError('connector_call_failed')
             response = wire['response']
             if response['successful'] is not True:
-                if operation == 'ADD_CONTENT_LABEL' and response.get('statusCode') == 409:
-                    raise LabelConflict('publication_label_conflict')
                 raise ConnectorError('connector_call_failed')
             if self.alias is not None and wire.get('account') != self.alias:
                 raise ConnectionNeedsAttention('connection_alias_mismatch')
@@ -103,8 +131,6 @@ class Confluence:
             raise ConnectorError('connector_response_unavailable') from None
 
     def read(self, operation: str, args: dict, *, site: str | None = None) -> dict:
-        if operation not in _READS:
-            raise ConnectorError('unknown_connector_read')
         data = self._call(operation, args)
         if site is not None and response_site(data) != site:
             raise ConnectionNeedsAttention('connection_site_mismatch')
@@ -117,27 +143,5 @@ class Confluence:
             raise ConnectionNeedsAttention('connection_identity_unverified')
         return Binding(self.alias, account, response_site(data))
 
-    def write(self, expected: Binding, operation: str, args: dict) -> dict:
-        if operation not in _WRITES:
-            raise ConnectorError('unknown_connector_write')
-        if self.suspended:
-            raise ConnectionNeedsAttention('connection_needs_attention')
-        try:
-            if self.identity() != expected:
-                raise ConnectionNeedsAttention('connection_binding_mismatch')
-        except ConnectorError:
-            self._hold()
-            raise ConnectionNeedsAttention('connection_needs_attention') from None
-        if self.is_current is not None and not self.is_current():
-            raise ConnectorError('auto_write_disabled_or_reconfigured')
-        # Selector resolution is not atomic with the identity probe; documented in the setup spec.
-        try:
-            return self._call(operation, args)
-        except ConnectionNeedsAttention:
-            self._hold()
-            raise
-
-    def _hold(self):
-        self.suspended = True
-        if self.suspend is not None:
-            self.suspend()
+    def write(self, _expected, _operation, _args):
+        raise ConnectionNeedsAttention('service_account_required')

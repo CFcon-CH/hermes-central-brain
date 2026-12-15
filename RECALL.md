@@ -2,6 +2,8 @@
 
 Enable **Auto-Recall** in Desktop setup or `hermes memory setup central-brain` if you want current-turn source links from the selected Confluence space. Auto-Write does not have to be enabled. Specify a Hermes ranker provider/model and authorize it through the [Hermes LLM gate](OBSERVATION-WRITER.md#Admission-and-model-routes). Apply, restart any gateway, and start a new session.
 
+Recall reads through the one checked transport for the profile: the selected OAuth service account or an explicitly retained legacy Hermes connector. It never switches credentials after an authorization, tenant or pagination failure. A publication hold does not by itself block independently verified recall.
+
 ## Triggers and privacy
 
 Use `Work brief: Investigate gateway migration`, or ask a relevant technical question such as `Implement the migration for the gateway cache`. For a work brief, only the text after the prefix is considered for search. Without a prefix, the plugin looks for a knowledge signal or a technical action and topic. Small talk, bot turns and subagent turns do not trigger recall. The plugin never reads past turns or tools to build the query; it takes at most 320 normalized characters from the current input.
@@ -14,7 +16,7 @@ Only verified page IDs, a canonical page URL, shortened titles and evidence stat
 
 Stock Hermes 1.0.4 waits up to 8 seconds for external memory prefetch. Central Brain allows at most 7 seconds from provider prefetch entry, including profile validation, adapter setup, lookup, ranking and rendering. `memory.central-brain.recall_timeout_seconds` accepts integers from 1 through 7 and defaults to 7. Older saved v2 values from 8 through 15 are read as 7 without rewriting the profile. The plugin does not change the host limit.
 
-Recall spends at most 6.25 seconds on candidate retrieval, and less if the overall budget is shorter. Each connector call is limited to 4 seconds or the remaining candidate budget, whichever is shorter. Recall makes at most ten calls: one space read, one CQL query, and up to four current page reads and four label reads. A page is omitted if its required reads time out or its labels need another request. Any retained hits still have a verified current body and complete labels.
+Recall spends at most 6.25 seconds on candidate retrieval, and less if the overall budget is shorter. Each logical read is limited to 4 seconds or the remaining candidate budget, whichever is shorter. Recall requests at most ten content operations: one space read, one CQL query, and up to four current page reads and four label reads. OAuth tenant resolution, identity checks and grants share that budget. A page is omitted if its required reads time out or its labels need another request. Any retained hits still have a verified current body and complete labels.
 
 The model gets one ranking attempt only if at least 1.5 seconds remain before the ranking cutoff, which leaves 250 ms for rendering and return. If the model cannot return a valid answer by that cutoff or is skipped, recall keeps only verified candidates with at least one query word in the title. It orders them by the number of distinct matching words, breaking ties in CQL order. A valid model response selecting nothing is not replaced. A profile scope rejection returns no hits, even when ranking is skipped. Running host calls cannot be forcibly cancelled: their late replies are ignored and in-flight work is capped.
 

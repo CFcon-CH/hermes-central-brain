@@ -8,6 +8,7 @@ from .contracts import PublicationReceipt, Scope
 
 from .observation_writer import ObservationError, observation_labels, observation_title, remaining, valid_finding
 from .onboarding import SetupError, cql_string, numeric_id, obj
+from .service_transport import ServiceConfluence, client_budget
 from .setup_v2 import Destination
 from .transport import ConnectionNeedsAttention, ConnectorError, LabelConflict
 
@@ -113,7 +114,8 @@ class Publisher:
     def publish(self, scope, finding, *, idempotency_key, deadline):
         publication = self.prepare(scope, finding, idempotency_key, deadline)
         try:
-            return publication.run()
+            with client_budget(self.client, deadline):
+                return publication.run()
         except (ObservationError, ConnectionNeedsAttention):
             raise
         except (ConnectorError, SetupError, TypeError, KeyError, RecursionError):
@@ -129,6 +131,17 @@ class Publisher:
             raise ObservationError('invalid_replacement_target')
         return _Publication(self, finding, idempotency_key, deadline)
 
+    def verify_author(self, page, number, *, created=False):
+        if not isinstance(self.client, ServiceConfluence):
+            return
+        try:
+            author = page.get('authorId') if created else obj(page.get('version')).get('authorId')
+            if author == self.config.target.binding.account_id and page_version(page) == number:
+                return
+        except ValueError:
+            pass
+        self.client.pause('publication_author_unverified')
+
 
 class _Publication:
     def __init__(self, owner, finding, key, deadline):
@@ -141,6 +154,7 @@ class _Publication:
         self.state = OUTDATED if finding.outdated else 'reconfirmed' if finding.reconfirmed else finding.evidence
         self.observed_state_number = 0
         self.reconfirmation_version: int | None = None
+        self.submitted_version: int | None = None
 
     def write(self, operation, **args):
         remaining(self.deadline)
@@ -173,6 +187,7 @@ class _Publication:
         if sequence is not None:
             lines = (*lines[:6], withdrawal_marker(sequence, page_version(expected) + 1), *lines[6:])
         duplicate = False
+        created = page_id is None
         if page_id is None:
             if not self.owner.reserve(self.key, self.deadline):
                 raise ObservationError('publication_reconciliation_required')
@@ -180,7 +195,7 @@ class _Publication:
                                             parentId=self.parent, body={'storage': storage(lines)}).get('id'))
         else:
             duplicate, lines = self._update(destination, page_id, lines, expected=expected, sequence=sequence)
-        page = destination.page(page_id)
+        page = self._publication_page(destination, page_id, created)
         if numeric_id(page.get('parentId')) != self.parent or page.get('title') != self.title:
             raise ObservationError('publication_readback_mismatch')
         if (managed_content(page) != lines
@@ -231,15 +246,27 @@ class _Publication:
             marker = f'{RECONFIRMATION}{number} for event {self.key} at version {self.reconfirmation_version}'
             lines = (*lines[:6], marker, *lines[6:])
         try:
+            self.submitted_version = version + 1
             self.write('UPDATE_PAGE', id=page_id, title=self.title, spaceId=self.target.space_id,
                        body=storage(lines), version={'number': version + 1})
         except ConnectionNeedsAttention:
             raise
         except ConnectorError:
             # Re-read without retrying the write. Never overwrite a concurrent different update.
-            if managed_content(destination.page(page_id)) != lines:
+            if managed_content(self._publication_page(destination, page_id, False)) != lines:
                 raise ObservationError('update_reconciliation_required') from None
         return False, lines
+
+    def _publication_page(self, destination, page_id, created):
+        client = self.owner.client
+        if not isinstance(client, ServiceConfluence) or not (created or self.submitted_version is not None):
+            return destination.page(page_id)
+        try:
+            page = destination.page(page_id)
+        except (ValueError, TimeoutError):
+            return client.pause('publication_author_unverified')
+        self.owner.verify_author(page, 1 if created else self.submitted_version, created=created)
+        return page
 
     def _event_binding(self, content, source):
         if content[2] != 'Evidence state: reconfirmed':

@@ -11,12 +11,13 @@ TARGET = ConnectorTarget(Binding(None, 'fixture-account', 'https://sample.atlass
 
 
 class Contracts(unittest.TestCase):
-    def test_v2_round_trip_and_independent_models(self):
+    def test_v2_round_trip_and_independent_models_without_effective_writes(self):
         config = ConfigV2(replace(TARGET, nodes={'Operations': '17'}), FeatureFlags(False, True),
-                          ModelTarget('rank', 'one'), ModelTarget('write', 'two'))
+                          ModelTarget('rank', 'one'), ModelTarget('write', 'two'), schema_version=2)
         self.assertEqual(ConfigV2.from_dict(config.to_dict()), config)
         self.assertFalse(config.features.recall)
         self.assertTrue(config.features.auto_write)
+        self.assertFalse(config.write_enabled)
 
     def test_truthy_text_and_unknown_version_fail_closed(self):
         data = ConfigV2(TARGET, FeatureFlags()).to_dict()
@@ -24,7 +25,16 @@ class Contracts(unittest.TestCase):
         with self.assertRaisesRegex(SetupError, 'boolean'):
             ConfigV2.from_dict(data)
         with self.assertRaises(SetupError):
-            ConfigV2.from_dict(data | {'schema_version': 3})
+            ConfigV2.from_dict(data | {'schema_version': 4})
+
+    def test_v3_rejects_unknown_mixed_legacy_and_non_object_bindings(self):
+        configured = ConfigV2(TARGET, FeatureFlags()).to_dict()
+        tag = configured['target']['binding']
+        for value in ([], tag | {'transport': 'unknown'}, tag | {'cloud_id': 'fixture'}, tag | {'transport': 'service_account'}):
+            with self.subTest(value=value), self.assertRaises(SetupError):
+                ConfigV2.from_dict(configured | {'target': configured['target'] | {'binding': value}})
+        with self.assertRaisesRegex(SetupError, '^service_account_required$'):
+            ConfigV2.from_dict(configured | {'features': {'recall': False, 'auto_write': True}})
 
     def test_auto_write_requires_explicit_models_and_nodes(self):
         for ranker, writer, nodes in (('rank', None, {'Operations': '17'}), ('rank', 'write', {}),
