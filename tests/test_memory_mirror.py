@@ -175,12 +175,18 @@ class MirrorPublicationTests(unittest.TestCase):
         self.assertFalse(self.cloud.mutations('ADD_CONTENT_LABEL'))
 
     def test_reconfirmation_replay_checks_the_event_revision_author(self):
+        self.cloud.base.publish()
+        self.cloud.base.publish(replace(self.cloud.base.finding, outdated=True))
+        self._check_directive_replay(replace(self.cloud.base.finding, reconfirmed=True), 'cb-state-3-confirmed')
+
+    def test_terminal_withdrawal_replay_checks_the_event_revision_author(self):
+        self.cloud.base.publish()
+        self._check_directive_replay(replace(self.cloud.base.finding, outdated=True), 'cb-state-2-outdated')
+
+    def _check_directive_replay(self, finding, expected_label):
         api = self.cloud.base
-        api.publish()
-        api.publish(replace(api.finding, outdated=True))
         binding = self.cloud.config.target.binding
         assert isinstance(binding, ServiceBinding)
-        finding = replace(api.finding, reconfirmed=True)
         journal = Journal(self.home)
         original = api.dispatch
 
@@ -191,7 +197,7 @@ class MirrorPublicationTests(unittest.TestCase):
                 api.known['version']['authorId'] = 'peer-account'
             return raw
 
-        def publish(generation):
+        def publish(generation, directive=finding, event='b' * 64):
             wire = service_fixture(authored, PUBLISH_SCOPES, WireError, alias='example')
             session = Session(lambda: Credentials('fixture', 'fixture'), lambda: 0, wire)
             client = ServiceConfluence(binding.identity, binding.account_id, binding.site, session,
@@ -200,23 +206,49 @@ class MirrorPublicationTests(unittest.TestCase):
                                        suspend=lambda: journal.suspend(generation))
             scope = Scope.bind(self.home, self.cloud.config.target)
             publisher = Publisher(self.cloud.config, scope, client, reserve=journal.reserve)
-            return publisher.publish(scope, finding, idempotency_key='b' * 64, deadline=self.deadline)
+            return publisher.publish(scope, directive, idempotency_key=event, deadline=self.deadline)
 
-        for author, generation in ((None, 'initial'), ('peer-account', 'wrong'), (None, 'missing')):
+        api.calls.clear()
+        for author, generation in (('peer-account', 'initial'), ('peer-account', 'wrong'), (None, 'missing')):
             with self.subTest(generation=generation):
                 assert api.known is not None
                 api.known['version']['authorId'] = author
                 with self.assertRaisesRegex(ConnectionNeedsAttention, '^publication_author_unverified$'):
                     publish(generation)
-                self.assertTrue(journal.suspended(generation))
-                self.assertNotIn('cb-state-3-confirmed', api.labels)
+                self.assertTrue(Journal(self.home).suspended(generation))
+                self.assertNotIn(expected_label, api.labels)
         assert api.known is not None
         api.known['version']['authorId'] = binding.account_id
-        before = sum(op == 'UPDATE_PAGE' for op, _ in api.calls)
-        self.assertEqual(before, 2)  # Withdrawal and the one attempted reconfirmation.
+        if finding.outdated:
+            version = api.known['version']['number']
+            api.known['version']['number'] = version + 1
+            with self.assertRaisesRegex(ConnectionNeedsAttention, '^publication_author_unverified$'):
+                publish('wrong-revision')
+            self.assertTrue(Journal(self.home).suspended('wrong-revision'))
+            api.known['version']['number'] = version
+
+            body = api.known['body']['storage']
+            content = managed_content(api.known)
+            assert content is not None
+            legacy_body = storage((*content[:6], *content[7:]))
+            api.known['body']['storage'] = legacy_body
+            with self.assertRaisesRegex(ConnectionNeedsAttention, '^publication_author_unverified$'):
+                publish('missing-event-proof')
+            self.assertTrue(Journal(self.home).suspended('missing-event-proof'))
+            api.known['body']['storage'] = body
+        self.assertNotIn('ADD_CONTENT_LABEL', {op for op, _ in api.calls})
         self.assertTrue(publish('matching').duplicate)
-        self.assertIn('cb-state-3-confirmed', api.labels)
-        self.assertEqual(sum(op == 'UPDATE_PAGE' for op, _ in api.calls), before)
+        self.assertIn(expected_label, api.labels)
+        self.assertFalse(journal.suspended('matching'))
+        if finding.outdated:
+            api.known['version']['authorId'] = 'peer-account'
+            unrelated = replace(finding, turn_id=str(uuid4()))
+            self.assertTrue(publish('no-body-write', unrelated, 'c' * 64).duplicate)
+            self.assertFalse(journal.suspended('no-body-write'))
+            api.known['body']['storage'] = legacy_body
+            self.assertTrue(publish('legacy-no-body-write', unrelated, 'd' * 64).duplicate)
+            self.assertFalse(journal.suspended('legacy-no-body-write'))
+        self.assertEqual(sum(op == 'UPDATE_PAGE' for op, _ in api.calls), 1)
 
     def test_pending_label_only_duplicate_is_bound_to_the_original_service(self):
         page = self.deliver().page_id
