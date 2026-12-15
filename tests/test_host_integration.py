@@ -540,3 +540,38 @@ class HostTests(unittest.TestCase):
         complete.assert_not_called()
         self.assertEqual(plugin.profile_rank(cfg.target, scope, complete, cfg.ranker, [], deadline), '{}')
         self.assertEqual(complete.call_args.kwargs['purpose'], 'central-brain.ranker')
+
+    def test_automatic_search_does_not_return_lexical_hits_after_profile_change(self):
+        from test_publisher_v2 import PublisherV2Tests
+
+        fixture = PublisherV2Tests()
+        fixture.setUp()
+        fixture.publish()
+        plugin = self.plugin()
+        config = fixture.config
+        scope = plugin.Scope.bind(self.home, config.target)
+        complete = Mock()
+
+        def search(seconds):
+            return adapter.search(scope, 'durable observation', limit=3, deadline=monotonic() + seconds)
+
+        def dispatch(name, args, request_id):
+            if profile_changed and name.endswith('GET_LABELS_FOR_PAGE'):
+                self.home_call.return_value = self.home / 'other'
+            return fixture.dispatch(name, args, request_id)
+
+        profile_changed = False
+        client = plugin.Confluence(dispatch, alias=config.target.binding.alias)
+        adapter = plugin._search_adapter(config, scope, complete, client, automatic=True)
+        self.assertEqual([hit.page_id for hit in search(1).hits], ['12'])
+        profile_changed = True
+        for seconds in (1, 5):
+            self.home_call.return_value = self.home
+            with (self.subTest(seconds=seconds),
+                  patch(f'{plugin.__name__}.central_brain.search_v2._lexical', return_value=[]) as local):
+                result = search(seconds)
+                self.assertEqual(result.reason, 'scope_mismatch')
+                self.assertFalse(result.hits)
+                if seconds == 5:
+                    local.assert_not_called()
+        complete.assert_not_called()

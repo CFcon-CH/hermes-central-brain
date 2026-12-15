@@ -136,6 +136,8 @@ class SearchResult:
     hits: tuple[Candidate, ...] = ()
     reason: str | None = None   # stable safe code, not remote payloads, queries or secrets
     truncated: bool = False
+    ranking: str | None = None
+    ranking_reason: str | None = None  # stable local fallback code
 
     def __post_init__(self):
         if not isinstance(self.state, SearchState) or (self.state == SearchState.HITS) != bool(self.hits):
@@ -162,6 +164,8 @@ class RecallResult:
     sources: tuple[Candidate, ...] = ()
     context: str = ''
     reason: str | None = None
+    ranking: str | None = None
+    ranking_reason: str | None = None
 
 
 class RecallAdapterV1(Protocol):

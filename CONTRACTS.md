@@ -12,6 +12,8 @@
 
 `search(scope, query, *, limit, deadline) → SearchResult`. The adapter returns `hits`, `verified_empty`, or `unavailable`. An unavailable result is not proof of emptiness. Only site/space-verified, currently visible page IDs reach the model ranker; it can select only supplied IDs or positions. `RecallResult` also represents `disabled` and `privacy_skip`; only a current-turn `hits` result can contribute prompt context. The deadline is absolute on the local monotonic clock.
 
+Automatic recall records ranking order and fallback reason as turn-local diagnostics, separate from result status and prompt context. Lexical fallback uses verified titles with at least one matching query word; failure to find such a match cannot prove the search empty. Profile scope rejection cannot be downgraded to a lexical result.
+
 ## Writer and publisher
 
 `extract(TurnEvidence, *, deadline) → tuple[Finding, ...]`. Provide a sanitized brief, configured node names and verified related locators, never a transcript. The model may select a mapped node and related IDs. A replacement ID must come from the related IDs and identify the same fact. Only local code sets evidence and labels or chooses the actual destination.
