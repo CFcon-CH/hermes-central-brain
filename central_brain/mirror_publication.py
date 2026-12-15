@@ -4,14 +4,19 @@ from functools import partial
 import json
 from uuid import NAMESPACE_URL, uuid5
 
-from .contracts import Candidate, Finding, PublicationReceipt
+from .contracts import Candidate, Finding
 from .fact_journal import Claim
 from .memory_mirror import brief_digest
 from .observation_writer import MAX_CANDIDATES, ObservationError, observation_title, remaining, revisions, safe_brief
 from .onboarding import cql_string, numeric_id, valid_uuid
-from .publisher_v2 import (OUTDATED, global_labels, latest_state, managed_content, matching_revision, page_version,
-                           withdrawal_marker, withdrawal_revision)
+from .publisher_v2 import (EVIDENCE_STATE_PREFIX, OUTDATED, OUTDATED_LINE, global_labels, latest_state,
+                           managed_content, matching_revision, numbered_state, page_version, withdrawal_marker,
+                           withdrawal_revision)
 from .setup_v2 import Destination
+
+
+def _placement_digest(node, parent, title):
+    return brief_digest(json.dumps((node, parent, title)))
 
 
 class TrackedPublication:
@@ -27,6 +32,9 @@ class TrackedPublication:
         self.claim = journal.lookup(self.digest, deadline)
         self.prior = None
         self.previous_digest = None
+
+    def abandoned(self):
+        return self.journal.abandoned(self.evidence.turn_id, self.deadline)
 
     def _page(self, page_id, brief=None, version=None, *, mismatch='memory_binding_mismatch'):
         remaining(self.deadline)
@@ -47,8 +55,8 @@ class TrackedPublication:
     @staticmethod
     def _active(body, labels):
         number, state = latest_state(labels)
-        body_state = body[2].removeprefix('Evidence state: ')
-        return body_state != OUTDATED and (state == ('confirmed' if body_state == 'reconfirmed' else body_state)
+        body_state = body[2].removeprefix(EVIDENCE_STATE_PREFIX)
+        return body_state != OUTDATED and (state == numbered_state(body_state)
                                            or (number, state) == (0, None))
 
     def prior_page(self):
@@ -70,11 +78,8 @@ class TrackedPublication:
         if prior is None:
             return hits
         page_id = numeric_id(prior[0]['id'])
-        pinned = Candidate(self.evidence.scope, page_id, self._url(page_id), 'Previously mirrored observation')
+        pinned = Candidate(self.evidence.scope, page_id, self.publisher.page_url(page_id), 'Previously mirrored observation')
         return (pinned, *(hit for hit in hits if hit.page_id != page_id))[:MAX_CANDIDATES]
-
-    def _url(self, page_id):
-        return f'{self.target.site}/wiki/pages/viewpage.action?pageId={page_id}'
 
     def _ids(self, condition, limit):
         remaining(self.deadline)
@@ -99,7 +104,7 @@ class TrackedPublication:
     def _require_withdrawn(matches, except_id=None):
         # An inactive match can also be inconsistent; require positive proof of withdrawal.
         for page_id, (_, body, _, labels) in matches.items():
-            if page_id != except_id and (body[2] != 'Evidence state: outdated' or latest_state(labels)[1] != OUTDATED):
+            if page_id != except_id and (body[2] != OUTDATED_LINE or latest_state(labels)[1] != OUTDATED):
                 raise ObservationError('ambiguous_fact')
 
 
@@ -110,9 +115,6 @@ class TrackedPublication:
         return Finding(self.brief, 'assumed', node, evidence.session_id, turn or evidence.turn_id,
                        evidence.captured_at, f'{model.provider}/{model.model}', revisions(self.brief), refs, page_id,
                        outdated=outdated)
-
-    def _receipt(self, page_id, duplicate, key):
-        return PublicationReceipt(self.evidence.scope, page_id, self._url(page_id), key, duplicate)
 
     def _winner(self, matches, key):
         # Dict insertion order is numeric page-ID order, not CQL order.
@@ -127,15 +129,15 @@ class TrackedPublication:
             turn = str(uuid5(NAMESPACE_URL, f'central-brain:duplicate:{self.digest}:{winner}:{page_id}'))
             finding = self._finding(node, outdated=True, page_id=page_id, turn=turn)
             publication = self.publisher.prepare(self.evidence.scope, finding, key, self.deadline)
-            if body[2] == 'Evidence state: outdated':
+            if body[2] == OUTDATED_LINE:
                 if state == OUTDATED:
                     continue
                 if not self._matches_pending(body, turn, None, None):
                     raise ObservationError('publication_labels_unconfirmed')
                 verify = partial(self._verify_cleanup, page_id, page, node, withdrawal_revision(body, number + 1))
                 verified = self.publisher.verify_pending(verify)
-                publication._add_labels(self.destination, page_id, verified, extra_labels=(self.label,),
-                                        sequence=number + 1)
+                publication.add_labels(self.destination, page_id, verified, extra_labels=(self.label,),
+                                       sequence=number + 1)
             elif self._active(body, labels):
                 publication.commit(self.destination, page_id, expected=page, duplicate_cleanup=True,
                                    sequence=number + 1, extra_labels=(self.label,))
@@ -174,8 +176,9 @@ class TrackedPublication:
         page = (self.destination.page(page_id) if label_only else self.publisher.authored_page(
             self.destination, page_id, claim.version, created=claim.page_id is None))
         page, body, node = self._page_entry(page, self.brief, claim.version)
-        if (not self._matches_pending(body, claim.event, claim.sequence, claim.version)
-                or (body[2] == 'Evidence state: outdated') != outdated):
+        if (claim.placement_digest != _placement_digest(node, numeric_id(page.get('parentId')), page.get('title'))
+                or not self._matches_pending(body, claim.event, claim.sequence, claim.version)
+                or (body[2] == OUTDATED_LINE) != outdated):
             raise ObservationError('publication_reconciliation_required')
         return page_id, page, node
 
@@ -184,8 +187,11 @@ class TrackedPublication:
         if claim.state == 'active':
             page, body, _, labels = self._page(claim.page_id, self.brief, claim.version)
             if self._active(body, labels) and self.label in labels:
-                return self._receipt(numeric_id(page['id']), True, key)
+                return self.publisher.receipt(numeric_id(page['id']), key, True)
             return None
+        if (claim.state in ('superseded', 'withdrawn') and self.mirror is not None
+                and not self.mirror.withdraw and self.mirror.previous is not None):
+            return self._withdraw_prior(key)
         if claim.state not in ('adopting', 'creating', 'updating', 'replacing-to', 'withdrawing'):
             return None
         if claim.binding_digest != self.binding_digest:
@@ -196,7 +202,7 @@ class TrackedPublication:
                 raise ObservationError('publication_reconciliation_required')
             page_id, version = self._winner(shared, key)
             self.journal.finish(self.digest, claim, page_id, version, 'active', self.deadline)
-            return self._receipt(page_id, True, key)
+            return self.publisher.receipt(page_id, key, True)
 
         outdated = claim.state == 'withdrawing'
         # An existing title with no body change needs only label reconciliation.
@@ -206,13 +212,27 @@ class TrackedPublication:
 
         finding = self._finding(node, outdated=outdated, page_id=page_id, turn=claim.event)
         publication = self.publisher.prepare(self.evidence.scope, finding, key, self.deadline)
-        publication._add_labels(self.destination, page_id, page, extra_labels=(self.label,), sequence=claim.sequence)
+        publication.add_labels(self.destination, page_id, page, extra_labels=(self.label,), sequence=claim.sequence)
         version = page_version(page)
         if claim.state in ('creating', 'updating'):
             claim = self.journal.verified_create(self.digest, claim, page_id, version, self.deadline)
             page_id, version = self._winner(self._shared(self.brief, (page_id,)), key)
         self.journal.finish(self.digest, claim, page_id, version, 'withdrawn' if outdated else 'active', self.deadline)
-        return self._receipt(page_id, True, key)
+        return self.publisher.receipt(page_id, key, True)
+
+    def _withdraw_prior(self, key):
+        # A historical target must not be revived implicitly. Withdraw the last live
+        # binding with this replacement's event, just as for a filtered replacement.
+        previous = self.mirror.previous
+        withdrawal = TrackedPublication(self.publisher, self.journal,
+                                         replace(self.evidence, sanitized_brief=previous),
+                                         replace(self.mirror, brief=previous, withdraw=True), self.deadline)
+        claim = withdrawal.claim
+        if claim is not None and claim.state in ('withdrawn', 'withdrawing'):
+            if claim.event != self.evidence.turn_id:
+                raise ObservationError('memory_binding_changed')
+            return withdrawal.replay(key)
+        return withdrawal.publish(None, key, withdrawal.prior_page())
 
     def publish(self, finding, key, prior=None):
         page = None
@@ -249,7 +269,7 @@ class TrackedPublication:
         elif shared := self._shared(self.brief):
             pending_state = 'adopting'
         else:
-            page_id = publication._match(self.destination)
+            page_id = publication.match(self.destination)
             if page_id is not None:
                 page, body, node, labels = self._page(page_id)
                 if node != finding.node:
@@ -271,20 +291,23 @@ class TrackedPublication:
         pending_version = 1
         if page is not None:
             body = managed_content(page)
-            changed = body[1:3] != ('Finding: ' + self.brief, 'Evidence state: ' + publication.state)
+            changed = body[1:3] != ('Finding: ' + self.brief, EVIDENCE_STATE_PREFIX + publication.state)
             pending_version = page_version(page) + changed
             if not changed:
                 event = valid_uuid(body[4].rpartition(' turn ')[2])
             elif pending_state == 'creating':
                 pending_state = 'updating'  # A title match can still require a body change.
         old_digest = self.previous_digest if self.prior is not None and not finding.outdated else None
-        pending = Claim(pending_state, page_id, pending_version, event, sequence, old_digest, self.binding_digest)
+        title = publication.title if page is None else page['title']
+        placement = _placement_digest(finding.node, publication.parent, title)
+        pending = Claim(pending_state, page_id, pending_version, event, sequence, old_digest,
+                        self.binding_digest, placement)
         previous = (self.previous_digest, self.prior) if self.prior is not None else None
         if not self.journal.begin(self.digest, pending, self.deadline, previous=previous):
             raise ObservationError('publication_claim_changed')
         if shared:
             page_id, version = self._winner(shared, key)
-            receipt = self._receipt(page_id, True, key)
+            receipt = self.publisher.receipt(page_id, key, True)
         else:
             receipt = publication.commit(self.destination, page_id, memory=self.mirror is not None, expected=page,
                                          sequence=sequence, extra_labels=(self.label,))
@@ -293,7 +316,7 @@ class TrackedPublication:
                 pending = self.journal.verified_create(self.digest, pending, page_id, pending_version, self.deadline)
                 page_id, version = self._winner(self._shared(self.brief, (page_id,)), key)
                 if page_id != receipt.page_id:
-                    receipt = self._receipt(page_id, True, key)
+                    receipt = self.publisher.receipt(page_id, key, True)
             else:
                 version = pending_version
         state = 'withdrawn' if finding.outdated else 'active'

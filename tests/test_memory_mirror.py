@@ -1,11 +1,14 @@
 """Offline mirror tests: real journal and publisher, synthetic connector and model."""
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from functools import partial
+from io import StringIO
+import importlib
 import json
 from pathlib import Path
+import runpy
 import sqlite3
 from tempfile import TemporaryDirectory
 import time
@@ -482,6 +485,29 @@ class MirrorPublicationTests(unittest.TestCase):
             self.deliver('replace', REVISED, prior=BRIEF)
         self.assertTrue(Journal(self.home).suspended(self.generation))
 
+    def test_legacy_pending_body_without_placement_proof_is_never_replayed(self):
+        self.deliver()
+        self.cloud.fail_next.add('ADD_CONTENT_LABEL')
+        retry = partial(self.deliver, 'replace', REVISED, prior=BRIEF)
+        with self.assertRaises(ConnectorError):
+            retry()
+        with closing(sqlite3.connect(Journal(self.home).path)) as db, db:
+            db.execute('ALTER TABLE fact_claim DROP COLUMN placement_digest')
+        self.generation = uuid4().hex
+        with self.assertRaisesRegex(ConnectionNeedsAttention, '^publication_reconciliation_required$'):
+            retry()
+        self.assertEqual(len(self.cloud.mutations('UPDATE_PAGE')), 1)
+        self.assertNotIn('cb-digest-' + brief_digest(REVISED), self.cloud.tags['100'])
+
+    def test_fresh_and_replayed_receipts_share_the_publisher_receipt_contract(self):
+        fresh = self.deliver()
+        replayed = self.deliver()
+        scope = Scope.bind(self.home, self.cloud.config.target)
+        publisher = Publisher(self.cloud.config, scope, None, reserve=None)
+        self.assertEqual(fresh, publisher.receipt(fresh.page_id, fresh.idempotency_key, False))
+        self.assertEqual(replayed, publisher.receipt(fresh.page_id, fresh.idempotency_key, True))
+        self.assertEqual(fresh.url, f'{scope.site_id}/wiki/pages/viewpage.action?pageId={fresh.page_id}')
+
     def test_reuses_digest_across_capture_paths_and_independent_hubs(self):
         page_id = self.deliver(line=True).page_id
         writer = Mock(side_effect=AssertionError('Replay must not call the writer'))
@@ -689,6 +715,115 @@ class MirrorPublicationTests(unittest.TestCase):
         self.cloud.pages[page_id] = page
         self.assertFalse(journal.suspended(self.generation))
 
+    def test_operator_can_clear_a_failed_replace_without_replaying_its_body(self):
+        for landed in (False, True):
+            with self.subTest(landed=landed):
+                self.cloud, self.home, self.generation = CloudFixture(), self.new_home(), uuid4().hex
+                page_id = self.deliver().page_id
+                retry = partial(self.deliver, 'replace', REVISED, prior=BRIEF)
+                dispatch = self.cloud.dispatch
+
+                def fail(name, args, request_id):
+                    if name.endswith('UPDATE_PAGE') and not landed:
+                        raise WireError(500)
+                    return dispatch(name, args, request_id)
+
+                if landed:
+                    self.cloud.fail_next.add('ADD_CONTENT_LABEL')
+                with patch.object(self.cloud, 'dispatch', side_effect=fail), self.assertRaises(ConnectorError):
+                    retry()
+                if landed:
+                    self.cloud.pages[page_id]['version']['number'] += 1  # An independent editor advanced it.
+                before = self.cloud.mutations('UPDATE_PAGE')
+                journal = Journal(self.home)
+                scope = Scope.bind(self.home, self.cloud.config.target)
+                facts = FactJournal(journal, scope)
+                digest = brief_digest(REVISED)
+                cmd = ['--profile', str(self.home), '--site', scope.site_id, '--space', scope.space_id, digest]
+                event = json.loads(self.repair_command(cmd))['event']
+                self.repair_command([*cmd, '--clear-event', str(uuid4())], error='publication_claim_not_clearable')
+                self.assertEqual(facts.lookup(digest, self.deadline).event, event)
+                self.assertIn('Claim abandoned', self.repair_command([*cmd, '--clear-event', event]))
+                self.assertIsNone(facts.lookup(digest, self.deadline))
+                self.assertIsNone(facts.lookup(brief_digest(BRIEF), self.deadline))
+                self.assertTrue(journal.suspended(self.generation))
+                self.generation = uuid4().hex  # Checked setup remains a separate operation.
+                with patch.object(self.cloud, 'dispatch', wraps=self.cloud.dispatch) as wire:
+                    self.assertIsNone(retry())
+                    self.assertFalse(any(call.args[0].endswith(('UPDATE_PAGE', 'CREATE_PAGE', 'ADD_CONTENT_LABEL'))
+                                         for call in wire.call_args_list))
+                self.assertEqual(self.cloud.mutations('UPDATE_PAGE'), before)
+
+    def repair_command(self, args, *, error=None):
+        with patch('sys.argv', ['claim_repair', *args]), redirect_stdout(StringIO()) as stdout:
+            if error is None:
+                runpy.run_module('central_brain.claim_repair', run_name='__main__')
+            else:
+                with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as exit_code:
+                    runpy.run_module('central_brain.claim_repair', run_name='__main__')
+                self.assertEqual(exit_code.exception.code, 2)
+                self.assertIn(error, stderr.getvalue())
+        return stdout.getvalue()
+
+    def test_operator_rejects_missing_or_invalid_claim_selectors(self):
+        importlib.import_module('central_brain.claim_repair')  # Importing must not dispatch the CLI.
+        digest = brief_digest(BRIEF)
+        profile = ['--profile', str(self.home)]
+        args = [*profile, '--site', self.cloud.config.target.site, '--space', '1']
+        self.repair_command([*args, 'not-a-digest'], error='Invalid fact digest')
+        self.repair_command([*args, digest], error='No publication journal')
+        Journal(self.home).instance_id(self.deadline)
+        self.repair_command([*profile, '--site', 'example.org', '--space', '1', digest],
+                            error='Invalid site, space or event')
+        self.repair_command([*args, digest], error='No matching fact claim')
+        self.repair_command([*args, digest, '--clear-event', str(uuid4())], error='publication_claim_not_clearable')
+
+    def test_operator_clears_stale_active_claim_and_only_retires_the_matching_event(self):
+        page_id = self.deliver().page_id
+        self.cloud.pages[page_id]['version']['number'] += 1
+        scope = Scope.bind(self.home, self.cloud.config.target)
+        facts = FactJournal(Journal(self.home), scope)
+        digest = brief_digest(BRIEF)
+        with self.assertRaisesRegex(ObservationError, 'memory_binding_mismatch'):
+            self.deliver()
+        self.repair_command(['--profile', str(self.home), '--site', scope.site_id, '--space', scope.space_id,
+                             digest, '--clear-event', facts.lookup(digest, self.deadline).event])
+        self.assertIsNone(self.deliver())
+        self.assertTrue(self.deliver(line=True).duplicate)  # Fresh capture adopts the verified revision.
+        self.assertFalse(self.cloud.mutations('UPDATE_PAGE'))
+
+    def test_revert_to_historical_digest_withdraws_prior_without_reviving_old_fact(self):
+        for historical in ('superseded', 'withdrawn'):
+            with self.subTest(historical=historical):
+                self.cloud = CloudFixture()
+                self.home = self.new_home()
+                self.deliver()
+                if historical == 'withdrawn':
+                    self.deliver('remove', '', prior=BRIEF)
+                    current = self.deliver(brief=REVISED).page_id
+                else:
+                    current = self.deliver('replace', REVISED, prior=BRIEF).page_id
+                self.cloud.fail_next.add('ADD_CONTENT_LABEL')
+                retry = partial(self.deliver, 'replace', BRIEF, prior=REVISED)
+                with self.assertRaises(ConnectorError):
+                    retry()
+                self.generation = uuid4().hex
+                self.assertTrue(retry().duplicate)
+                self.assertIsNone(retry())
+                self.assertEqual(len(self.cloud.mutations('UPDATE_PAGE')), 2)
+                self.assertEqual(managed_content(self.cloud.pages[current])[2], 'Evidence state: outdated')
+                journal = FactJournal(Journal(self.home), Scope.bind(self.home, self.cloud.config.target))
+                self.assertEqual(journal.lookup(brief_digest(BRIEF), self.deadline).state, historical)
+                self.assertEqual(journal.lookup(brief_digest(REVISED), self.deadline).state, 'withdrawn')
+
+    def test_revert_does_not_claim_a_withdrawal_from_a_different_event(self):
+        self.deliver()
+        self.deliver('replace', REVISED, prior=BRIEF)
+        self.deliver('remove', '', prior=REVISED)
+        with self.assertRaisesRegex(ObservationError, '^memory_binding_changed$'):
+            self.deliver('replace', BRIEF, prior=REVISED)
+        self.assertEqual(len(self.cloud.mutations('UPDATE_PAGE')), 2)
+
     def _start_pending_replacement(self):
         page_id = self.deliver().page_id
         retry = partial(self.deliver, 'replace', REVISED, prior=BRIEF)
@@ -711,6 +846,10 @@ class MirrorPublicationTests(unittest.TestCase):
         self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
 
     def test_pending_replacement_requires_complete_proof_before_labels(self):
+        target = self.cloud.config.target
+        self.cloud.config = replace(self.cloud.config, target=replace(target, nodes=target.nodes | {'Atlassian': '13'}))
+        self.cloud.pages['13'] = {'id': '13', 'spaceId': '1', 'status': 'current', 'title': 'Atlassian',
+                                  '_links': self.cloud.origin}
         page_id, retry = self._start_pending_replacement()
         page = self.cloud.pages[page_id]
         body = managed_content(page)
@@ -722,6 +861,8 @@ class MirrorPublicationTests(unittest.TestCase):
             'finding': {'body': {'storage': storage((body[0], 'Finding: ' + BRIEF, *body[2:]))}},
             'event': {'body': {'storage': storage((*body[:4], 'Source: unrelated fixture', *body[5:]))}},
             'placement': {'parentId': self.cloud.next_id},
+            'moved to another mapped node': {'parentId': '13'},
+            'retitled': {'title': 'A different synthetic title'},
         }.items():
             with self.subTest(name=name):
                 self.generation = uuid4().hex
@@ -1069,6 +1210,9 @@ class FactJournalTests(unittest.TestCase):
         self.assertTrue(store.begin(digest, pending, deadline))
         with self.assertRaisesRegex(ObservationError, 'publication_claim_changed'):
             store.finish(digest, pending, '100', 2, 'active', deadline)
+        with self.assertRaisesRegex(ObservationError, 'publication_claim_changed'):
+            store.clear(digest, pending.event, deadline)
+        self.assertFalse(store.abandoned(pending.event, deadline))
         self.assertEqual(store.lookup(digest, deadline), pending)
 
 
