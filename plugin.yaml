@@ -1,5 +1,5 @@
 name: central-brain
 version: "0.3.0"
-description: Profile-scoped memory using the hosted Hermes Confluence connection.
+description: Shared Confluence Cloud memory via an Atlassian service account, with opt-in Auto-Recall and Auto-Write and a Hermes Desktop overview.
 kind: exclusive
 requires_hermes: ">=1.0.4"
