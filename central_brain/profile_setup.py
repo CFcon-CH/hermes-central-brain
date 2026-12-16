@@ -99,6 +99,14 @@ def memory_config():
     return memory
 
 
+def memory_mirror_opt_in():
+    """Only an explicit boolean from the active profile enables hub mirroring."""
+    try:
+        return memory_config().get('central_brain_mirror_opt_in') is True
+    except (SetupError, OSError):
+        return False
+
+
 def configured():
     memory = memory_config()
     if memory.get('provider') != NAME:

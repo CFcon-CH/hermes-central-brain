@@ -14,6 +14,7 @@ const scrollPage = 'h-full overflow-auto';
 const pageTitle = 'text-xl font-semibold';
 const sectionTitle = 'text-lg font-semibold';
 const wrap = 'flex flex-wrap gap-2';
+const compactGrid = 'grid gap-3';
 const tile = 'grid min-w-0 content-start gap-2 rounded-md bg-muted p-4';
 const columns = { gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12rem), 1fr))' };
 const docsRoot = 'https://github.com/CFcon-CH/hermes-central-brain/blob/main/';
@@ -102,7 +103,7 @@ function toggle(label, description, checked, onCheckedChange) {
 function chooseSpace(choices, draft, edit, search, setSearch) {
   const query = search.toLowerCase().trim();
   const matches = choices.filter((row) => `${row.name} ${row.key}`.toLowerCase().includes(query));
-  return jsxs('div', { className: 'grid gap-3', children: [
+  return jsxs('div', { className: compactGrid, children: [
     field('Filter spaces', 'Search by space name or key.', search, setSearch),
     jsx('p', { role: 'status', className: muted, children: matches.length ? `${matches.length} matching spaces` : 'No matching spaces.' }),
     jsx('div', { role: 'group', 'aria-label': 'Current spaces', className: 'grid gap-2', children: matches.map((row) =>
@@ -472,7 +473,7 @@ function metrics(data) {
     jsx('small', { className: `block font-normal ${muted}`, children: 'since the plugin was set up' }),
   ] })], ['Observation pages', count(data.observations)],
   ['All pages in space', count(data.space_pages ?? { reason: 'count_not_supported' })]];
-  return jsx('dl', { className: 'grid gap-3', style: columns,
+  return jsx('dl', { className: compactGrid, style: columns,
     children: rows.map(([title, value]) => jsxs('div', { className: tile, children: [
       jsx('dt', { className: muted, children: title }),
       jsx('dd', { className: 'break-words text-lg font-semibold tabular-nums', children: value }),
@@ -484,9 +485,10 @@ function featureCards(features) {
   const rows = [
     ['Auto-Recall', 'Searches the selected space for relevant work and adds verified source links to the current turn.', features.recall],
     ['Auto-Write', 'Publishes eligible, validated findings under mapped parent pages and verifies the result.', features.auto_write],
-    ['Memory mirror', 'Mirrors eligible foreground writes to Hermes memory on an opted-in hub. Follows the saved Auto-Write setting.', features.auto_write],
+    ['Memory mirror', 'Publishes eligible writes to Hermes built-in memory as managed pages in Confluence. Requires hub opt-in and Auto-Write.',
+      features.auto_write === true && features.memory_mirror_opt_in === true],
   ];
-  return jsx('section', { 'aria-label': 'Saved automation settings', className: 'grid gap-3', style: columns,
+  return jsx('section', { 'aria-label': 'Saved automation settings', className: compactGrid, style: columns,
     children: rows.map(([title, description, enabled]) => {
       const state = enabled ? 'On' : 'Off';
       return jsxs('div', { className: tile, children: [
@@ -549,7 +551,7 @@ export function Settings({ ctx }) {
     : data.connection === 'connected' ? ['Connected', 'success']
     : data.pluginMissing ? ['Plugin not available for this agent', 'muted'] : ['Connection failed', 'destructive'];
   return jsx('section', { className: scrollPage, children: jsxs('div', { className: page, children: [
-    jsxs('header', { className: 'grid gap-3', children: [
+    jsxs('header', { className: compactGrid, children: [
       banner,
       jsx('h2', { className: pageTitle, children: 'Central Brain' }),
       jsx('p', { className: muted, children: intro }),

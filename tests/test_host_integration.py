@@ -241,6 +241,42 @@ class HostTests(unittest.TestCase):
         self.assertFalse(result['features']['auto_write'])
         self.assertIsNone(result['auto_write_block_reason'])
 
+    def test_mirror_opt_in_is_read_from_saved_profile_and_gates_callback(self):
+        read_only = replace(CFG, features=replace(CFG.features, auto_write=False),
+                            writer=None, target=replace(CFG.target, nodes={}))
+        for config, opt_in, expected in ((CFG, {}, False), (CFG, {'central_brain_mirror_opt_in': False}, False),
+                                         (CFG, {'central_brain_mirror_opt_in': 'true'}, False),
+                                         (CFG, {'central_brain_mirror_opt_in': True}, True),
+                                         (read_only, {'central_brain_mirror_opt_in': True}, True)):
+            with self.subTest(auto_write=config.write_enabled, opt_in=opt_in):
+                self.seed(**{'central-brain': config.to_dict(), **opt_in})
+                result = self.dashboard().overview(OWNER)
+                self.assertIs(result['features'].get('memory_mirror_opt_in'), expected)
+                brain = self.plugin().CentralBrain(writer_complete=model(FOUND))
+                brain.initialize('session', hermes_home=self.home, agent_context='primary')
+                brain.on_turn_start(1, 'Synthetic fixture turn')
+                self.spawn.reset_mock()
+                brain.on_memory_write('add', 'memory', BRIEF, metadata=FOREGROUND_MEMORY)
+                self.assertEqual(self.spawn.call_count, int(expected and config.write_enabled))
+                brain.shutdown()
+
+    def test_mirror_revoked_after_enqueue_never_contacts_confluence(self):
+        self.seed(central_brain_mirror_opt_in=True)
+        brain = self.plugin().CentralBrain(writer_complete=model(FOUND))
+        brain.initialize('session', hermes_home=self.home, agent_context='primary')
+        brain.on_turn_start(1, 'Synthetic fixture turn')
+        brain.on_memory_write('add', 'memory', BRIEF, metadata=FOREGROUND_MEMORY)
+        self.spawn.assert_called_once()
+        self.seed(central_brain_mirror_opt_in=False)
+        self.spawn.call_args.args[0]()
+        self.dispatch.assert_not_called()
+
+    def test_memory_mirror_opt_in_fails_closed_without_readable_profile_memory(self):
+        opt_in = self.dashboard().profile.memory_mirror_opt_in
+        self.assertFalse(opt_in())
+        self.load_config.side_effect = OSError('fixture')
+        self.assertFalse(opt_in())
+
     def test_overview_shows_partial_counts_for_service_accounts(self):
         self.seed()
         api = self.dashboard()
@@ -255,7 +291,8 @@ class HostTests(unittest.TestCase):
                 result = api.overview(OWNER)
                 self.assertEqual(result['connection'], 'connected')
                 self.assertEqual(result['account'], {'name': '', 'type': 'Service account'})
-                self.assertEqual(result['features'], {'recall': CFG.features.recall, 'auto_write': True})
+                self.assertEqual(result['features'], {'recall': CFG.features.recall, 'auto_write': True,
+                                                      'memory_mirror_opt_in': False})
                 self.assertIsNone(result['auto_write_block_reason'])
                 self.assertEqual(result['writer'], CFG.to_dict()['writer'])
                 self.assertEqual(result['managed_pages'], {'total': 0})
@@ -684,7 +721,7 @@ class HostTests(unittest.TestCase):
                              (level, 'Central Brain observation: ' + diagnostic, None))
 
     def test_memory_mirror_reports_incomplete_managed_search_before_ranking(self):
-        self.seed()
+        self.seed(central_brain_mirror_opt_in=True)
         plugin = self.plugin()
         writer = model({'findings': []})
         target = CFG.ranker
@@ -786,7 +823,7 @@ class HostTests(unittest.TestCase):
         fixture_binding = replace(SERVICE, account_id=api.binding.account_id, site=api.binding.site)
         enabled = replace(api.config, target=replace(api.config.target, binding=fixture_binding))
         entries = {'codex': {'credentials_file': 'fixture', 'account_id': api.binding.account_id}}
-        self.seed(**{'central-brain': enabled.to_dict(), 'service_accounts': entries})
+        self.seed(central_brain_mirror_opt_in=True, **{'central-brain': enabled.to_dict(), 'service_accounts': entries})
         plugin = self.plugin()
         self.service_wire(sys.modules[plugin.__package__ + '.central_brain.profile_setup'],
                           alias='example', account=api.binding.account_id)
@@ -796,7 +833,7 @@ class HostTests(unittest.TestCase):
         return api, brain
 
     def test_memory_callback_only_admits_primary_foreground_memory_in_active_non_bot_turn(self):
-        self.seed()
+        self.seed(central_brain_mirror_opt_in=True)
         brain = self.plugin().CentralBrain(writer_complete=model(FOUND))
         provenance = {'session_id': 'session', 'write_origin': 'assistant_tool', 'execution_context': 'foreground'}
         brain.on_memory_write('add', 'memory', BRIEF, metadata=provenance)
@@ -858,7 +895,7 @@ class HostTests(unittest.TestCase):
         self.assertEqual([op for op, _ in api.calls].count('UPDATE_PAGE'), 2)
 
     def foreground_writer(self):
-        self.seed()
+        self.seed(central_brain_mirror_opt_in=True)
         plugin = self.plugin()
         brain = plugin.CentralBrain(writer_complete=model(FOUND))
         brain.initialize('session', hermes_home=self.home, agent_context='primary')
@@ -941,7 +978,7 @@ class HostTests(unittest.TestCase):
         return brain, plugin, provenance
 
     def mirror_fixture(self):
-        self.seed()
+        self.seed(central_brain_mirror_opt_in=True)
         plugin = self.plugin()
         brain = plugin.CentralBrain(writer_complete=model(FOUND))
         brain.initialize('session', hermes_home=self.home, agent_context='primary')

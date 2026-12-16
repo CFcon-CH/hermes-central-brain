@@ -171,7 +171,7 @@ def desktop(home, fixture, *, service_setup=False):
             assert overview['connection'] == 'connected', overview.get('reason')
             assert overview['account'] == {'name': 'Fixture Service', 'type': 'Service account'}
             assert overview['site'] == fixture.site and overview['space']['key'] == fixture.space['key']
-            assert overview['features'] == {'recall': True, 'auto_write': True}
+            assert overview['features'] == {'recall': True, 'auto_write': True, 'memory_mirror_opt_in': True}
             assert overview['auto_write_block_reason'] is None
             assert overview['managed_pages'] == {'total': 1} and overview['observations'] == {'total': 0}
             return
@@ -372,6 +372,7 @@ def child(index):
     credential = Path(os.environ.pop('FIXTURE_CREDENTIAL_FILE'))
     config.setdefault('memory', {})['service_accounts'] = {
         'codex': {'credentials_file': str(credential), 'account_id': 'fixture-account'}}
+    config['memory']['central_brain_mirror_opt_in'] = True
     save_config(config)
     omit_scope = index == 2
     server, thread, opener, grants = oauth_fixture(fixture, omit_scope=omit_scope)

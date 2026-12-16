@@ -18,7 +18,8 @@ from .central_brain.mirror_publication import TrackedPublication
 from .central_brain.observation_runtime import Journal, automatic_capture, run_observation
 from .central_brain.observation_writer import ObservationError
 from .central_brain.onboarding import SetupError
-from .central_brain.profile_setup import NAME, configured, persist, profile_client, revision, stored_config
+from .central_brain.profile_setup import (NAME, configured, memory_mirror_opt_in, persist, profile_client, revision,
+                                          stored_config)
 from .central_brain.publisher_v2 import Publisher, publication_errors
 from .central_brain.recall import TurnRecall
 from .central_brain.search import BoundedCalls, SearchFailure, profile_rank, require_profile_scope
@@ -60,6 +61,7 @@ class CentralBrain(MemoryProvider):
         self._mirror_lock = Lock()
         self._mirror_queue = deque()
         self._mirror_running = False
+        self._mirror_opted_in = False
         self._mirror_session = ''
         self._mirror_turn = False
         self._recall_checks = BoundedCalls(1)
@@ -83,6 +85,7 @@ class CentralBrain(MemoryProvider):
         scope = Scope.bind(home, config.target)
         self.scope, self.config, self._generation = scope, config, generation
         self._agent_context = kwargs.get('agent_context')
+        self._mirror_opted_in = memory_mirror_opt_in()
         self._mirror_session = session_id
         build = partial(_search_adapter, config, scope, self._ranker_complete, automatic=True)
         self._recall = TurnRecall(scope, session_id, build,
@@ -142,6 +145,8 @@ class CentralBrain(MemoryProvider):
         config, scope = self.config, self.scope
         if (self._agent_context != 'primary' or config is None or scope is None or not self._active()
                 or not config.write_enabled or config.writer is None or self._writer_complete is None):
+            return
+        if not self._mirror_opted_in:
             return
         with self._mirror_lock:
             if not self._mirror_turn:
@@ -280,6 +285,9 @@ def _observe(config, scope, generation, session_id, turn_id, brief, disposition,
     journal = Journal(home)
 
     def is_current():
+        # Admission uses a snapshot so the native callback does no profile I/O.
+        if mirror is not None and not memory_mirror_opt_in():
+            return False
         return alive() and _is_current(config, scope, generation) and not journal.suspended(generation)
 
     if not is_current() or not config.write_enabled:

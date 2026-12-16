@@ -230,7 +230,8 @@ def _overview_summary(config, *, setup_error=None):
     data = config.to_dict()
     return {'configured': True, 'site': target.site, 'account': {'name': '', 'type': 'Service account'},
             'space': {'name': '', 'key': target.space_key, 'url': target.site + '/wiki/spaces/' + target.space_key},
-            'features': {'recall': config.features.recall, 'auto_write': config.features.auto_write},
+            'features': {'recall': config.features.recall, 'auto_write': config.features.auto_write,
+                         'memory_mirror_opt_in': profile.memory_mirror_opt_in()},
             'auto_write_block_reason': _write_block(config, setup_error), 'writing_paused': False,
             'ranker': data.get('ranker'), 'writer': data.get('writer'),
             'managed_pages': {'reason': 'connection_not_verified'}, 'observations': {'reason': 'connection_not_verified'},
