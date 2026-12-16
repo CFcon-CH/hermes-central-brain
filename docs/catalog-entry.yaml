@@ -17,7 +17,7 @@ screenshots: []
 readme: true
 platforms: [windows, macos]
 known_issues:
-  - "A Desktop window backed by a profile without Central Brain cannot load the overview (HTTP 404)."
+  - "HTTP 404: The active Hermes Desktop agent does not have a current, enabled Central Brain plugin. Open the agent list, select the agent that uses Central Brain, then press Refresh."
   - "One-shot or other non-interactive CLI runs can exit before the background memory mirror finishes."
 capabilities:
   provides_tools: []

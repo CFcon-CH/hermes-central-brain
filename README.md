@@ -1,6 +1,6 @@
 # Central Brain
 
-![Central Brain — shared memory for agents on Confluence](assets/banner.png)
+![Central Brain: shared memory for agents on Confluence](assets/banner.png)
 
 Central Brain lets Hermes agents recall and share durable work findings in a Confluence Cloud space you choose. It connects through a profile-bound Atlassian service account. **Auto-Recall and Auto-Write are independent and off by default.** This is a manually installed pilot, not a Hermes Market listing.
 
@@ -27,7 +27,7 @@ Central Brain lets Hermes agents recall and share durable work findings in a Con
 | Setting | What it controls |
 | --- | --- |
 | Profile and destination | One checked identity and canonical site, one existing space, and named parent mappings for Auto-Write. There is no automatic switch to another identity or connector. |
-| `auto_recall`, `auto_write` | Independent opt-ins. Use **Change setup → Check → Apply** to change the destination, model routes, or automation. |
+| `memory.central-brain.features.recall`, `memory.central-brain.features.auto_write` | Independent opt-ins. Use **Change setup → Check → Apply** to change the destination, model routes, or automation. |
 | `memory.central-brain.recall_timeout_seconds` | `1`–`7` seconds, default `7`, within Hermes' own prefetch limit. |
 | `plugins.entries.central-brain.llm` | Hermes' authorization for provider/model overrides. Set narrow allowlists following the [model-gate example](OBSERVATION-WRITER.md#admission-and-model-routes). |
 
@@ -52,7 +52,7 @@ Use `[private]` or `[no-recall]` to suppress recall for a turn. Local filters ar
 
 | Symptom | What to check |
 | --- | --- |
-| **HTTP 404 on the Desktop page** | The Desktop UI can be visible even when that window is attached to a profile without the Central Brain backend. Open the window for the configured profile. If it is already the right profile, check that the Python package is installed and enabled there and restart that backend. A visible menu item alone does not establish that the backend route is mounted. |
+| **HTTP 404 on the Desktop page** | The active Hermes Desktop agent does not have a current, enabled Central Brain plugin. Open the agent list, select the agent that uses Central Brain, then press Refresh. If the error persists, check that the package is current, installed, and enabled for that agent. |
 | **Memory saved locally, but no mirrored page after `--oneshot` or a non-TTY run** | A short-lived CLI process can exit before the background mirror finishes; a successful local `memory` write is not a Confluence receipt. Use an interactive session or long-running gateway for mirroring. Inspect the destination and safe status before trying again; a write may already have landed. |
 | **Recall returns nothing** | Check the active profile, Auto-Recall, the space and the query. A privacy skip, empty search, and unavailable search differ; see the [recall diagnostics](RECALL.md#results-and-limits). An expired or denied connection does not trigger a fallback to another credential. |
 | **Auto-Write is on but paused** | Check the service-account binding, scopes, parent mapping, and model allowlists. Resolve any failed readback or ambiguous write before running a fresh **Check → Apply**. Never assume an unconfirmed mutation did not happen. See [writer recovery](OBSERVATION-WRITER.md#recovering-a-stuck-local-claim). |
@@ -64,10 +64,16 @@ python -B -m unittest discover -s tests -q
 python -m coverage run -m unittest discover -s tests -q
 python -m coverage report
 node --test --experimental-test-coverage --test-coverage-include=desktop/plugin.js tests/desktop.test.mjs
-hermes plugins validate . --json
-python -B tests/hermes_smoke.py
 ```
 
-Run validation with a disposable Hermes home and the smoke test with the pinned Hermes source and its locked Python dependencies, as in [Central Brain CI](.github/workflows/central-brain-ci.yml). The smoke test uses isolated profiles, loopback OAuth and Confluence fixtures, and stubbed model responses; it does not contact a live tenant or prove production grant permissions. Validate a clean copy if your working tree contains a nested Hermes checkout.
+As in [Central Brain CI](.github/workflows/central-brain-ci.yml), stage a clean checkout as `central-brain` next to `.hermes-ci-source` (the pinned Hermes source with its locked Python dependencies). From their parent directory, run the following in a POSIX shell. The first command uses a fresh, disposable Hermes home just for validation.
+
+```sh
+validation_home=$(python -c 'import tempfile; print(tempfile.mkdtemp())') &&
+  HERMES_HOME="$validation_home" uv run --project .hermes-ci-source --no-sync hermes plugins validate central-brain --install-deps --json
+uv run --project .hermes-ci-source --no-sync python -B central-brain/tests/hermes_smoke.py
+```
+
+The smoke test uses isolated profiles, loopback OAuth and Confluence fixtures, and stubbed model responses; it does not contact a live tenant or prove production grant permissions.
 
 [Apache License 2.0](LICENSE). Central Brain is not affiliated with Nous Research.
