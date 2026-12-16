@@ -11,12 +11,13 @@ from .onboarding import SetupError, cql_string, numeric_id, obj, records
 from .publisher_v2 import MARKER, OUTDATED, global_labels, latest_state, managed_content, numbered_state
 from .search import INCOMPLETE_SEARCH, BoundedCalls, BoundSearch, SearchFailure, finish, remaining
 from .search_model import ModelSearch, snippet, text_filter, words
-from .setup_v2 import Destination, label_pairs
+from .setup_v2 import Destination, cursor, label_pairs
 from .service_transport import client_budget
 from .transport import ConnectionNeedsAttention
 
 POOL_LIMIT = 6
-WRITE_POOL_LIMIT = 25
+WRITE_PAGE_SIZE = 25
+WRITE_PAGE_LIMIT = 20
 READ_WORKERS = 4
 RECALL_POOL_LIMIT = 4
 RECALL_READ_SECONDS = 4.0
@@ -68,6 +69,31 @@ def _storage_value(page):
     return obj(obj(page.get('body', {})).get('storage', {})).get('value')
 
 
+def _write_inventory(destination, deadline):
+    # Do not text-filter duplicate candidates or follow URLs from Confluence.
+    condition = ' AND label = ' + cql_string(OBSERVATION_LABEL)
+    rows, seen = [], set()
+    after = expected_total = None
+    for _ in range(WRITE_PAGE_LIMIT):
+        remaining(deadline)
+        try:
+            page, total, next_link = destination.search_page(condition, limit=WRITE_PAGE_SIZE,
+                                                            start=len(rows), after=after)
+            after = cursor(next_link, destination.target.site, '/rest/api/search')
+        except SetupError:
+            raise SearchFailure(INCOMPLETE_SEARCH) from None
+        if expected_total is not None and total != expected_total:
+            break
+        rows.extend(page)
+        if after is None:
+            return rows
+        if after in seen:
+            break
+        seen.add(after)
+        expected_total = total
+    raise SearchFailure(INCOMPLETE_SEARCH)
+
+
 class RecallReads:
     def __init__(self, client, calls, deadline):
         self.client, self.calls, self.deadline = client, calls, deadline
@@ -117,23 +143,18 @@ class ConnectorSearch(BoundSearch):
         return ranked
 
     def _pool(self, query, deadline):
-        if self.for_write:
-            # Inventory observations without a query-dependent text prefilter; exact
-            # title and digest reconciliation still run independently before mutation.
-            condition, query_cut = ' AND label = ' + cql_string(OBSERVATION_LABEL), False
-            pool_limit, expand = WRITE_POOL_LIMIT, 'content.space'
-        else:
-            condition, query_cut = text_filter(query)
-            pool_limit = RECALL_POOL_LIMIT if self.automatic else POOL_LIMIT
-            expand = RECALL_EXPAND if self.automatic else EXPAND
+        condition, query_cut = ('', False) if self.for_write else text_filter(query)
         client = RecallReads(self.client, self._reads, deadline) if self.automatic else self.client
         try:
             with client_budget(self.client, deadline):
                 destination = Destination(client, self._target)
                 remaining(deadline)
-                rows, more = destination.search(condition, limit=pool_limit, expand=expand)
-                if self.for_write and more:
-                    raise SearchFailure(INCOMPLETE_SEARCH)
+                if self.for_write:
+                    rows, more = _write_inventory(destination, deadline), False
+                else:
+                    pool_limit = RECALL_POOL_LIMIT if self.automatic else POOL_LIMIT
+                    expand = RECALL_EXPAND if self.automatic else EXPAND
+                    rows, more = destination.search(condition, limit=pool_limit, expand=expand)
                 candidates, skipped = self._candidates(destination, rows, deadline)
         except ConnectionNeedsAttention:
             raise SearchFailure('connection_needs_attention') from None

@@ -58,8 +58,7 @@ def label_pairs(rows):
     return {(_text(row.get('prefix')), _text(row.get('name'))) for row in rows}
 
 
-def cursor(data, site, path):
-    link = obj(data.get('_links', {})).get('next')
+def cursor(link, site, path):
     if link is None:
         return None
     try:
@@ -76,7 +75,7 @@ def listing(read, operation, path, site, **filters):
     for _ in range(20):
         data = read(operation, **filters, limit=100)
         rows = records(data)
-        token = cursor(data, site, path)
+        token = cursor(obj(data.get('_links', {})).get('next'), site, path)
         if len(rows) > 100 or token is not None and (not rows or token in seen):
             raise SetupError('Inconsistent Confluence pagination')
         yield from rows
@@ -146,14 +145,21 @@ class Destination:
                     raise ConnectionNeedsAttention('service_account_author_unverifiable') from None
 
     def search(self, condition='', *, limit=25, start=0, expand='content.space'):
+        rows, _, next_link = self.search_page(condition, limit=limit, start=start, expand=expand)
+        return rows, next_link is not None
+
+    def search_page(self, condition, *, limit, start, expand='content.space', after=None):
         cql = f'type = page AND space = {cql_string(self.target.space_key)}' + condition
-        data = self.read('CQL_SEARCH', cql=cql, limit=limit, start=start, expand=expand)
+        # On a cursor request, start is a logical offset used only for validation.
+        selector = {'start': start} if after is None else {'cursor': after}
+        data = self.read('CQL_SEARCH', cql=cql, limit=limit, expand=expand, **selector)
         rows = records(data)
         total = data.get('totalSize')
         next_link = obj(data.get('_links', {})).get('next')
         more = next_link is not None
+        reported_start = data.get('start') if after is None else data.get('start', start)
         if (type(total) is not int or total < start + len(rows) or data.get('size') != len(rows)
-                or data.get('start') != start or len(rows) > limit
+                or reported_start != start or len(rows) > limit
                 or more != (total > start + len(rows)) or (more and (not rows or not isinstance(next_link, str)))):
             raise SetupError('Incomplete or inconsistent CQL results')
         for row in rows:
@@ -163,7 +169,7 @@ class Destination:
                     or content.get('type') != 'page' or content.get('status') != 'current'):
                 raise SetupError('CQL returned a page outside the bound current space')
             numeric_id(content.get('id'))
-        return rows, more
+        return rows, total, next_link
 
     def labels(self, page_id):
         path = '/api/v2/pages/' + numeric_id(page_id) + '/labels'
