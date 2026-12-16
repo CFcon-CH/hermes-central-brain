@@ -13,8 +13,7 @@ from central_brain.onboarding import SetupError
 from central_brain.search import BoundedCalls, BoundSearch, SearchFailure, strict_json
 from central_brain.search_model import selections, gated_rank, snippet, text_filter
 from central_brain.search_v2 import ConnectorSearch, expanded_labels
-from central_brain.transport import Confluence
-from test_connector import reply, SITE
+from confluence_fixture import FixtureReader, reply, SITE
 import test_publisher_v2 as publisher_fixtures
 
 
@@ -34,7 +33,7 @@ class SearchV2Tests(unittest.TestCase):
                 raise ranker_answer
             return ranker_answer
 
-        adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(fixture.dispatch, alias='example'), rank,
+        adapter = ConnectorSearch(fixture.config, fixture.scope, FixtureReader(fixture.dispatch, alias='example'), rank,
                                   for_write=for_write)
         kwargs = {'scope': fixture.scope, 'query': query, 'limit': 3, 'deadline': time.monotonic() + 5}
         return adapter.search(**(kwargs | (overrides or {})))
@@ -306,7 +305,7 @@ class SearchV2Tests(unittest.TestCase):
                 done.set()
 
         ranker = Mock(side_effect=rank)
-        adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(fixture.dispatch, alias='example'),
+        adapter = ConnectorSearch(fixture.config, fixture.scope, FixtureReader(fixture.dispatch, alias='example'),
                                   ranker, automatic=True)
         try:
             deadline = time.monotonic() + 2
@@ -343,7 +342,7 @@ class SearchV2Tests(unittest.TestCase):
 
         rank = Mock()
         connector = Mock(side_effect=read)
-        adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(connector, alias='example'), rank,
+        adapter = ConnectorSearch(fixture.config, fixture.scope, FixtureReader(connector, alias='example'), rank,
                                   automatic=True)
         result = adapter.search(fixture.scope, 'durable observation', limit=3, deadline=time.monotonic() + 1)
         self.assertEqual([hit.page_id for hit in result.hits], ['14', '15', '16'])
@@ -376,7 +375,7 @@ class SearchV2Tests(unittest.TestCase):
             return dispatch(name, args, request_id)
 
         rank = Mock()
-        adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(read, alias='example'), rank,
+        adapter = ConnectorSearch(fixture.config, fixture.scope, FixtureReader(read, alias='example'), rank,
                                   automatic=True)
         try:
             with patch('central_brain.search_v2.RECALL_READ_SECONDS', .3):
@@ -391,7 +390,7 @@ class SearchV2Tests(unittest.TestCase):
     def test_automatic_ranker_failure_is_diagnostic_even_without_a_title_match(self):
         fixture = self.fixture()
         rank = Mock(side_effect=SearchFailure('ranker_unavailable'))
-        adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(fixture.dispatch, alias='example'), rank,
+        adapter = ConnectorSearch(fixture.config, fixture.scope, FixtureReader(fixture.dispatch, alias='example'), rank,
                                   automatic=True)
         result = adapter.search(fixture.scope, 'unrelated', limit=3, deadline=time.monotonic() + 5)
         self.assertEqual(result.reason, 'incomplete_search')
@@ -402,7 +401,7 @@ class SearchV2Tests(unittest.TestCase):
     def test_automatic_ranker_start_failure_returns_lexical_hits(self):
         fixture = self.fixture()
         rank = Mock()
-        adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(fixture.dispatch, alias='example'), rank,
+        adapter = ConnectorSearch(fixture.config, fixture.scope, FixtureReader(fixture.dispatch, alias='example'), rank,
                                   automatic=True)
         with patch.object(adapter._ranks, 'call', side_effect=RuntimeError):
             result = adapter.search(fixture.scope, 'durable observation', limit=3, deadline=time.monotonic() + 5)
@@ -413,7 +412,7 @@ class SearchV2Tests(unittest.TestCase):
     def test_automatic_ranker_can_select_no_hits_without_lexical_fallback(self):
         fixture = self.fixture()
         rank = Mock(return_value='{"selections":[]}')
-        adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(fixture.dispatch, alias='example'), rank,
+        adapter = ConnectorSearch(fixture.config, fixture.scope, FixtureReader(fixture.dispatch, alias='example'), rank,
                                   automatic=True)
         result = adapter.search(fixture.scope, 'durable observation', limit=3, deadline=time.monotonic() + 5)
         self.assertEqual(result.state.value, 'verified_empty')
@@ -432,7 +431,7 @@ class SearchV2Tests(unittest.TestCase):
                 done.set()
 
         connector = Mock(side_effect=read)
-        adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(connector, alias='example'), Mock(),
+        adapter = ConnectorSearch(fixture.config, fixture.scope, FixtureReader(connector, alias='example'), Mock(),
                                   automatic=True)
         try:
             with patch('central_brain.search_v2.RECALL_READ_SECONDS', .2):
@@ -464,7 +463,7 @@ class SearchV2Tests(unittest.TestCase):
             return fixture.dispatch(name, args, request_id)
 
         connector, rank = Mock(side_effect=read), Mock()
-        adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(connector, alias='example'), rank,
+        adapter = ConnectorSearch(fixture.config, fixture.scope, FixtureReader(connector, alias='example'), rank,
                                   automatic=True)
         try:
             result = adapter.search(fixture.scope, 'durable observation', limit=3, deadline=time.monotonic() + 1)

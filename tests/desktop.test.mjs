@@ -22,6 +22,21 @@ test('registers a scoped native Settings page with no eager network calls', () =
   assert.equal(scoped.type(scoped.props).key, 'backend:profile');
 });
 
+test('preselects the provisioned saved identity and loads saved space without Continue', async () => {
+  const ui = fixture({ status: (selection) => selection ? {
+    connection: 'connected', draft: 'named', account_name: 'Fixture account', defaults: { space_id: '1', space_key: 'OBS' },
+  } : { connection: 'service_selection', identities: ['claude', 'codex'], identity_input: 'codex',
+    site_input: 'https://example.atlassian.net' } });
+  ui.draw();
+  await flush();
+  assert.equal(ui.find((el) => el.type === 'select').value, 'codex');
+  await ui.click('Use service account');
+  assert.equal(ui.calls.at(-1).path, '/setup/spaces?draft=named');
+  assert.equal(ui.find((el) => el.props.type === 'radio').checked, true);
+  await ui.click('Back');
+  assert.equal(ui.find((el) => el.type === 'option' && el.props.value === 'codex').children, 'codex (Fixture account)');
+});
+
 test('switches and destination clear only incompatible inputs', () => {
   let draft = change(emptyDraft(), 'auto_write', true);
   draft = change(draft, 'writer', { provider: 'one', model: 'two' });
@@ -39,7 +54,8 @@ test('switches and destination clear only incompatible inputs', () => {
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 const overview = { configured: true, connection: 'connected', account: { name: 'Fixture Service', type: 'Service account' },
-  site: 'https://brain.example', space: { name: 'Fixture', key: 'OBS', url: 'https://brain.example/wiki/spaces/OBS' },
+  site: 'https://brain.example', verified_identity: 'codex',
+  space: { name: 'Fixture', key: 'OBS', url: 'https://brain.example/wiki/spaces/OBS' },
   features: { recall: true, auto_write: false }, ranker: { provider: 'fixture', model: 'ranking' }, writer: null,
   managed_pages: { total: 0 }, observations: { total: 19 }, space_pages: { total: 200 } };
 
@@ -56,7 +72,9 @@ test('overview labels each page count and puts the setup hint below the managed 
 });
 
 test('configured profile opens on the overview and launches setup only on request', async () => {
-  const ui = fixture({ overview: () => overview }, Settings);
+  const ui = fixture({ overview: () => overview, status: (body) => body ? status : {
+    ...selectionStatus, site_input: overview.site,
+  } }, Settings);
   ui.draw();
   ui.text('Checking connection…');
   await flush();
@@ -70,11 +88,15 @@ test('configured profile opens on the overview and launches setup only on reques
   await flush();
   ui.text('Step 1 of 6 · Connection');
   assert.deepEqual(ui.calls.map(({ route }) => route), ['status']);
+  assert.equal(ui.find((el) => el.type === 'option' && el.props.value === 'codex').children, 'codex (Fixture Service)');
+  ui.input('Canonical Confluence site', 'https://other.example');
+  assert.equal(ui.find((el) => el.type === 'option' && el.props.value === 'codex').children, 'codex');
+  await ui.click('Use service account');
   await ui.click('Cancel');
   ui.text('Checking connection…');
   await flush();
   ui.text('Central Brain overview');
-  assert.deepEqual(ui.calls.map(({ route }) => route), ['status', 'discard']);
+  assert.deepEqual(ui.calls.map(({ route }) => route), ['status', 'status', 'spaces', 'discard']);
   assert.equal(ui.overviewCalls.length, 2);
 });
 
@@ -196,7 +218,7 @@ function assertNoOpenAgents(ui) {
 for (const [route, Page, error, reply, recovered] of [
   ['overview', Settings, { status: 404, message: 'private' }, overview, 'Connected'],
   ['status', Wizard, new Error("Error invoking remote method 'hermes:api': Error: 404: private"),
-    { connection: 'connected' }, 'Confluence read connection verified'],
+    { connection: 'service_selection', identities: [], identity_input: '', site_input: '' }, 'Choose a provisioned service account'],
 ]) {
   test(`${route} explains an HTTP 404 and Refresh retries the endpoint`, async () => {
     let requests = 0;
@@ -259,6 +281,8 @@ test('unmounted overview ignores both late success and late failure', async () =
   }
 });
 const space = { id: '1', name: 'Fixture', key: 'OBS' };
+const selectionStatus = { connection: 'service_selection', identities: ['codex'], identity_input: 'codex',
+  site_input: 'https://fixture.atlassian.net' };
 const status = { connection: 'connected', draft: 'draft-1', revision: 'initial',
   nodes: ['Atlassian', 'Development/General', 'Development/DC Apps', 'Operations'] };
 
@@ -294,7 +318,7 @@ function fixture(overrides = {}, Page = Wizard, os, appActions) {
   }
   const responses = {
     overview: () => ({ configured: false }),
-    status: () => status, spaces: () => ({ ok: true, spaces: [space] }), validate: () => ({ ok: true }),
+    status: (body) => body ? status : selectionStatus, spaces: () => ({ ok: true, spaces: [space] }), validate: () => ({ ok: true }),
     check: ({ values }) => ({ ok: true, verification: 'verified', stages: { connection: 'passed' }, summary: {
       target: { space_id: '1', nodes: values.nodes }, features: values,
       ranker: values.recall || values.auto_write ? values.ranker : null, writer: values.auto_write ? values.writer : null,
@@ -334,7 +358,7 @@ function fixture(overrides = {}, Page = Wizard, os, appActions) {
 async function openSpace(ui) {
   ui.draw();
   await flush();
-  await ui.click('Continue');
+  await ui.click('Use service account');
   assert.equal(ui.button('Continue').disabled, true);
   ui.input('Filter spaces', 'no-match');
   ui.text('No matching spaces.');
@@ -439,7 +463,7 @@ for (const [failure, error] of [
     if (failure === 'rejected') {
       ui.draw();
       await flush();
-      assert.equal(ui.button('Continue').disabled, false);
+      await ui.click('Use service account');
       await ui.click('Cancel');
     } else {
       await openSpace(ui);
@@ -453,7 +477,7 @@ for (const [failure, error] of [
       props.children === 'Draft cleanup on the server could not be confirmed.');
     assert.equal(ui.overviewCalls.length, 2);
     assert.deepEqual(ui.calls.map(({ route }) => route),
-      failure === 'rejected' ? ['status', 'discard'] : ['status', 'spaces', 'discard']);
+      ['status', 'status', 'spaces', 'discard']);
     assert.deepEqual(ui.calls.at(-1).options, { method: 'POST', body: { draft: status.draft }, timeoutMs: 5000 });
   });
 }
@@ -466,52 +490,69 @@ test('Cancel confirms discard without saving', async () => {
   await ui.click('Keep editing');
   await ui.click('Cancel');
   await ui.click('Discard draft');
-  assert.deepEqual(ui.calls.map(({ route }) => route), ['status', 'spaces', 'discard', 'status']);
+  assert.deepEqual(ui.calls.map(({ route }) => route), ['status', 'status', 'spaces', 'discard', 'status']);
   ui.text('Step 1 of 6 · Connection');
 });
 
 test('connection recovery and space retry do not select an arbitrary space', async () => {
   let statuses = 0, lists = 0;
-  const ui = fixture({ status: () => {
+  const ui = fixture({ status: (body) => {
     if (statuses++ === 0) throw new Error('Error invoking remote method \'hermes:api\': Error: 503: private gateway detail');
-    return status;
+    return body ? status : selectionStatus;
   }, spaces: () => lists++ === 0 ? { ok: false, stage: 'space', message: 'Listing failed' } : { ok: true, spaces: [] } });
   ui.draw();
   await flush();
   ui.text('Connection status unavailable');
   ui.text('Reason: HTTP 503');
-  assert.equal(ui.button('Continue').disabled, true);
+  assert.equal(ui.button('Use service account').disabled, true);
   await ui.click('Refresh');
-  await ui.click('Continue');
+  await ui.click('Use service account');
   ui.text('Listing failed');
   await ui.click('Retry spaces');
   assert.equal(ui.button('Continue').disabled, true);
 });
 
-test('an ambiguous connection shows an anonymous reason and accepts an explicit alias', async () => {
-  const ui = fixture({ status: (body) => {
-    if (!body) return { connection: 'selection_required', reason: 'ALIAS_REQUIRED' };
-    if (!body.alias) return { connection: 'selection_required', reason: 'ALIAS_REQUIRED' };
-    assert.deepEqual(body, { transport: 'connector', alias: 'other-fixture' });
-    return status;
+test('space discovery asks for a fresh verification after draft expiry', async () => {
+  let attempts = 0;
+  const ui = fixture({ spaces: () => attempts++ ? { ok: true, spaces: [space] }
+    : { ok: false, stage: 'connection', message: 'Connection changed. Verify the service account again.' } });
+  ui.draw();
+  await flush();
+  await ui.click('Use service account');
+  ui.text('Connection changed. Verify the service account again.');
+  await ui.click('Use service account');
+  ui.text('Step 2 of 6 · Space');
+  assert.equal(ui.calls.filter(({ route }) => route === 'spaces').length, 2);
+});
+
+test('a transport failure listing spaces can be retried with the same draft', async () => {
+  let attempts = 0;
+  const ui = fixture({ spaces: () => {
+    if (!attempts++) throw new Error('private detail');
+    return { ok: true, spaces: [space] };
   } });
   ui.draw();
   await flush();
-  ui.text('Choose a Confluence account');
-  ui.text('Reason: ALIAS_REQUIRED');
-  ui.text('Provision the service account and expected identity in this profile before connecting. Legacy connectors are read-only.');
-  assert.equal(ui.button('Continue').disabled, true);
-  ui.input('Confluence account alias', ' other-fixture ');
-  await ui.click('Use alias');
-  assert.equal(ui.calls.at(-1).options.method, 'POST');
-  assert.doesNotMatch(ui.calls.at(-1).path, /other-fixture/);
-  await ui.click('Continue');
-  assert.equal(ui.calls.at(-1).route, 'spaces');
+  await ui.click('Use service account');
+  ui.text('Could not list spaces. Retry or check the connection.');
+  await ui.click('Retry spaces');
+  assert.deepEqual(ui.calls.filter(({ route }) => route === 'spaces').map(({ path }) => path),
+    ['/setup/spaces?draft=draft-1', '/setup/spaces?draft=draft-1']);
+});
+
+test('retired settings offer service-account setup and no alias path', async () => {
+  const ui = fixture({ status: () => ({ ...selectionStatus, identities: ['codex', 'claude'], identity_input: '',
+    reason: 'legacy_connector_removed' }) });
+  ui.draw();
+  await flush();
+  ui.text('The legacy connector was removed. Choose a provisioned service account.');
+  assert.equal(ui.button('Use service account').disabled, true);
+  assert.ok(!ui.draw().some(({ props }) => String(props.children).includes('Use alias')));
 });
 
 test('service setup needs explicit identity and site and reuses compatible draft fields', async () => {
   const ui = fixture({ status: (body) => {
-    if (!body) return { connection: 'service_selection', identities: ['codex'], site_input: '' };
+    if (!body) return { ...selectionStatus, site_input: '' };
     assert.deepEqual(body, { transport: 'service_account', identity: 'codex', site: 'https://fixture.atlassian.net' });
     return { ...status, transport: 'service_account', defaults: { space_id: space.id, space_key: space.key } };
   }, check: () => ({ ok: true, verification: 'fixture', stages: { nodes: 'skipped' } }) });
@@ -522,25 +563,23 @@ test('service setup needs explicit identity and site and reuses compatible draft
   assert.equal(ui.button('Use service account').disabled, true);
   ui.input('Canonical Confluence site', 'https://fixture.atlassian.net');
   await ui.click('Use service account');
-  for (let index = 0; index < 4; index++) await ui.click('Continue');
+  for (let index = 0; index < 3; index++) await ui.click('Continue');
   await ui.click('Check');
   ui.text('nodes: skipped');
 });
 
-test('explicit legacy selection hides Auto-Write and reports anonymous CHECK reasons', async () => {
+test('an unmatched saved space requires selection and Check reports a safe reason', async () => {
   const ui = fixture({ status: (body) => {
-    if (!body) return { connection: 'service_selection', identities: [], site_input: '' };
-    assert.deepEqual(body, { transport: 'connector' });
-    return { ...status, transport: 'connector', defaults: { space_id: 'not-accessible', space_key: 'OTHER' } };
+    if (!body) return selectionStatus;
+    return { ...status, defaults: { space_id: 'not-accessible', space_key: 'OTHER' } };
   }, check: () => ({ ok: false, stage: 'connection', reason: 'read_unavailable', message: 'Retry', stages: {} }) });
   ui.draw();
   await flush();
-  await ui.click('Use legacy connector (read-only)');
-  await ui.click('Continue');
+  await ui.click('Use service account');
   assert.equal(ui.button('Continue').disabled, true);
   ui.find((el) => el.props.type === 'radio').onChange();
   await ui.click('Continue');
-  assert.deepEqual(ui.draw().filter((el) => el.type === 'switch').map((el) => el.props['aria-label']), ['Auto-Recall']);
+  assert.deepEqual(ui.draw().filter((el) => el.type === 'switch').map((el) => el.props['aria-label']), ['Auto-Recall', 'Auto-Write']);
   await ui.click('Continue');
   await ui.click('Continue');
   await ui.click('Check');
@@ -557,9 +596,24 @@ test('invalid model stays on its step and a changed connection clears the draft'
   ui.text('Invalid model');
   await ui.click('Continue');
   await ui.click('Check');
-  assert.equal(ui.button('Continue').disabled, true);
+  assert.equal(ui.button('Use service account').disabled, false);
   ui.text('Connection changed');
   ui.text('Step 1 of 6 · Connection');
+});
+
+test('Check rejects a stale space and requires selection from a fresh listing', async () => {
+  const replacement = { ...space, id: '2', key: 'NEW' };
+  let lists = 0;
+  const ui = fixture({ spaces: () => ({ ok: true, spaces: [lists++ ? replacement : space] }),
+    check: () => ({ ok: false, stage: 'space', message: 'Space changed', stages: {} }) });
+  await openSpace(ui);
+  await ui.click('Continue');
+  await ui.click('Continue');
+  await ui.click('Check');
+  ui.text('Space changed');
+  await ui.click('Retry spaces');
+  assert.equal(ui.find((el) => el.props.type === 'radio').checked, false);
+  assert.equal(ui.button('Continue').disabled, true);
 });
 
 test('Apply rejection requires a new Check', async () => {
@@ -572,14 +626,14 @@ test('Apply rejection requires a new Check', async () => {
 
 test('backend errors are safe, and no second request starts while a first is in flight', async () => {
   let resolveSpace;
-  const ui = fixture({ status: () => ({ ...status, writing_paused: true }),
+  const ui = fixture({ status: (body) => ({ ...(body ? status : selectionStatus), writing_paused: true }),
     spaces: () => new Promise((resolve) => { resolveSpace = resolve; }),
     discard: () => { throw new Error('Upstream response is not shown'); },
   });
   ui.draw();
   await flush();
   ui.text('Automatic writing is paused. Check and apply the connection again.');
-  const next = ui.button('Continue').onClick;
+  const next = ui.button('Use service account').onClick;
   const pending = next();
   ui.text('Working…');
   await next();
@@ -588,7 +642,7 @@ test('backend errors are safe, and no second request starts while a first is in 
   await pending;
   await ui.click('Back');
   await ui.click('Refresh');
-  ui.text('Request failed. Retry or use the terminal setup wizard.');
+  ui.text('Could not list spaces. Retry or check the connection.');
 });
 
 test('Check points back to a failing mapped parent', async () => {
@@ -607,8 +661,9 @@ test('Cancel without edits discards the draft directly', async () => {
   const ui = fixture();
   ui.draw();
   await flush();
+  await ui.click('Use service account');
   await ui.click('Cancel');
-  assert.deepEqual(ui.calls.map(({ route }) => route), ['status', 'discard', 'status']);
+  assert.deepEqual(ui.calls.map(({ route }) => route), ['status', 'status', 'spaces', 'discard', 'status']);
 });
 
 test('failed reconciliation stays unconfirmed and keeps the operation id', async () => {
@@ -625,7 +680,7 @@ test('late replies after the wizard unmounts do not navigate', async () => {
     let ui;
     let delay = false;
     const response = {
-      status, discard: { ok: true }, spaces: { ok: true, spaces: [space] },
+      status: selectionStatus, discard: { ok: true }, spaces: { ok: true, spaces: [space] },
       validate: { ok: true }, check: { ok: true, verification: 'v', stages: {}, summary: {
         target: { space_id: '1', nodes: {} }, features: { recall: false, auto_write: false },
       } }, apply: { result: 'saved' }, result: { result: 'saved' },
@@ -646,7 +701,15 @@ test('late replies after the wizard unmounts do not navigate', async () => {
       ui.draw();
       await flush();
       delay = true;
-      await ui.click(route === 'discard' ? 'Refresh' : 'Continue');
+      if (route === 'discard') {
+        delay = false;
+        await ui.click('Use service account');
+        await ui.click('Back');
+        delay = true;
+        await ui.click('Refresh');
+      } else {
+        await ui.click('Use service account');
+      }
     } else if (route === 'validate' || route === 'check') {
       await openSpace(ui);
       await ui.click('Continue');

@@ -59,7 +59,7 @@ router = APIRouter(prefix='/setup')
 service = checks.Setup(profile.revision, profile.persist)
 _lock = Lock()
 _drafts = {}
-# Cap outstanding calls even when a legacy connector cannot cancel a request.
+# Cap outstanding overview calls across concurrent requests.
 _overview_calls = search.BoundedCalls(4)
 _overview_read_seconds = 8
 _overview_count_seconds = 60
@@ -114,7 +114,7 @@ def _journal_paused(config, generation):
 def _write_block(config, setup_error=None):
     if config is None or not config.features.auto_write:
         return None
-    return setup_error if config.write_enabled else 'service_account_required'
+    return setup_error
 
 
 @router.get('/status')
@@ -124,9 +124,11 @@ def status(owner: Owner):
     except transport.ConnectorError as error:
         return _status_failure(str(error), _writing_paused())
     saved, _ = profile.setup_defaults()
+    reason, site = profile.retired_site()
     return {'connection': 'service_selection', 'identities': choices, 'nodes': contracts.NODES,
-            'site_input': '' if saved is None else saved.target.site, 'writing_paused': _writing_paused(),
-            'reason': _write_block(saved)}
+            'identity_input': profile.default_identity(choices, saved),
+            'site_input': site if saved is None else saved.target.site, 'writing_paused': _writing_paused(),
+            'reason': reason}
 
 
 def _overview_probe(deadline, operation, client=None):
@@ -203,8 +205,8 @@ def _read_overview(owner, deadline, result):
     binding, name = probe(client.account_info)
     if binding != expected:
         raise transport.ConnectionNeedsAttention('connection_binding_mismatch')
-    if isinstance(name, str):
-        result['account']['name'] = name.strip()[:255]
+    result['account']['name'] = _account_name(name, binding)
+    result['verified_identity'] = binding.identity
 
     destination = probe(partial(setup.Destination, client, target))
     result['space']['name'] = destination.space_info['name']
@@ -218,8 +220,7 @@ def _read_overview(owner, deadline, result):
 def _overview_summary(config, *, setup_error=None):
     target = config.target
     data = config.to_dict()
-    account_type = {'service_account': 'Service account', 'connector': 'Legacy connector'}[target.binding.transport]
-    return {'configured': True, 'site': target.site, 'account': {'name': '', 'type': account_type},
+    return {'configured': True, 'site': target.site, 'account': {'name': '', 'type': 'Service account'},
             'space': {'name': '', 'key': target.space_key, 'url': target.site + '/wiki/spaces/' + target.space_key},
             'features': {'recall': config.features.recall, 'auto_write': config.features.auto_write},
             'auto_write_block_reason': _write_block(config, setup_error), 'writing_paused': False,
@@ -231,11 +232,6 @@ def _overview_summary(config, *, setup_error=None):
 @router.post('/status')
 def select_account(payload: dict, owner: Owner):
     mode = payload.get('transport')
-    if mode == 'connector' and payload.keys() <= {'transport', 'alias'}:
-        alias = payload.get('alias')
-        if 'alias' in payload and (not isinstance(alias, str) or not alias.strip()):
-            return _status_failure(profile.ALIAS_NOT_ACTIVE, _writing_paused())
-        return _status(owner, legacy=True, alias=alias.strip() if alias else None)
     if mode == 'service_account' and payload.keys() == {'transport', 'identity', 'site'}:
         return _status(owner, identity=payload['identity'], site=payload['site'])
     return _status_failure('invalid_connection_transport', _writing_paused())
@@ -243,9 +239,12 @@ def select_account(payload: dict, owner: Owner):
 
 def _status_failure(reason, paused):
     profile.report_connection_failure(reason)
-    state = {profile.CONNECTION_MISSING: 'disconnected', transport.ALIAS_REQUIRED: 'selection_required',
-             profile.ALIAS_NOT_ACTIVE: 'selection_required'}.get(reason, 'unavailable')
-    return {'connection': state, 'reason': reason, 'nodes': contracts.NODES, 'writing_paused': paused}
+    return {'connection': 'unavailable', 'reason': reason, 'nodes': contracts.NODES, 'writing_paused': paused}
+
+
+def _account_name(name, binding):
+    name = name.strip() if isinstance(name, str) else ''
+    return '' if name == binding.account_id else name[:255]
 
 
 def _status(owner, **selection):
@@ -253,7 +252,7 @@ def _status(owner, **selection):
     try:
         revision = profile.revision()
         client = profile.profile_client(**selection)
-        binding = client.identity()
+        binding, name = client.account_info()
     except transport.ConnectorError as error:
         return _status_failure(str(error), paused)
     except OSError:
@@ -267,18 +266,22 @@ def _status(owner, **selection):
     if saved is None or saved.target.site != binding.site:
         defaults = {}
     return {'connection': 'connected', 'draft': token, 'revision': revision,
-            'nodes': contracts.NODES, 'writing_paused': paused, 'transport': binding.transport, 'defaults': defaults}
+            'nodes': contracts.NODES, 'writing_paused': paused, 'defaults': defaults,
+            'account_name': _account_name(name, binding)}
 
 
 @router.get('/spaces')
 def spaces(draft: str, owner: Owner):
     try:
         _, client, binding = _draft(draft, owner)
+    except ValueError:
+        return _error('connection', 'Connection changed. Verify the service account again.')
+    try:
         return {'ok': True, 'spaces': setup.discover_spaces(client, binding)}
     except transport.ConnectionNeedsAttention:
-        return _error('connection', 'Connection changed. Refresh in the Connection step.')
-    except ValueError:
-        return _error('space', 'Could not list all current spaces. Refresh or retry.')
+        return _error('connection', 'Connection needs attention. Verify the service account again.')
+    except (OSError, ValueError):
+        return _error('space', 'Could not list all current spaces. Retry or check the connection.')
 
 
 @router.post('/validate')

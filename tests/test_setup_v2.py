@@ -2,8 +2,8 @@ import unittest
 
 from central_brain import contracts, onboarding
 from central_brain.setup_v2 import Destination, check, discover_spaces, draft_config, listing
-from central_brain.transport import Binding, Confluence, ConnectionNeedsAttention, ServiceBinding
-from test_connector import reply, user, SITE
+from central_brain.transport import ConnectionNeedsAttention, ServiceBinding
+from confluence_fixture import FixtureReader, reply, user, SITE
 
 
 class SetupV2Tests(unittest.TestCase):
@@ -15,15 +15,7 @@ class SetupV2Tests(unittest.TestCase):
             self.calls.append(name.split('__')[-1])
             return next(responses)
 
-        client = Confluence(dispatch, alias='example')
-        if changes.get('auto_write'):
-            original = client.identity
-
-            def identity():
-                bound = original()
-                return ServiceBinding('codex', bound.account_id, bound.site, 'fixture-cloud')
-
-            client.identity = identity
+        client = FixtureReader(dispatch, alias='example')
         return check(client, {
             'space_id': '1', 'space_key': 'KB', 'recall': False, 'auto_write': False, **changes,
         })
@@ -35,7 +27,7 @@ class SetupV2Tests(unittest.TestCase):
 
     def test_checked_empty_space_produces_v3_without_a_model_or_mutation(self):
         config = self.check([user(), reply(self.space), reply(self.search)])
-        self.assertEqual(config.target.binding, Binding('example', 'account-1', SITE))
+        self.assertEqual(config.target.binding, ServiceBinding('codex', 'account-1', SITE, 'fixture-cloud'))
         self.assertEqual(config.to_dict()['schema_version'], 3)
         self.assertEqual(contracts.ConfigV2.from_dict(config.to_dict()), config)
         self.assertEqual(self.calls, ['GET_CURRENT_USER', 'GET_SPACE_BY_ID', 'CQL_SEARCH'])
@@ -83,9 +75,9 @@ class SetupV2Tests(unittest.TestCase):
                 draft_config(binding, base | changes)
 
     def test_read_only_check_rejects_changed_expected_binding(self):
-        client = Confluence(lambda *args: user('changed'), alias='example')
+        client = FixtureReader(lambda *args: user('changed'), alias='example')
         with self.assertRaisesRegex(ConnectionNeedsAttention, 'connection_binding_mismatch'):
-            check(client, {}, expected=Binding('example', 'account-1', SITE))
+            check(client, {}, expected=ServiceBinding('codex', 'account-1', SITE, 'fixture-cloud'))
 
     def test_space_discovery_follows_only_valid_cursors_and_sorts(self):
         path = '/api/v2/spaces'
@@ -100,16 +92,16 @@ class SetupV2Tests(unittest.TestCase):
                     'base': SITE, 'next': SITE + '/wiki' + path + '?cursor=next&status=archived'}})
             return reply({'results': [self.space | {'id': '2', 'name': 'Archive'}], '_links': {'base': SITE}})
 
-        client = Confluence(dispatch, alias='example')
+        client = FixtureReader(dispatch, alias='example')
         options = discover_spaces(client, client.identity())
         self.assertEqual([row['id'] for row in options], ['2', '1'])
         self.assertEqual(requests[1], {'status': 'current', 'limit': 100, 'cursor': 'next', 'connector_alias': 'example'})
 
     def test_space_discovery_does_not_accept_changed_identity_or_duplicate_space(self):
-        client = Confluence(lambda name, *_: user() if name.endswith('GET_CURRENT_USER') else
+        client = FixtureReader(lambda name, *_: user() if name.endswith('GET_CURRENT_USER') else
                             reply({'results': [self.space, self.space], '_links': {'base': SITE}}), alias='example')
         with self.assertRaisesRegex(ConnectionNeedsAttention, 'connection_binding_mismatch'):
-            discover_spaces(client, Binding('example', 'changed', SITE))
+            discover_spaces(client, ServiceBinding('codex', 'changed', SITE, 'fixture-cloud'))
         with self.assertRaisesRegex(onboarding.SetupError, 'Inconsistent space listing'):
             discover_spaces(client, client.identity())
 
@@ -139,11 +131,11 @@ class SetupV2Tests(unittest.TestCase):
                 self.check([user(), reply(self.space | changes)])
 
     def test_destination_rejects_foreign_pages_and_cyclic_parents(self):
-        target = contracts.ConnectorTarget(Binding('example', 'account-1', SITE), '1', 'KB', {})
+        target = contracts.ConnectorTarget(ServiceBinding('codex', 'account-1', SITE, 'fixture-cloud'), '1', 'KB', {})
         page = {'id': '11', 'spaceId': '1', 'status': 'current', 'title': 'General', 'parentId': '11',
                 '_links': {'base': SITE}}
         responses = iter([reply(self.space), reply(page | {'spaceId': '2'}), reply(page)])
-        destination = Destination(Confluence(lambda *_: next(responses), alias='example'), target)
+        destination = Destination(FixtureReader(lambda *_: next(responses), alias='example'), target)
         with self.assertRaisesRegex(onboarding.SetupError, 'not a current page'):
             destination.page('11')
         with self.assertRaisesRegex(onboarding.SetupError, 'cyclic ancestry'):

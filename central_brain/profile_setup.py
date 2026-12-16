@@ -7,20 +7,16 @@ from dataclasses import dataclass, field
 import os
 from uuid import uuid4
 
-from .contracts import ConfigV2, RECALL_TIMEOUT_SECONDS
+from .contracts import ConfigV2, LEGACY_CONNECTOR_REMOVED, legacy_connector
 from .credential_file import CredentialFile
 from .onboarding import SetupError
 from .service_account import Session, https_request
 from .service_transport import ServiceConfluence
-from .transport import (ALIAS_REQUIRED, IDENTITIES, Binding, Confluence, ConnectionNeedsAttention,
-                        ServiceBinding, validate_account)
+from .transport import IDENTITIES, ConnectionNeedsAttention, validate_account, validate_site
 
 NAME = 'central-brain'
 GENERATION = 'central_brain_setup_generation'
 VERIFIED = 'central_brain_verified_settings'
-ALIAS_NOT_ACTIVE = 'connection_alias_not_active'
-CONNECTION_MISSING = 'connection_missing'
-ACCOUNT_PENDING = 'account_pending'
 _logger = logging.getLogger('central_brain.connection')
 
 
@@ -62,16 +58,12 @@ def _home():
     return get_hermes_home().resolve()
 
 
-def profile_client(binding=None, *, identity=None, site=None, legacy=False, alias=None, is_current=None, suspend=None):
-    if isinstance(binding, Binding):
-        return Confluence(alias=binding.alias)
-    if legacy:
-        return active_client(alias)
-    if isinstance(binding, ServiceBinding):
+def profile_client(binding=None, *, identity=None, site=None, is_current=None, suspend=None):
+    if binding is not None:
         identity, site = binding.identity, binding.site
     else:
         saved = setup_defaults()[0]
-        if saved is not None and isinstance(saved.target.binding, ServiceBinding):
+        if saved is not None:
             pinned = saved.target.binding
             if pinned.identity == identity and pinned.site == site:
                 binding = pinned
@@ -99,74 +91,6 @@ def report_connection_failure(reason):
     _logger.warning('Central Brain connection: %s', reason)
 
 
-def _connection_accounts():
-    try:
-        from tools.connectors import connectors_available
-        from tools.connectors.tool import manage_connections
-
-        ready = connectors_available()
-        raw = manage_connections({'action': 'status', 'kind': 'hosted', 'query': 'confluence'}) if ready else ''
-    except Exception:  # noqa: BLE001 -- Hermes host exceptions are not safe to expose.
-        raise ConnectionNeedsAttention('connection_status_lookup_failed') from None
-    if not ready:
-        raise ConnectionNeedsAttention('hosted_connectors_unavailable')
-
-    try:
-        result = json.loads(raw)
-        if 'error' in result:
-            raise ConnectionNeedsAttention('connector_gateway_status_error')
-        rows = [row for row in result['connectors'] if row.get('connector') == 'confluence']
-        if not rows:
-            raise ConnectionNeedsAttention(CONNECTION_MISSING)
-        row, = rows
-        if row.get('enabled') is False:
-            raise ConnectionNeedsAttention('connection_disabled')
-        if row.get('connected') is False:
-            reason = ACCOUNT_PENDING if row.get('connectionStatus') == 'pending' else CONNECTION_MISSING
-            raise ConnectionNeedsAttention(reason)
-        if row.get('connected') is not True or row.get('enabled') is not True:
-            raise ValueError
-        return _active_accounts(row.get('accounts'))
-    except ConnectionNeedsAttention:
-        raise
-    except (AttributeError, KeyError, TypeError, ValueError):
-        raise ConnectionNeedsAttention('connection_status_invalid') from None
-
-
-def _active_accounts(accounts):
-    if accounts is None:
-        raise ConnectionNeedsAttention('connection_accounts_unavailable')
-    if not isinstance(accounts, list):
-        raise TypeError
-    # Hermes' `active` boolean denotes its default, not all authorized accounts.
-    active = [item for item in accounts if item.get('status') == 'active' and not item.get('retired')]
-    if not active and accounts:
-        reason = ACCOUNT_PENDING if any(item.get('status') == 'pending' for item in accounts) else CONNECTION_MISSING
-        raise ConnectionNeedsAttention(reason)
-    return active
-
-
-def _saved_alias():
-    try:
-        binding = ConfigV2.from_dict(memory_config().get(NAME)).target.binding
-        return binding.alias if isinstance(binding, Binding) else None
-    except SetupError:
-        return None
-
-
-def active_client(alias=None):
-    accounts = _connection_accounts()
-    selected = _saved_alias() if alias is None else alias
-    if selected is not None:
-        if sum(item.get('alias') == selected for item in accounts) != 1:
-            raise ConnectionNeedsAttention(ALIAS_NOT_ACTIVE)
-        return Confluence(alias=selected)
-    if len(accounts) > 1:
-        raise ConnectionNeedsAttention(ALIAS_REQUIRED)
-    # Hermes can report a connected account without a named selector.
-    return Confluence(alias=accounts[0].get('alias') if accounts else None)
-
-
 def memory_config():
     from hermes_cli.config import load_config
     memory = load_config().get('memory')
@@ -179,10 +103,13 @@ def configured():
     memory = memory_config()
     if memory.get('provider') != NAME:
         raise SetupError('Central Brain is not selected')
+    settings = memory.get(NAME)
+    if legacy_connector(settings):
+        raise SetupError(LEGACY_CONNECTOR_REMOVED)
     generation = memory.get(GENERATION)
     if not isinstance(generation, str) or len(generation) != 32:
         raise SetupError('Run setup to activate Central Brain v2')
-    config = stored_config(memory.get(NAME))
+    config = stored_config(settings)
     if config.write_enabled and memory.get(VERIFIED) != write_confirmation(memory, config):
         raise SetupError('service_account_check_required')
     return config, generation
@@ -200,12 +127,30 @@ def write_confirmation(memory, config):
 
 
 def stored_config(settings):
-    # Older v2 setup persisted its 15-second default. Normalize only the
-    # previously valid range, in memory; never rewrite an active profile on read.
-    budget = settings.get('recall_timeout_seconds') if isinstance(settings, dict) else None
-    if type(budget) is int and RECALL_TIMEOUT_SECONDS < budget <= 15 and settings.get('schema_version') == 2:
-        settings = settings | {'recall_timeout_seconds': RECALL_TIMEOUT_SECONDS}
     return ConfigV2.from_dict(settings)
+
+
+def retired_site():
+    """Recover only a validated site hint from retired settings; never activate them."""
+    try:
+        settings = memory_config().get(NAME)
+    except SetupError:
+        return None, ''
+    if not legacy_connector(settings):
+        return None, ''
+    try:
+        site = settings['target']['binding']['site']
+        validate_site(site)
+    except (KeyError, TypeError, ConnectionNeedsAttention):
+        site = ''
+    return LEGACY_CONNECTOR_REMOVED, site
+
+
+def default_identity(provisioned, saved):
+    identity = None if saved is None else saved.target.binding.identity
+    if identity in provisioned:
+        return identity
+    return next(iter(provisioned)) if len(provisioned) == 1 else ''
 
 
 def setup_defaults():

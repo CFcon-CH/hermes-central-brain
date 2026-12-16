@@ -4,7 +4,7 @@ from functools import partial
 from .contracts import ConfigV2, ConnectorTarget, FeatureFlags, ModelTarget
 from .onboarding import NODES, SetupError, cql_string, cursor_link, node_map, numeric_id, obj, records
 from .service_transport import ServiceConfluence
-from .transport import ConnectionNeedsAttention, ServiceBinding, validate_account
+from .transport import ConnectionNeedsAttention, validate_account
 
 
 def _text(value):
@@ -31,8 +31,6 @@ def draft_config(binding, draft):
     if not fields <= draft.keys() <= fields | {'ranker', 'writer', 'nodes'}:
         raise SetupError('Incomplete or invalid setup draft')
     flags = FeatureFlags(draft['recall'], draft['auto_write'])
-    if flags.auto_write and not isinstance(binding, ServiceBinding):
-        raise ConnectionNeedsAttention('service_account_required')
     raw_nodes = obj(draft.get('nodes', {})) if flags.auto_write else {}
     if set(raw_nodes) - set(NODES) or any(not isinstance(value, str) for value in raw_nodes.values()):
         raise SetupError('Invalid space node mapping')
@@ -191,12 +189,12 @@ def check(client, draft, expected=None, progress=lambda stage, state: None):
     progress('search', 'passed')
     for name, page_id in config.target.nodes.items():
         try:
-            destination.node(name, page_id, verify_author=isinstance(binding, ServiceBinding))
+            destination.node(name, page_id, verify_author=True)
         except ValueError:
             progress(name, 'failed')
             raise
         progress(name, 'passed')
-    if not config.target.nodes and isinstance(binding, ServiceBinding):
+    if not config.target.nodes:
         progress('nodes', 'skipped')
     if needs_probes and not config.target.nodes:
         destination.page(numeric_id(destination.space.get('homepageId')))

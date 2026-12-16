@@ -11,7 +11,7 @@ from threading import BoundedSemaphore, Lock
 from agent.memory_provider import MemoryProvider, RecallStatus, spawn_context_thread
 from hermes_constants import get_hermes_home
 
-from .central_brain.contracts import Scope, TurnEvidence
+from .central_brain.contracts import LEGACY_CONNECTOR_REMOVED, Scope, TurnEvidence, legacy_connector
 from .central_brain.fact_journal import FactJournal
 from .central_brain.memory_mirror import admit_memory_write
 from .central_brain.mirror_publication import TrackedPublication
@@ -231,13 +231,14 @@ class CentralBrain(MemoryProvider):
         return []
 
     def get_status_config(self, provider_config) -> dict:
+        if legacy_connector(provider_config):
+            return {'connection': LEGACY_CONNECTOR_REMOVED,
+                    'configuration': 'Choose a provisioned service account in the setup wizard'}
         try:
             cfg = stored_config(provider_config)
         except SetupError:
             return {'configuration': 'missing or invalid; run the setup wizard'}
         status = 'needs attention' if _suspended(get_hermes_home()) else 'configured'
-        if cfg.features.auto_write and not cfg.write_enabled:
-            status = 'service_account_required'
         return {'recall_opt_in': cfg.features.recall, 'auto_write_opt_in': cfg.write_enabled, 'connection': status}
 
     def post_setup(self, hermes_home: str, config: dict) -> None:

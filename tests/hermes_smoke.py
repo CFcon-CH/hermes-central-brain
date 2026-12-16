@@ -98,12 +98,6 @@ class Fixture:
                                  'body': {'storage': {'value': '<p>A fixture page</p>'}}}
         self.mode = 'hits'
         self.tools = []
-        self.accounts = [{'connector': 'confluence', 'alias': ALIAS, 'status': 'active', 'active': True},
-                         {'connector': 'confluence', 'alias': 'other-fixture', 'status': 'pending', 'active': False}]
-
-    def list_connectors(self):
-        return [{'connector': 'confluence', 'enabled': True, 'connected': True}]
-
     def dispatch(self, name, arguments, request_id):
         tool = name.split('__')[-1]
         assert arguments['connector_alias'] == ALIAS
@@ -123,7 +117,8 @@ class Fixture:
                     rows = []
                 data = {'results': rows, 'size': len(rows), 'totalSize': len(rows), 'start': 0}
             case 'GET_PAGE_BY_ID':
-                data = {'42': self.node, '43': self.page}[arguments['id']]
+                data = {'9': self.node | {'id': '9', 'title': 'Homepage'}, '42': self.node,
+                        '43': self.page}[arguments['id']]
             case 'GET_LABELS_FOR_PAGE':
                 labels = [{'name': 'evidence-assumed', 'prefix': 'global'}]
                 if arguments['id'] == self.page['id']:
@@ -158,7 +153,7 @@ def desktop(home, fixture, *, service_setup=False):
     with TestClient(app) as client:
         assert client.get(prefix + '/status').status_code == 401
         assert client.get(prefix + '/overview').status_code == 401
-        selection = {'transport': 'connector', 'alias': ALIAS}
+        selection = {'transport': 'service_account', 'identity': 'codex', 'site': fixture.site}
         legacy = {'transport': 'connector'}
         client.headers['X-Fixture-Owner'] = 'allowed'
         response = client.get(prefix + '/overview')
@@ -176,17 +171,15 @@ def desktop(home, fixture, *, service_setup=False):
         status = client.get(prefix + '/status')
         assert status.status_code == 200 and status.headers['cache-control'] == 'no-store'
         assert status.json()['connection'] == 'service_selection'
-        assert client.post(prefix + '/status', json=legacy).json()['connection'] == 'connected'
-        fixture.accounts[0]['active'] = False
-        fixture.accounts[1].update(status='active', active=True)
+        assert status.json()['identity_input'] == 'codex'
         failure = client.post(prefix + '/status', json=legacy).json()
-        assert failure['connection'] == 'selection_required' and failure['reason'] == 'ALIAS_REQUIRED', failure
-        assert not {'alias', 'draft'} & failure.keys()
+        assert failure['reason'] == 'invalid_connection_transport' and 'draft' not in failure
         assert client.post(prefix + '/status', json=selection, headers={'X-Fixture-Owner': ''}).status_code == 401
         status = client.post(prefix + '/status', json=selection)
         assert status.status_code == 200 and status.headers['cache-control'] == 'no-store'
         initial = status.json()
-        assert initial['connection'] == 'connected', initial
+        assert initial['connection'] == 'connected' and initial['account_name'] == 'Fixture Service', initial
+        assert 'account_id' not in initial
         slug = initial['draft']
         assert not client.get(prefix + '/spaces', params={'draft': slug}, headers={'X-Fixture-Owner': 'other'}).json()['ok']
         choice, = client.get(prefix + '/spaces', params={'draft': slug}).json()['spaces']
@@ -199,7 +192,7 @@ def desktop(home, fixture, *, service_setup=False):
         assert client.post(prefix + '/apply', json=payload).json()['result'] == 'rejected'
         assert client.post(prefix + '/apply', json=payload | {'consent': True}).json()['result'] == 'saved'
         assert client.get(prefix + '/result', params={'draft': slug, 'operation': operation}).json()['result'] == 'saved'
-        assert client.post(prefix + '/status', json=legacy).json()['connection'] == 'connected'
+        assert client.get(prefix + '/status').json()['identity_input'] == 'codex'
 
 
 def fixture_credential_reason(plugin, path):
@@ -217,7 +210,7 @@ def fixture_credential_reason(plugin, path):
 def setup_cli(fixture, plugin, credential, *, omit_scope):
     from hermes_cli.main import main
 
-    answers = ['', 'codex', fixture.site, fixture.space['id'], 'yes', 'yes', 'fixture', 'ranking', 'fixture', 'writing',
+    answers = ['codex', fixture.site, '1', 'yes', 'yes', 'fixture', 'ranking', 'fixture', 'writing',
                '', '', '', '', '', '42', 'CHECK', 'APPLY']
     with (patch('builtins.input', side_effect=answers), redirect_stdout(StringIO()) as transcript,
           patch.object(sys, 'argv', ['hermes', 'memory', 'setup', 'central-brain'])):
@@ -376,23 +369,17 @@ def child(index):
     server, thread, opener, grants = oauth_fixture(fixture, omit_scope=omit_scope)
     try:
         with (patch('socket.socket.connect', new=loopback_connect),
-              patch.object(OpenerDirector, 'open', opener),
-              patch('tools.connectors.dispatch_connector_call', side_effect=fixture.dispatch) as legacy,
-              patch('tools.connectors.connectors_available', return_value=True),
-              patch('tools.connectors.managed.managed_client', return_value=fixture),
-              patch('tools.connectors.managed.portal_accounts', return_value=fixture.accounts)):
+              patch.object(OpenerDirector, 'open', opener)):
             desktop(home, fixture)
-            legacy.reset_mock()
             setup_cli(fixture, home / 'plugins' / 'central-brain', credential, omit_scope=omit_scope)
             desktop(home, fixture, service_setup=True)
             native_hooks(fixture)
             assert grants
-            legacy.assert_not_called()
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
-    print('Disposable profile: legacy Desktop setup, OAuth setup, authenticated overview, native recall, writer and mirror passed')
+    print('Disposable profile: service-account Desktop and terminal setup, authenticated overview, native recall, writer and mirror passed')
 
 
 def provision_fixture(directory):

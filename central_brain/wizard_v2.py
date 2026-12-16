@@ -2,13 +2,9 @@
 from uuid import uuid4
 
 from .onboarding import NODES, SetupError
-from .profile_setup import ALIAS_NOT_ACTIVE, report_connection_failure, service_accounts, setup_defaults
+from .profile_setup import default_identity, report_connection_failure, retired_site, service_accounts, setup_defaults
 from .setup_v2 import discover_spaces
-from .transport import ALIAS_REQUIRED, ConnectorError, ServiceBinding
-
-ACCOUNTS_HELP = 'Check accounts with hermes connectors accounts confluence.'
-CONNECT_HELP = 'Check profile-local service-account provisioning or explicitly choose legacy read-only.'
-
+from .transport import ConnectorError
 
 def _yes(ask, title):
     answer = ask(title + ' [y/N] ').strip().casefold()
@@ -21,30 +17,14 @@ def _model(ask, kind, default):
     return {key: ask(f'{kind} {key}: ') or default.get(key, '') for key in ('provider', 'model')}
 
 
-def _select_connection(client_factory, ask, say, saved):
-    mode = ask('Connection transport [service_account/connector, default service_account]: ').strip()
-    if mode in ('', 'service_account'):
-        available = ', '.join(service_accounts()) or 'none'
-        identity = ask(f'Provisioned identity ({available}; no default): ').strip()
-        site = ask('Canonical HTTPS Confluence site (blank retains saved site): ').strip()
-        if not site and saved is not None:
-            site = saved.target.site
-        client = client_factory(identity=identity, site=site)
-        return client, client.identity()
-    if mode != 'connector':
-        raise SetupError('Unknown connection transport')
-    try:
-        client = client_factory(legacy=True)
-        return client, client.identity()
-    except ConnectorError as error:
-        reason = str(error)
-        if reason not in (ALIAS_REQUIRED, ALIAS_NOT_ACTIVE):
-            raise
-        report_connection_failure(reason)
-        say(f'Choose a Confluence account ({reason}). {ACCOUNTS_HELP}')
-        alias = ask('Confluence account alias: ').strip()
-        client = client_factory(legacy=True, alias=alias)
-        return client, client.identity()
+def _select_connection(client_factory, ask, saved, site_hint):
+    accounts = service_accounts()
+    default = default_identity(accounts, saved)
+    available = ', '.join(accounts) or 'none'
+    identity = ask(f'Provisioned identity ({available}; default: {default or "none"}): ').strip() or default
+    site = ask('Canonical HTTPS Confluence site (blank retains saved site): ').strip()
+    client = client_factory(identity=identity, site=site or site_hint)
+    return client, client.identity()
 
 
 def terminal_setup(service, client_factory, profile, *, ask=input, say=print):
@@ -52,28 +32,35 @@ def terminal_setup(service, client_factory, profile, *, ask=input, say=print):
     try:
         revision = service.revision()
         saved, defaults = setup_defaults()
-        client, binding = _select_connection(client_factory, ask, say, saved)
+        reason, site_hint = retired_site()
+        if reason:
+            say('The legacy connector was removed. Choose a provisioned service account.')
+        if saved is not None:
+            site_hint = saved.target.site
+        client, binding = _select_connection(client_factory, ask, saved, site_hint)
         say('Confluence read connection verified.')
         choices = discover_spaces(client, binding)
         if not choices:
             raise SetupError('No current Confluence spaces are accessible')
-        for row in choices:
-            say(f"{row['name']} ({row['key']}) · {row['id']}")
-        selected = ask('Space ID (blank retains saved selection): ').strip()
+        numbered = {str(i): row for i, row in enumerate(choices, 1)}
         same_site = saved is not None and saved.target.site == binding.site
-        if same_site and not selected:
-            selected = defaults['space_id']
-        choice = next((row for row in choices if row['id'] == selected), None)
-        if choice is None:
-            raise SetupError('Select an accessible space by ID')
+        preselected = ''
+        for number, row in numbered.items():
+            say(f"{number}. {row['name']} ({row['key']})")
+            if same_site and (row['id'], row['key']) == (defaults['space_id'], defaults['space_key']):
+                preselected = number
+        selected = ask(f'Select space by number (default: {preselected or "none"}): ').strip() or preselected
+        if selected not in numbered:
+            raise SetupError('Select a listed space')
+        choice = numbered[selected]
         recall = _yes(ask, 'Enable Auto-Recall?')
-        write = isinstance(binding, ServiceBinding) and _yes(ask, 'Enable Auto-Write?')
+        write = _yes(ask, 'Enable Auto-Write?')
         draft = {'space_id': choice['id'], 'space_key': choice['key'], 'recall': recall, 'auto_write': write}
         if recall or write:
             draft['ranker'] = _model(ask, 'Recall model', defaults.get('ranker', {}))
         if write:
             draft['writer'] = _model(ask, 'Writer model', defaults.get('writer', {}))
-            old_nodes = defaults['nodes'] if same_site and selected == defaults['space_id'] else {}
+            old_nodes = defaults['nodes'] if preselected and selected == preselected else {}
             draft['nodes'] = _nodes(ask, old_nodes)
         if ask('Type CHECK to verify this draft without writing to Confluence: ').strip() != 'CHECK':
             say('Setup cancelled; nothing saved.')
@@ -100,7 +87,7 @@ def terminal_setup(service, client_factory, profile, *, ask=input, say=print):
     except ConnectorError as error:
         reason = str(error)
         report_connection_failure(reason)
-        say(f'Connection needs attention ({reason}). {CONNECT_HELP} {ACCOUNTS_HELP} Nothing saved.')
+        say(f'Connection needs attention ({reason}). Check profile-local service-account provisioning. Nothing saved.')
     except (SetupError, OSError):
         say('Setup could not verify the selected settings. Nothing saved.')
     finally:

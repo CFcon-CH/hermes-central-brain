@@ -2,7 +2,7 @@
 
 Enable **Auto-Recall** in Desktop setup or `hermes memory setup central-brain` if you want current-turn source links from the selected Confluence space. Auto-Write does not have to be enabled. Specify a Hermes ranker provider/model and authorize it through the [Hermes LLM gate](OBSERVATION-WRITER.md#Admission-and-model-routes). Apply, restart any gateway, and start a new session.
 
-Recall reads through the one checked transport for the profile: the selected OAuth service account or an explicitly retained legacy Hermes connector. It never switches credentials after an authorization, tenant or pagination failure. A publication hold does not by itself block independently verified recall.
+Recall reads only through the OAuth service account checked for the profile. Old connector profiles must be set up again before recall runs. It never switches credentials after an authorization, tenant or pagination failure. A publication hold does not by itself block independently verified recall.
 
 If an OAuth grant omits `scope`, setup verifies the required read operations with GET probes, including a current page in the selected space. A denied probe blocks Check; the absence of `scope` alone does not.
 
@@ -22,6 +22,6 @@ Recall spends at most 6.25 seconds on candidate retrieval, and less if the overa
 
 The model gets one ranking attempt only if at least 1.5 seconds remain before the ranking cutoff, which leaves 250 ms for rendering and return. If the model cannot return a valid answer by that cutoff or is skipped, recall keeps only verified candidates with at least one query word in the title. It orders them by the number of distinct matching words, breaking ties in CQL order. A valid model response selecting nothing is not replaced. A profile scope rejection returns no hits, even when ranking is skipped. Running host calls cannot be forcibly cancelled: their late replies are ignored and in-flight work is capped.
 
-Recall emits at most three locators in 768 UTF-8 bytes, including the context wrapper. An unavailable connector, incomplete search without hits, or late result adds no text. `last_recall` distinguishes `disabled`, `privacy_skip`, `unavailable`, `verified_empty`, and `hits`. Its local-only `ranking` field is `model`, `lexical`, or unset; `ranking_reason` records `budget`, `ranker_timeout_or_busy`, or `ranker_unavailable` for lexical fallback, even if no title matches. These diagnostics are not injected. The receipt records the provider result, not whether the host injected it, and is kept only in RAM for the current turn.
+Recall emits at most three locators in 768 UTF-8 bytes, including the context wrapper. An unavailable connection, incomplete search without hits, or late result adds no text. `last_recall` distinguishes `disabled`, `privacy_skip`, `unavailable`, `verified_empty`, and `hits`. Its local-only `ranking` field is `model`, `lexical`, or unset; `ranking_reason` records `budget`, `ranker_timeout_or_busy`, or `ranker_unavailable` for lexical fallback, even if no title matches. These diagnostics are not injected. The receipt records the provider result, not whether the host injected it, and is kept only in RAM for the current turn.
 
 See [Search](SEARCH.md) for the adapter and [README](README.md#tests) for the test commands.
