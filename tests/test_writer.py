@@ -48,6 +48,12 @@ class WriterTests(unittest.TestCase):
             'The pwd is plumb-crane-ivory-mantle-dusk.',
             'The TOKEN_value is plumb-crane-ivory-mantle-dusk.',
             'The password policy applies here.',
+            'The api tokens are stored in the gateway config.',
+            'The secrets are rotated by the platform team.',
+            'passwords: rotate them every quarter for the hub.',
+            'The passphrases must be rotated quarterly.',
+            'The api_keys setting is managed centrally.',
+            'The private keys must be rotated quarterly.',
         ):
             with self.subTest(brief=brief):
                 self.assertFalse(safe_brief(brief))
