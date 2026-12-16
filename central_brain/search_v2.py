@@ -137,10 +137,10 @@ class ConnectorSearch(BoundSearch):
             if self._check_scope is not None:
                 self._check_scope()
             return outcome
-        ranked = self.ranker.rank_candidates(query, limit, deadline, candidates, incomplete)
-        if self.for_write and ranked.truncated:
+        if self.for_write and incomplete:
             raise SearchFailure(INCOMPLETE_SEARCH)
-        return ranked
+        return self.ranker.rank_candidates(query, limit, deadline, candidates, incomplete,
+                                           cap_selections=self.for_write)
 
     def _pool(self, query, deadline):
         condition, query_cut = ('', False) if self.for_write else text_filter(query)
@@ -160,7 +160,7 @@ class ConnectorSearch(BoundSearch):
             raise SearchFailure('connection_needs_attention') from None
         except TimeoutError:
             raise SearchFailure('timeout') from None
-        if self.for_write and not candidates:
+        if self.for_write and rows and not candidates:
             raise SearchFailure(INCOMPLETE_SEARCH)
         return candidates, query_cut or more or skipped
 

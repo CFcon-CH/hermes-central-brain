@@ -60,13 +60,51 @@ class SearchV2Tests(unittest.TestCase):
         self.assertEqual(ranked.state.value, 'verified_empty')
         self.assertEqual(self.calls[-1]['candidates'][0]['id'], '12')
 
-    def test_writer_refuses_empty_or_unverified_pool(self):
-        for case in ('empty', 'unmanaged', 'wrong_parent', 'withdrawn'):
+    def test_writer_can_create_first_page_after_verified_empty_inventory(self):
+        from test_writer import CFG, TURN, model
+
+        from central_brain.observation_runtime import run_observation
+
+        destination = publisher_fixtures.PublisherV2Tests()
+        destination.setUp()
+        config = replace(destination.config, writer=CFG.writer)
+        client = publisher_fixtures.FakePublisherClient(destination.dispatch, alias='example')
+        rank = Mock()
+        search = ConnectorSearch(config, destination.scope, client, rank, for_write=True)
+        publisher = publisher_fixtures.Publisher(config, destination.scope, client, reserve=lambda *_: True)
+        brief = destination.finding.observation
+        evidence = replace(TURN, scope=destination.scope, sanitized_brief=brief)
+        complete = model({'findings': [{'quote': brief, 'node': 'Operations'}]})
+
+        receipt = run_observation(config, destination.scope, evidence, complete, lambda: publisher,
+                                  search=search, is_current=lambda: True, deadline=time.monotonic() + 30)
+
+        rank.assert_not_called()
+        complete.assert_called_once()
+        self.assertFalse(receipt.duplicate)
+        self.assertEqual([op for op, _ in destination.calls].count('CREATE_PAGE'), 1)
+        searches = [args['cql'] for op, args in destination.calls if op == 'CQL_SEARCH']
+        self.assertIn(' AND label = "type-observation"', searches[0])
+        self.assertTrue(any(' AND title = ' in cql for cql in searches[1:]))
+
+    def test_writer_refuses_inconsistent_empty_inventory(self):
+        fixture = self.fixture()
+        dispatch = fixture.dispatch
+
+        def read(name, args, request_id):
+            if name.endswith('CQL_SEARCH'):
+                return reply({'results': [], 'size': 0, 'start': 0, 'totalSize': 1, '_links': fixture.origin})
+            return dispatch(name, args, request_id)
+
+        fixture.dispatch = read
+        self.assertEqual(self.query(fixture, for_write=True).reason, 'incomplete_search')
+        self.assertFalse(self.calls)
+
+    def test_writer_refuses_unverified_pool(self):
+        for case in ('unmanaged', 'wrong_parent', 'withdrawn'):
             with self.subTest(case=case):
                 fixture = self.fixture()
-                if case == 'empty':
-                    fixture.labels.remove('type-observation')
-                elif case == 'unmanaged':
+                if case == 'unmanaged':
                     fixture.known['body']['storage']['value'] = '<p>Unmanaged title</p>'
                 elif case == 'wrong_parent':
                     fixture.known['parentId'] = '10'
@@ -75,7 +113,7 @@ class SearchV2Tests(unittest.TestCase):
                 self.assertEqual(self.query(fixture, for_write=True).reason, 'incomplete_search')
                 self.assertFalse(self.calls)
 
-    def test_writer_refuses_ranker_hits_that_would_be_truncated(self):
+    def test_writer_keeps_top_three_in_ranker_order(self):
         fixture = self.fixture()
         dispatch = fixture.dispatch
 
@@ -90,9 +128,23 @@ class SearchV2Tests(unittest.TestCase):
             return dispatch(name, args, request_id)
 
         fixture.dispatch = read
-        result = self.query(fixture, for_write=True, ranker_answer='{"selections":[1,2,3,4]}')
+        answer = '{"selections":[4,2,1,3]}'
+        result = self.query(fixture, for_write=True, ranker_answer=answer)
         self.assertEqual(len(self.calls), 1)
-        self.assertEqual((result.hits, result.reason), ((), 'incomplete_search'))
+        self.assertEqual([hit.page_id for hit in result.hits], ['15', '13', '12'])
+        self.assertFalse(result.truncated)
+
+        invalid = self.query(fixture, for_write=True, ranker_answer='{"selections":[4,2,1,99]}')
+        self.assertEqual(invalid.reason, 'ranker_invalid_response')
+        self.assertTrue(self.query(fixture, ranker_answer=answer).truncated)
+
+    def test_writer_refuses_partial_pool_before_ranking(self):
+        fixture = self.fixture()
+        # Even with a verified hit, a skipped candidate must not reach the writer.
+        candidate = Candidate(fixture.scope, '12', SITE + '/wiki/pages/viewpage.action?pageId=12', 'Verified')
+        with patch.object(ConnectorSearch, '_candidates', return_value=([candidate], True)):
+            self.assertEqual(self.query(fixture, for_write=True).reason, 'incomplete_search')
+        self.assertFalse(self.calls)
 
     def test_writer_ranker_miss_does_not_skip_exact_duplicate_check(self):
         from central_brain.observation_runtime import run_observation

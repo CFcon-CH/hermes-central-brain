@@ -105,7 +105,7 @@ class ModelSearch:
         self.rank = no_ranker if rank is None else rank
 
 
-    def rank_candidates(self, query, limit, deadline, candidates, incomplete):
+    def rank_candidates(self, query, limit, deadline, candidates, incomplete, *, cap_selections=False):
         chosen = []
         if candidates:
             messages = [
@@ -126,4 +126,6 @@ class ModelSearch:
                 raise SearchFailure(ranker_failure(error)) from None
             remaining(deadline)
             chosen = selections(answer, candidates)
+        if cap_selections:
+            chosen = chosen[:limit]
         return finish(chosen, limit=limit, incomplete=incomplete)
