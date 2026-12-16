@@ -244,6 +244,114 @@ class HostTests(unittest.TestCase):
                 self.assertEqual(api.overview(OWNER)['reason'], reason)
         self.dispatch.assert_not_called()
 
+    def test_overview_reports_profile_and_probe_exceptions_without_private_details(self):
+        self.seed()
+        api = self.dashboard()
+        for method, error, reason in [
+            ('configured', OSError('private path'), 'connection_profile_io_error'),
+            ('profile_client', TypeError('private detail'), 'confluence_response_invalid'),
+            ('profile_client', KeyError('private key'), 'confluence_response_invalid'),
+        ]:
+            with self.subTest(method=method, error=type(error)), patch.object(api.profile, method, side_effect=error):
+                result = api.overview(OWNER)
+                self.assertEqual((result['connection'], result['reason']), ('error', reason))
+                self.assertNotIn('private', str(result))
+        with patch.object(api.ServiceConfluence, 'account_info', return_value=None):
+            result = api.overview(OWNER)
+        self.assertEqual(result['reason'], 'confluence_response_invalid')
+        self.assertTrue(result['configured'])
+
+    def test_overview_reads_the_current_generation_hold_even_when_disconnected(self):
+        self.seed()
+        api = self.dashboard()
+        with patch.object(api.profile, 'profile_client', side_effect=api.transport.ConnectorError('read_unavailable')):
+            self.assertFalse(api.overview(OWNER)['writing_paused'])
+            api.runtime.Journal(self.home).suspend('a' * 32)
+            result = api.overview(OWNER)
+        self.assertTrue(result['writing_paused'])
+        self.assertEqual(result['connection'], 'error')
+        self.assertTrue(result['features']['auto_write'])
+
+    def test_overview_passes_one_eight_second_deadline_to_all_service_reads(self):
+        self.seed()
+        api = self.dashboard()
+        clock = [100.0]
+        deadlines = []
+
+        def run(deadline, operation):
+            deadlines.append(deadline)
+            clock[0] += 1
+            return operation()
+
+        with patch.object(api, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(api._overview_calls, 'call', side_effect=run), \
+             patch.object(api.ServiceConfluence, 'budget', autospec=True, return_value=nullcontext()) as budget:
+            self.assertEqual(api.overview(OWNER)['connection'], 'connected')
+        self.assertTrue(deadlines)
+        self.assertEqual(set(deadlines), {108.0})
+        self.assertEqual([call.args[1] for call in budget.call_args_list], [108.0] * 4)
+
+    def test_overview_skips_a_count_after_deadline_and_retries_it_on_refresh(self):
+        self.seed()
+        api = self.dashboard()
+        clock = [100.0]
+        conditions = []
+        count = api.setup.Destination.search_page
+
+        def search(destination, condition, **kwargs):
+            conditions.append(condition)
+            total = count(destination, condition, **kwargs)
+            if len(conditions) == 1:
+                clock[0] = 108.0
+            return total
+
+        with patch.object(api, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(api.search, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(api.ServiceConfluence, 'budget', return_value=nullcontext()), \
+             patch.object(api.setup.Destination, 'search_page', search):
+            result = api.overview(OWNER)
+            self.assertEqual(result['connection'], 'connected')
+            for field in ('managed_pages', 'observations'):
+                self.assertEqual(result[field], {'reason': 'confluence_timeout'})
+            self.assertEqual(conditions, [' AND label = "cb-managed"'])
+            result = api.overview(OWNER)
+        self.assertEqual(result['observations'], {'total': 0})
+        self.assertEqual(result['managed_pages'], {'total': 0})
+        self.assertEqual(conditions[1:], [' AND label = "cb-managed"', ' AND label = "type-observation"'])
+
+    def test_overview_caches_successful_counts_by_generation_until_sixty_seconds(self):
+        self.seed(**{'central-brain': LEGACY_CFG.to_dict()})
+        api = self.dashboard()
+        clock = [100.0]
+
+        def read(name, params, request_id):
+            if name.endswith('__GET_CURRENT_USER'):
+                binding = LEGACY_CFG.target.binding
+                return reply({'type': 'known', 'accountId': binding.account_id, '_links': {'base': binding.site}},
+                             alias=params.get('connector_alias'))
+            return self.connector(name, params, request_id)
+
+        self.dispatch.side_effect = read
+
+        def reads(owner=OWNER):
+            self.dispatch.reset_mock()
+            result = api.overview(owner)
+            self.assertEqual(result['connection'], 'connected', result.get('reason'))
+            self.assertEqual(result['observations'], {'total': 0})
+            return [call.args[0].split('__')[-1] for call in self.dispatch.call_args_list]
+
+        with patch.object(api, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(api.search, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(api, '_overview_count_capacity', 4):
+            self.assertEqual(reads().count('CQL_SEARCH'), 2)
+            clock[0] += 59
+            self.assertEqual(reads(), ['GET_CURRENT_USER', 'GET_SPACE_BY_ID'])
+            self.assertEqual(reads(api.DraftOwner('interactive', 'fixture', user_id='other')).count('CQL_SEARCH'), 2)
+            clock[0] += 1
+            self.assertEqual(reads().count('CQL_SEARCH'), 2)
+            self.seed(**{'central-brain': LEGACY_CFG.to_dict(), 'central_brain_setup_generation': 'b' * 32})
+            self.assertEqual(reads().count('CQL_SEARCH'), 2)
+
     def service_wire(self, profile, *, alias='fixture', account=SERVICE.account_id):
         contract = sys.modules[profile.__package__ + '.service_transport']
         self.enterContext(patch.object(profile, 'https_request', service_fixture(self.dispatch, contract.PUBLISH_SCOPES,

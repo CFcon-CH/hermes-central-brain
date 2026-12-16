@@ -107,8 +107,8 @@ class Destination:
         reader = client.publication_read if publication and isinstance(client, ServiceConfluence) else client.read
         self.read = lambda operation, **args: reader(operation, args, site=target.site)
         self.space = self.read('GET_SPACE_BY_ID', id=target.space_id)
-        info = _space_info(self.space)
-        if info['id'] != target.space_id or info['key'] != target.space_key:
+        self.space_info = _space_info(self.space)
+        if self.space_info['id'] != target.space_id or self.space_info['key'] != target.space_key:
             raise SetupError('Confluence space binding mismatch')
 
     def page(self, page_id, *, version=None):
