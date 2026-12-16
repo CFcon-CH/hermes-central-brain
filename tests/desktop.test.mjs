@@ -41,7 +41,19 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
 const overview = { configured: true, connection: 'connected', account: { name: 'Fixture Service', type: 'Service account' },
   site: 'https://brain.example', space: { name: 'Fixture', key: 'OBS', url: 'https://brain.example/wiki/spaces/OBS' },
   features: { recall: true, auto_write: false }, ranker: { provider: 'fixture', model: 'ranking' }, writer: null,
-  managed_pages: { total: 0 }, observations: { total: 19 } };
+  managed_pages: { total: 0 }, observations: { total: 19 }, space_pages: { total: 200 } };
+
+test('overview labels each page count and puts the setup hint below the managed value', async () => {
+  const ui = fixture({ overview: () => overview }, Settings);
+  ui.draw();
+  await flush();
+  const [managed, hint] = ui.row('Pages written by Central Brain').props.children;
+  assert.equal(managed.props.children, 0);
+  assert.equal(hint.type, 'small');
+  assert.equal(hint.props.children, 'since the plugin was set up');
+  assert.equal(ui.row('Observation pages'), 19);
+  assert.equal(ui.row('All pages in space'), 200);
+});
 
 test('configured profile opens on the overview and launches setup only on request', async () => {
   const ui = fixture({ overview: () => overview }, Settings);
@@ -108,12 +120,28 @@ test('overview keeps known settings visible when connection and counts cannot be
   const ui = fixture({ overview: () => ({ ...overview, connection: 'error', reason: 'connection_binding_mismatch',
     account: { ...overview.account, name: '' }, space: { ...overview.space, name: '' },
     features: { recall: false, auto_write: true }, writer: { provider: 'fixture', model: 'writing' },
-    managed_pages: { reason: 'confluence_timeout' } }) }, Settings);
+    managed_pages: { reason: 'confluence_timeout' }, space_pages: { reason: 'connection_not_verified' } }) }, Settings);
   ui.draw();
   await flush();
   for (const text of ['Connection failed', 'Reason: connection_binding_mismatch', 'Service account',
     'OBS', 'On', 'Off', 'fixture / writing', 'Unavailable (confluence_timeout)', 19]) ui.text(text);
+  assert.equal(ui.row('All pages in space'), 'Unavailable (connection_not_verified)');
   assert.equal(ui.button('Change setup').disabled, false);
+});
+
+test('overview shows the space count failure without hiding the other counts', async () => {
+  const ui = fixture({ overview: () => ({ ...overview, space_pages: { reason: 'confluence_timeout' } }) }, Settings);
+  ui.draw();
+  await flush();
+  assert.equal(ui.row('All pages in space'), 'Unavailable (confluence_timeout)');
+  assert.equal(ui.row('Observation pages'), 19);
+});
+
+test('overview still renders when an older backend does not return a space count', async () => {
+  const ui = fixture({ overview: () => ({ ...overview, space_pages: undefined }) }, Settings);
+  ui.draw();
+  await flush();
+  assert.equal(ui.row('All pages in space'), 'Unavailable (count_not_supported)');
 });
 
 test('overview distinguishes saved Auto-Write from writing blocked by setup', async () => {

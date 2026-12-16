@@ -131,7 +131,7 @@ class HostTests(unittest.TestCase):
         self.service_wire(api.profile)
         return api
 
-    def test_overview_is_read_only_and_counts_the_two_labels(self):
+    def test_overview_is_read_only_and_counts_labeled_pages_and_the_whole_space(self):
         self.seed(**{'central-brain': LEGACY_CFG.to_dict()})
         api = self.dashboard()
 
@@ -141,14 +141,15 @@ class HostTests(unittest.TestCase):
                 return reply(data | {'displayName': 'Fixture Reader'}, alias=params.get('connector_alias'))
             if name.endswith('__CQL_SEARCH'):
                 self.assertEqual(params['limit'], 1)
-                self.assertIn(params['cql'], ['type = page AND space = "TEST" AND label = "cb-managed"',
-                                              'type = page AND space = "TEST" AND label = "type-observation"'])
-                managed = 'cb-managed' in params['cql']
-                rows = [{'content': {'id': '42', 'space': SPACE, 'type': 'page', 'status': 'current'}}] if managed else []
+                totals = {'type = page AND space = "TEST" AND label = "cb-managed"': 15,
+                          'type = page AND space = "TEST" AND label = "type-observation"': 0,
+                          'type = page AND space = "TEST"': 9001}
+                total = totals[params['cql']]
+                rows = [{'content': {'id': '42', 'space': SPACE, 'type': 'page', 'status': 'current'}}] if total else []
                 links = {'base': LEGACY_CFG.target.site}
-                if managed:
+                if total:
                     links['next'] = '/rest/api/search?cursor=fixture'
-                return reply({'totalSize': 15 if managed else 0, 'results': rows, 'size': len(rows),
+                return reply({'totalSize': total, 'results': rows, 'size': len(rows),
                               'start': 0, '_links': links}, alias=params.get('connector_alias'))
             return self.connector(name, params, request_id)
 
@@ -161,6 +162,7 @@ class HostTests(unittest.TestCase):
         self.assertEqual(result['space'], {'name': SPACE['name'], 'key': SPACE['key'],
                                            'url': LEGACY_CFG.target.site + '/wiki/spaces/TEST'})
         self.assertEqual((result['managed_pages'], result['observations']), ({'total': 15}, {'total': 0}))
+        self.assertEqual(result['space_pages'], {'total': 9001})
         self.assertNotIn('account_id', json.dumps(result))
         self.save_config.assert_not_called()
         self.assertEqual(list(self.home.iterdir()), [self.path])
@@ -179,7 +181,7 @@ class HostTests(unittest.TestCase):
         api = self.dashboard()
         for bad_total in (None, True, -1):
             def read(name, params, request_id):
-                if name.endswith('__CQL_SEARCH') and 'type-observation' in params['cql']:
+                if name.endswith('__CQL_SEARCH') and 'label = "cb-managed"' not in params['cql']:
                     return reply({'totalSize': bad_total, 'results': [], 'size': 0, '_links': {'base': CFG.target.site}})
                 return self.connector(name, params, request_id)
 
@@ -193,6 +195,7 @@ class HostTests(unittest.TestCase):
                 self.assertEqual(result['writer'], CFG.to_dict()['writer'])
                 self.assertEqual(result['managed_pages'], {'total': 0})
                 self.assertEqual(result['observations'], {'reason': 'Incomplete or inconsistent CQL results'})
+                self.assertEqual(result['space_pages'], {'reason': 'Incomplete or inconsistent CQL results'})
         self.save_config.assert_not_called()
         self.assertEqual(list(self.home.iterdir()), [self.path])
 
@@ -208,6 +211,7 @@ class HostTests(unittest.TestCase):
         self.assertEqual(result['reason'], 'service_account_check_required')
         self.assertTrue(result['features']['auto_write'])
         self.assertEqual(result['auto_write_block_reason'], 'service_account_check_required')
+        self.assertEqual(result['space_pages'], {'reason': 'connection_not_verified'})
         self.dispatch.assert_not_called()
 
     def test_overview_refuses_mismatched_identity_and_space(self):
@@ -227,7 +231,9 @@ class HostTests(unittest.TestCase):
 
             self.dispatch.side_effect = read
             with self.subTest(reason=reason):
-                self.assertEqual(api.overview(OWNER)['reason'], reason)
+                result = api.overview(OWNER)
+                self.assertEqual(result['reason'], reason)
+                self.assertEqual(result['space_pages'], {'reason': 'connection_not_verified'})
 
     def test_overview_handles_unavailable_client_and_failed_probes(self):
         self.seed()
@@ -289,7 +295,7 @@ class HostTests(unittest.TestCase):
             self.assertEqual(api.overview(OWNER)['connection'], 'connected')
         self.assertTrue(deadlines)
         self.assertEqual(set(deadlines), {108.0})
-        self.assertEqual([call.args[1] for call in budget.call_args_list], [108.0] * 4)
+        self.assertEqual([call.args[1] for call in budget.call_args_list], [108.0] * 5)
 
     def test_overview_skips_a_count_after_deadline_and_retries_it_on_refresh(self):
         self.seed()
@@ -311,13 +317,14 @@ class HostTests(unittest.TestCase):
              patch.object(api.setup.Destination, 'search_page', search):
             result = api.overview(OWNER)
             self.assertEqual(result['connection'], 'connected')
-            for field in ('managed_pages', 'observations'):
+            for field in ('managed_pages', 'observations', 'space_pages'):
                 self.assertEqual(result[field], {'reason': 'confluence_timeout'})
             self.assertEqual(conditions, [' AND label = "cb-managed"'])
             result = api.overview(OWNER)
         self.assertEqual(result['observations'], {'total': 0})
         self.assertEqual(result['managed_pages'], {'total': 0})
-        self.assertEqual(conditions[1:], [' AND label = "cb-managed"', ' AND label = "type-observation"'])
+        self.assertEqual(result['space_pages'], {'total': 0})
+        self.assertEqual(conditions[1:], [' AND label = "cb-managed"', ' AND label = "type-observation"', ''])
 
     def test_overview_caches_successful_counts_by_generation_until_sixty_seconds(self):
         self.seed(**{'central-brain': LEGACY_CFG.to_dict()})
@@ -338,19 +345,20 @@ class HostTests(unittest.TestCase):
             result = api.overview(owner)
             self.assertEqual(result['connection'], 'connected', result.get('reason'))
             self.assertEqual(result['observations'], {'total': 0})
+            self.assertEqual(result['space_pages'], {'total': 0})
             return [call.args[0].split('__')[-1] for call in self.dispatch.call_args_list]
 
         with patch.object(api, 'monotonic', side_effect=lambda: clock[0]), \
              patch.object(api.search, 'monotonic', side_effect=lambda: clock[0]), \
-             patch.object(api, '_overview_count_capacity', 4):
-            self.assertEqual(reads().count('CQL_SEARCH'), 2)
+             patch.object(api, '_overview_count_capacity', 6):
+            self.assertEqual(reads().count('CQL_SEARCH'), 3)
             clock[0] += 59
             self.assertEqual(reads(), ['GET_CURRENT_USER', 'GET_SPACE_BY_ID'])
-            self.assertEqual(reads(api.DraftOwner('interactive', 'fixture', user_id='other')).count('CQL_SEARCH'), 2)
+            self.assertEqual(reads(api.DraftOwner('interactive', 'fixture', user_id='other')).count('CQL_SEARCH'), 3)
             clock[0] += 1
-            self.assertEqual(reads().count('CQL_SEARCH'), 2)
+            self.assertEqual(reads().count('CQL_SEARCH'), 3)
             self.seed(**{'central-brain': LEGACY_CFG.to_dict(), 'central_brain_setup_generation': 'b' * 32})
-            self.assertEqual(reads().count('CQL_SEARCH'), 2)
+            self.assertEqual(reads().count('CQL_SEARCH'), 3)
 
     def service_wire(self, profile, *, alias='fixture', account=SERVICE.account_id):
         contract = sys.modules[profile.__package__ + '.service_transport']

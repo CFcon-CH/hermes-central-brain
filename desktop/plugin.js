@@ -380,7 +380,12 @@ function overviewRows(data, ctx) {
     ['Auto-Recall', data.features.recall ? 'On' : 'Off'],
     ['Auto-Write (saved setting)', data.features.auto_write ? 'On' : 'Off'],
     ['Ranker model', model(data.ranker)], ['Writer model', model(data.writer)],
-    ['Central Brain pages', count(data.managed_pages)], ['Observations', count(data.observations)],
+    ['Pages written by Central Brain', jsxs('div', { children: [
+      jsx('span', { children: count(data.managed_pages) }),
+      jsx('small', { className: 'block text-xs', children: 'since the plugin was set up' }),
+    ] })],
+    ['Observation pages', count(data.observations)],
+    ['All pages in space', count(data.space_pages ?? { reason: 'count_not_supported' })],
   ];
 }
 

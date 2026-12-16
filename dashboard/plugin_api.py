@@ -149,7 +149,11 @@ def _overview_reason(error):
 
 
 def _overview_count(destination, label):
-    _, total, _ = destination.search_page(f' AND label = "{label}"', limit=1, start=0)
+    # The default CQL search excludes non-current content. Destination adds the page type and space.
+    condition = ''
+    if label is not None:
+        condition = f' AND label = "{label}"'
+    _, total, _ = destination.search_page(condition, limit=1, start=0)
     return total
 
 
@@ -206,7 +210,7 @@ def _read_overview(owner, deadline, result):
     result['space']['name'] = destination.space_info['name']
     # Live identity and space checks always precede cache access.
     scope = (get_hermes_home().resolve(), owner, generation, expected, target.space_id, target.space_key)
-    for field, label in [('managed_pages', 'cb-managed'), ('observations', 'type-observation')]:
+    for field, label in [('managed_pages', 'cb-managed'), ('observations', 'type-observation'), ('space_pages', None)]:
         result[field] = _cached_count((*scope, label), partial(probe, partial(_overview_count, destination, label)))
     return result | {'connection': 'connected'}
 
@@ -220,7 +224,8 @@ def _overview_summary(config, *, setup_error=None):
             'features': {'recall': config.features.recall, 'auto_write': config.features.auto_write},
             'auto_write_block_reason': _write_block(config, setup_error), 'writing_paused': False,
             'ranker': data.get('ranker'), 'writer': data.get('writer'),
-            'managed_pages': {'reason': 'connection_not_verified'}, 'observations': {'reason': 'connection_not_verified'}}
+            'managed_pages': {'reason': 'connection_not_verified'}, 'observations': {'reason': 'connection_not_verified'},
+            'space_pages': {'reason': 'connection_not_verified'}}
 
 
 @router.post('/status')

@@ -35,7 +35,13 @@ Use `hermes memory status` to check the selected provider and `hermes memory off
 
 ## Desktop overview
 
-A configured profile opens on a read-only overview: saved destination and automation settings, account and space checks, and indexed counts for `cb-managed` and `type-observation`. The counts may overlap and do not prove ownership or permission to write. A saved Auto-Write switch is not proof that the writer is active; setup blocks and publication holds are shown separately. Site and space links open in the system browser. Select **Change setup** to reopen the wizard.
+A configured profile opens on a read-only overview with saved destination and automation settings, account and space checks, and three indexed counts for the configured space:
+
+- **Pages written by Central Brain** counts pages with the `cb-managed` label, which marks pages published by the plugin since it was set up.
+- **Observation pages** counts pages with the `type-observation` label, including older pages that may have been created by earlier tools.
+- **All pages in space** counts current pages visible to the configured Confluence account, regardless of label. This total does not imply write permission.
+
+The counts may overlap and should not be added together. A saved Auto-Write switch is not proof that the writer is active; setup blocks and publication holds are shown separately. Site and space links open in the system browser. Select **Change setup** to reopen the wizard.
 
 ## Privacy and data flow
 
