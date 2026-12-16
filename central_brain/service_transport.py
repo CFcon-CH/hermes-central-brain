@@ -235,8 +235,8 @@ class ServiceConfluence:
             return self._get(path, scope, binding.cloud_id, token, deadline, params=params)
 
         data = self._read_authenticated(deadline, read_bound, retry=retry)
-        if operation == 'CQL_SEARCH':
-            return {'start': 0} | data  # Cursor-based first page; a contradictory start is still rejected.
+        if operation == 'CQL_SEARCH' and 'cursor' not in args:
+            return {'start': 0} | data  # The initial search offset is known even when Cloud omits it.
         return data
 
     def publication_read(self, operation, args, *, site):

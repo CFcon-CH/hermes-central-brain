@@ -512,6 +512,8 @@ class HostTests(unittest.TestCase):
 
         def read(name, params, request_id):
             if name.endswith('CQL_SEARCH'):
+                if 'cursor' in params:
+                    return reply({'results': [], 'size': 0, 'totalSize': 2})
                 return reply({'results': [indexed], 'size': 1, 'start': 0, 'totalSize': 2,
                               '_links': {'next': '/rest/api/search?cursor=fixture'}})
             if name.endswith('GET_LABELS_FOR_PAGE'):
@@ -528,9 +530,11 @@ class HostTests(unittest.TestCase):
             self.spawn.call_args.args[0]()
         ranker.assert_not_called()
         writer.assert_not_called()
-        query, = (args['cql'] for name, args, _ in (call.args for call in self.dispatch.call_args_list)
-                  if name.endswith('CQL_SEARCH'))
-        self.assertIn(' AND label = "type-observation"', query)
+        first, followup = (args for name, args, _ in (call.args for call in self.dispatch.call_args_list)
+                           if name.endswith('CQL_SEARCH'))
+        self.assertIn(' AND label = "type-observation"', first['cql'])
+        self.assertEqual(followup['cql'], first['cql'])
+        self.assertEqual(followup['cursor'], 'fixture')
         with closing(sqlite3.connect(self.home / 'central-brain-publications.sqlite3')) as db:
             self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='create_intent'").fetchone())
         self.assertTrue(all(call.args[0].split('__')[-1].startswith(('GET_', 'CQL_'))

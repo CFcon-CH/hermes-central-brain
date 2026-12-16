@@ -6,10 +6,13 @@ from time import monotonic
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
+from central_brain.contracts import ConnectorTarget
+from central_brain.search_v2 import _write_inventory
 from central_brain.service_account import Credentials, Session, TOKEN_ENDPOINT, WireError, https_request
 from central_brain.service_transport import PUBLISH_SCOPES, ServiceConfluence
-from central_brain.setup_v2 import discover_spaces
+from central_brain.setup_v2 import Destination, discover_spaces
 from central_brain.transport import ConnectionNeedsAttention, ConnectorError, ServiceBinding
 
 SITE = 'https://fixture.atlassian.net'
@@ -430,3 +433,32 @@ class TransportTests(TestCase):
             fixture.response = response
             with self.assertRaisesRegex(ConnectorError, reason):
                 fixture.client.read('GET_SPACES', {})
+
+    def test_writer_cql_rebuilds_cursor_request_without_trusting_link_parameters(self):
+        fixture = OAuthFixture()
+        base = 'https://api.atlassian.com/ex/confluence/' + CLOUD
+        path = '/wiki/rest/api/search'
+        space = {'id': '7', 'key': 'FIXTURE', 'status': 'current', 'name': 'Fixture'}
+        row = {'type': 'page', 'status': 'current', 'space': space}
+        query = {'cql': ['type = page AND space = "FIXTURE" AND label = "type-observation"'],
+                 'limit': ['25'], 'expand': ['content.space']}
+        searches = []
+
+        def wire(method, url, **kwargs):
+            if url == base + '/wiki/api/v2/spaces/7':
+                return space
+            if url.startswith(base + path + '?'):
+                self.assertEqual(method, 'GET')
+                params = parse_qs(urlsplit(url).query)
+                searches.append(params)
+                if len(searches) == 1:
+                    return {'results': [{'content': row | {'id': '42'}}], 'size': 1, 'totalSize': 2,
+                            '_links': {'next': base + path + '?cursor=a%2Bb&limit=1&cql=wrong&start=66'}}
+                return {'results': [{'content': row | {'id': '43'}}], 'size': 1, 'totalSize': 2}
+            return fixture.request(method, url, **kwargs)
+
+        fixture.client._request = wire
+        destination = Destination(fixture.client, ConnectorTarget(fixture.binding, '7', 'FIXTURE', {}))
+        rows = _write_inventory(destination, monotonic() + 5)
+        self.assertEqual([item['content']['id'] for item in rows], ['42', '43'])
+        self.assertEqual(searches, [query, query | {'cursor': ['a+b']}])

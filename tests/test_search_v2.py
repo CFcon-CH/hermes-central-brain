@@ -110,36 +110,106 @@ class SearchV2Tests(unittest.TestCase):
         self.assertTrue(receipt.duplicate)
         self.assertEqual([op for op, _ in fixture.calls].count('CREATE_PAGE'), 1)
 
-    def test_writer_can_create_after_complete_managed_search_and_title_check(self):
+    def paginated_writer(self, continuation, *, total=26, second_id='66'):
         from central_brain.observation_runtime import run_observation
         from test_writer import TURN, CFG, model
 
         indexed = self.fixture()
         assert indexed.known is not None
-        indexed.known['id'] = '41'
+        indexed.known['id'] = '66'
         destination = publisher_fixtures.PublisherV2Tests()
         destination.setUp()
+        cursors = []
 
         def dispatch(name, args, request_id):
             inventory = name.endswith('CQL_SEARCH') and ' AND label = "type-observation"' in args['cql']
-            indexed_page = name.endswith(('GET_PAGE_BY_ID', 'GET_LABELS_FOR_PAGE')) and args['id'] == '41'
-            if inventory or indexed_page:
-                return indexed.dispatch(name, args, request_id)
+            if inventory:
+                cursor = args.get('cursor')
+                cursors.append(cursor)
+                self.assertEqual(args['limit'], 25)
+                self.assertEqual(args.get('start', 0), 0)
+                if cursor is None:
+                    rows = [{'content': indexed.known | {'id': str(i), 'type': 'page',
+                                                        'space': {'id': '1', 'key': 'KB'}}} for i in range(41, 66)]
+                    return reply({'results': rows, 'size': 25, 'start': 0, 'totalSize': total,
+                                  '_links': indexed.origin | {'next': '/wiki/rest/api/search?cursor=page-two'}})
+                self.assertEqual(cursor, 'page-two')
+                row = {'content': indexed.known | {'id': second_id, 'type': 'page',
+                                                   'space': {'id': '1', 'key': 'KB'}}}
+                return reply({'results': [row], 'size': 1, 'totalSize': total,
+                              '_links': indexed.origin} | continuation)
+            if name.endswith('GET_PAGE_BY_ID') and 41 <= int(args['id']) <= 66:
+                return reply(indexed.known | {'id': args['id']})
+            if name.endswith('GET_LABELS_FOR_PAGE') and 41 <= int(args['id']) <= 66:
+                labels = [{'name': 'type-observation', 'prefix': 'global'}]
+                if args['id'] != '66':
+                    labels.append({'name': 'cb-state-2-outdated', 'prefix': 'global'})
+                return reply({'results': labels, '_links': indexed.origin})
             return destination.dispatch(name, args, request_id)
 
         config = replace(destination.config, writer=CFG.writer)
         client = publisher_fixtures.FakePublisherClient(dispatch, alias='example')
-        search = ConnectorSearch(config, destination.scope, client, lambda *_: '{"selections":[]}', for_write=True)
+        rank = Mock(return_value='{"selections":[]}')
+        search = ConnectorSearch(config, destination.scope, client, rank, for_write=True)
         publisher = publisher_fixtures.Publisher(config, destination.scope, client, reserve=lambda *_: True)
         brief = 'The `fixture` runner verifies correct package assembly.'
         evidence = replace(TURN, scope=destination.scope, sanitized_brief=brief)
         complete = model({'findings': [{'quote': brief, 'node': 'Operations'}]})
-        receipt = run_observation(config, destination.scope, evidence, complete, lambda: publisher, search=search,
-                                  is_current=lambda: True, deadline=time.monotonic() + 30)
+        def run():
+            return run_observation(config, destination.scope, evidence, complete, lambda: publisher, search=search,
+                                   is_current=lambda: True, deadline=time.monotonic() + 30)
+
+        return run, destination, brief, cursors, rank, complete
+
+    def test_writer_can_create_after_complete_paginated_search_and_title_check(self):
+        run, destination, brief, cursors, rank, _ = self.paginated_writer({})
+        receipt = run()
+        self.assertEqual(cursors, [None, 'page-two'])
+        rank.assert_called_once()
+        request = json.loads(rank.call_args.args[1][-1]['content'])
+        self.assertEqual([row['id'] for row in request['candidates']], ['66'])
         self.assertFalse(receipt.duplicate)
-        self.assertNotEqual(receipt.page_id, '41')
+        self.assertNotEqual(receipt.page_id, '66')
         self.assertEqual([op for op, _ in destination.calls].count('CREATE_PAGE'), 1)
         self.assertEqual(publisher_fixtures.managed_content(destination.known)[1], 'Finding: ' + brief)
+
+    def test_writer_refuses_unverifiable_continuation_without_mutation(self):
+        next_link = {'_links': {'base': SITE + '/wiki', 'next': '/wiki/rest/api/search?cursor=page-three'}}
+        for overrides in ({'totalSize': 27}, {'start': 24}, {'results': [], 'size': 0},
+                          {'totalSize': 25, 'results': [], 'size': 0},
+                          {'totalSize': 27} | next_link,
+                          {'totalSize': 27, '_links': next_link['_links'] | {'next': '/wrong?cursor=page-three'}}):
+            with self.subTest(overrides=overrides):
+                run, destination, _, cursors, rank, complete = self.paginated_writer(overrides)
+                with self.assertRaisesRegex(ObservationError, 'related_search_unavailable: incomplete_search'):
+                    run()
+                self.assertEqual(cursors, [None, 'page-two'])
+                rank.assert_not_called()
+                complete.assert_not_called()
+                self.assertTrue(all(op.startswith(('GET_', 'CQL_')) for op, _ in destination.calls))
+
+    def test_writer_refuses_repeated_cursor_or_exhausted_page_budget(self):
+        for token, budget in (('page-two', 20), ('page-three', 2)):
+            with self.subTest(token=token):
+                run, destination, _, cursors, rank, complete = self.paginated_writer({
+                    '_links': {'base': SITE + '/wiki', 'next': '/wiki/rest/api/search?cursor=' + token},
+                }, total=27)
+                with (patch('central_brain.search_v2.WRITE_PAGE_LIMIT', budget),
+                      self.assertRaisesRegex(ObservationError, 'related_search_unavailable: incomplete_search')):
+                    run()
+                self.assertEqual(cursors, [None, 'page-two'])
+                rank.assert_not_called()
+                complete.assert_not_called()
+                self.assertTrue(all(op.startswith(('GET_', 'CQL_')) for op, _ in destination.calls))
+
+    def test_writer_refuses_duplicate_id_across_pages_without_mutation(self):
+        run, destination, _, cursors, rank, complete = self.paginated_writer({}, second_id='41')
+        with self.assertRaisesRegex(ObservationError, 'related_search_unavailable: confluence_invalid_response'):
+            run()
+        self.assertEqual(cursors, [None, 'page-two'])
+        rank.assert_not_called()
+        complete.assert_not_called()
+        self.assertTrue(all(op.startswith(('GET_', 'CQL_')) for op, _ in destination.calls))
 
     def test_automatic_search_returns_verified_hits_while_ranker_is_stuck(self):
         fixture = self.fixture()
