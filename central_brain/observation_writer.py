@@ -28,8 +28,8 @@ DIRTY_BINDING = 'no exact binding: dirty tree'
 # Fail closed on recognizable private material; not a general DLP classifier.
 PRIVATE = re.compile(
     r'https?://|www\.|@|[a-z]:\\|(?:^|\s)/\w|[<>`]|'
-    r'(?<![A-Za-z0-9])(?:pass(?:word|wd|phrase)|credentials?|pwd|secret|token|api[-_ ]?key|'
-    r'authorization|bearer|private[-_ ]?key|redacted)(?![A-Za-z0-9])', re.I,
+    r'(?<![A-Za-z0-9])(?:(?:pass(?:word|wd|phrase)|credential|pwd|secret|token|api[-_ ]?key|'
+    r'authorization|bearer|private[-_ ]?key)s?|redacted)(?![A-Za-z0-9])', re.I,
 )
 # Keep internal dots and credential punctuation in the same word, but not sentence-ending dots.
 BRIEF_WORD = re.compile(r'[\w+/=-]+(?:\.+[\w+/=-]+)*')
