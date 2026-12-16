@@ -161,6 +161,10 @@ test('overview reports only a safe HTTP status or error class and can retry', as
   ui.text('Connected');
 });
 
+function assertNoOpenAgents(ui) {
+  assert.ok(!ui.draw().some(({ type, props }) => type === 'button' && props.children === 'Open agents'));
+}
+
 for (const [route, Page, error, reply, recovered] of [
   ['overview', Settings, { status: 404, message: 'private' }, overview, 'Connected'],
   ['status', Wizard, new Error("Error invoking remote method 'hermes:api': Error: 404: private"),
@@ -174,8 +178,8 @@ for (const [route, Page, error, reply, recovered] of [
     } }, Page);
     ui.draw();
     await flush();
-    ui.text('The agent that is active in Hermes Desktop does not have Central Brain installed. Select the agent that uses Central Brain (usually your default agent) in the agent list, then press Refresh.');
-    assert.ok(!ui.draw().some(({ type, props }) => type === 'button' && props.children === 'Open agents'));
+    ui.text('The active Hermes Desktop agent does not have a current, enabled Central Brain plugin. Open the agent list, select the agent that uses Central Brain, then press Refresh.');
+    assertNoOpenAgents(ui);
     const visible = ui.draw().map(({ props }) => props.children);
     for (const text of ['Connection status unavailable', 'Reason: HTTP 404', 'Use legacy connector (read-only)', 'private']) {
       assert.ok(!visible.some((value) => typeof value === 'string' && value.includes(text)), text);
@@ -193,14 +197,23 @@ test('the 404 notice offers Open agents only when the host lists that action', a
   const actions = [];
   const ui = fixture({ overview: () => { throw new Error('404: private'); } }, Settings, undefined, {
     listActions: () => available,
-    runAction: (id) => { actions.push(id); return { ok: true }; },
+    runAction: (id) => {
+      actions.push(id);
+      return actions.length === 1 ? { ok: false, reason: 'unavailable', error: 'private action detail' } : { ok: true };
+    },
   });
   ui.draw();
   await flush();
-  assert.ok(!ui.draw().some(({ type, props }) => type === 'button' && props.children === 'Open agents'));
+  assertNoOpenAgents(ui);
   available.push({ id: 'nav.agents' });
+  const hint = 'Could not open the agent list. Open it manually, then select the agent that uses Central Brain.';
+  assert.ok(!ui.draw().some(({ props }) => props.children === hint));
   await ui.click('Open agents');
-  assert.deepEqual(actions, ['nav.agents']);
+  assert.equal(ui.text(hint).role, 'alert');
+  assert.ok(!ui.draw().some(({ props }) => String(props.children).includes('private')));
+  await ui.click('Open agents');
+  assert.ok(!ui.draw().some(({ props }) => props.children === hint));
+  assert.deepEqual(actions, ['nav.agents', 'nav.agents']);
   assert.equal(ui.overviewCalls.length, 1);
 });
 
