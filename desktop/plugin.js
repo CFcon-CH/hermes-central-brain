@@ -39,6 +39,19 @@ function button(text, onClick, disabled = false) {
   return jsx(Button, { type: 'button', disabled, onClick, children: text });
 }
 
+function requestFailure(error) {
+  const reason = requestReason(error);
+  return reason === 'HTTP 404' ? { pluginMissing: true } : { reason };
+}
+
+function MissingPluginNotice({ ctx }) {
+  const canOpenAgents = ctx.listActions?.().some(({ id }) => id === 'nav.agents');
+  return jsxs('div', { children: [
+    jsx('p', { role: 'status', children: 'The agent that is active in Hermes Desktop does not have Central Brain installed. Select the agent that uses Central Brain (usually your default agent) in the agent list, then press Refresh.' }),
+    canOpenAgents && button('Open agents', () => ctx.runAction('nav.agents')),
+  ] });
+}
+
 function field(label, value, onChange, id = label) {
   return jsxs('label', { className: 'grid gap-1', htmlFor: id, children: [
     jsx('span', { children: label }), jsx(Input, { id, value, onChange: (event) => onChange(event.target.value) }),
@@ -180,7 +193,7 @@ export function Wizard({ ctx, onClose }) {
         setConnection(status.connection);
       } catch (error) {
         if (live.current) {
-          active.current = { reason: requestReason(error) };
+          active.current = requestFailure(error);
           setConnection('unavailable');
         }
       }
@@ -286,7 +299,9 @@ export function Wizard({ ctx, onClose }) {
   ] });
 
   const content = {
-    Connection: () => recovery(connection, active.current, refresh, alias, setAlias, identity, setIdentity, site, setSite),
+    Connection: () => active.current?.pluginMissing
+      ? jsxs('div', { children: [jsx(MissingPluginNotice, { ctx }), button('Refresh', () => refresh())] })
+      : recovery(connection, active.current, refresh, alias, setAlias, identity, setIdentity, site, setSite),
     Space: () => chooseSpace(choices, draft, edit, search, setSearch),
     Automation: () => jsxs('div', { className: 'grid gap-4', children: [
       toggle('Auto-Recall', 'Add short, source-linked context to relevant primary turns.', draft.recall, (value) => edit('recall', value)),
@@ -379,7 +394,7 @@ export function Settings({ ctx }) {
         const summary = await ctx.rest('/setup/overview', { timeoutMs: 12000 });
         if (current) setData(summary);
       } catch (error) {
-        if (current) setData({ reason: requestReason(error) });
+        if (current) setData(requestFailure(error));
       }
     }
     void load();
@@ -400,10 +415,9 @@ export function Settings({ ctx }) {
   return jsx('section', { className: 'h-full overflow-auto', 'aria-busy': data === null, children:
     jsxs('div', { className: 'mx-auto grid max-w-3xl gap-5 p-4 sm:p-8', children: [
       jsx('h2', { children: 'Central Brain overview' }),
-      jsx('p', { role: 'status', children: status }),
+      data?.pluginMissing ? jsx(MissingPluginNotice, { ctx }) : jsx('p', { role: 'status', children: status }),
       cleanupUnconfirmed && jsx('p', { role: 'alert', children: 'Draft cleanup on the server could not be confirmed.' }),
       data?.reason && jsx('p', { children: `Reason: ${data.reason}` }),
-      data?.reason === 'HTTP 404' && jsx('p', { children: 'Check that Central Brain is installed, enabled, and up to date for the selected Hermes profile.' }),
       data?.auto_write_block_reason && jsx('p', { role: 'alert', children: `Automatic writing is blocked (${data.auto_write_block_reason}).` }),
       data?.writing_paused && jsx('p', { role: 'alert', children: writingPaused }),
       data?.configured && jsx('dl', { className: 'grid gap-2', children: overviewRows(data, ctx).map(([title, value]) =>
