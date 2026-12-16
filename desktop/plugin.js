@@ -264,8 +264,15 @@ export function Wizard({ ctx, onClose }) {
     setConfirm(false);
     if (!onClose) return refresh();
     return run(async () => {
-      if (active.current?.draft) await api('discard', { draft: active.current.draft });
-      if (live.current) onClose();
+      let cleanupUnconfirmed = false;
+      try {
+        if (active.current?.draft) await ctx.rest('/setup/discard', {
+          method: 'POST', body: { draft: active.current.draft }, timeoutMs: 5000,
+        });
+      } catch {
+        cleanupUnconfirmed = true;
+      }
+      if (live.current) onClose(cleanupUnconfirmed);
     });
   }
 
@@ -274,7 +281,8 @@ export function Wizard({ ctx, onClose }) {
     jsx('p', { role: 'status', children: saved === 'saved'
       ? 'Restart any running gateway and start a new session.' : 'Check the result without repeating Apply.' }),
     error && jsx('p', { role: 'alert', children: error }),
-    saved === 'saved' ? button('Done', onClose ?? (() => host.navigate('/settings')), busy) : button('Check result', reconcile, busy),
+    saved === 'saved' ? button('Done', () => onClose ? onClose(false) : host.navigate('/settings'), busy)
+      : button('Check result', reconcile, busy),
   ] });
 
   const content = {
@@ -363,6 +371,7 @@ export function Settings({ ctx }) {
   const [data, setData] = useState(null);
   const [attempt, setAttempt] = useState(0);
   const [editing, setEditing] = useState(false);
+  const [cleanupUnconfirmed, setCleanupUnconfirmed] = useState(false);
   useEffect(() => {
     let current = true;
     async function load() {
@@ -378,7 +387,8 @@ export function Settings({ ctx }) {
   }, [ctx, attempt]);
 
   const refresh = () => { setData(null); setAttempt((previous) => previous + 1); };
-  function closeWizard() {
+  function closeWizard(unconfirmed) {
+    setCleanupUnconfirmed(unconfirmed);
     setEditing(false);
     refresh();
   }
@@ -391,6 +401,7 @@ export function Settings({ ctx }) {
     jsxs('div', { className: 'mx-auto grid max-w-3xl gap-5 p-4 sm:p-8', children: [
       jsx('h2', { children: 'Central Brain overview' }),
       jsx('p', { role: 'status', children: status }),
+      cleanupUnconfirmed && jsx('p', { role: 'alert', children: 'Draft cleanup on the server could not be confirmed.' }),
       data?.reason && jsx('p', { children: `Reason: ${data.reason}` }),
       data?.reason === 'HTTP 404' && jsx('p', { children: 'Check that Central Brain is installed, enabled, and up to date for the selected Hermes profile.' }),
       data?.auto_write_block_reason && jsx('p', { role: 'alert', children: `Automatic writing is blocked (${data.auto_write_block_reason}).` }),
