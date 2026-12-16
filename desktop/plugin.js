@@ -45,10 +45,12 @@ function requestFailure(error) {
 }
 
 function MissingPluginNotice({ ctx }) {
+  const [openFailed, setOpenFailed] = useState(false);
   const canOpenAgents = ctx.listActions?.().some(({ id }) => id === 'nav.agents');
   return jsxs('div', { children: [
-    jsx('p', { role: 'status', children: 'The agent that is active in Hermes Desktop does not have Central Brain installed. Select the agent that uses Central Brain (usually your default agent) in the agent list, then press Refresh.' }),
-    canOpenAgents && button('Open agents', () => ctx.runAction('nav.agents')),
+    jsx('p', { role: 'status', children: 'The active Hermes Desktop agent does not have a current, enabled Central Brain plugin. Open the agent list, select the agent that uses Central Brain, then press Refresh.' }),
+    canOpenAgents && button('Open agents', () => setOpenFailed(!ctx.runAction('nav.agents').ok)),
+    openFailed && jsx('p', { role: 'alert', children: 'Could not open the agent list. Open it manually, then select the agent that uses Central Brain.' }),
   ] });
 }
 
