@@ -1,4 +1,4 @@
-# Hermes Market readiness — Central Brain
+# Hermes Market readiness: Central Brain
 
 **Decision: hold submission.** The banner, README, and [catalog entry draft](catalog-entry.yaml) are prepared in this repository. The current plugin is a manual-install pilot, not a listed or approved plugin. Passing `hermes plugins validate` is necessary, not the same as passing catalog admission.
 
@@ -19,7 +19,7 @@ Policy source: [Hermes Plugin Catalog README at the pinned Hermes revision](http
 | 14: compatibility and version | `>=1.0.4` matches the manifest and the [CI-pinned Hermes 1.0.4 source](../.github/workflows/central-brain-ci.yml), not proof that every later version works. Draft `version: "0.3.0"` mirrors the current manifest. Windows/macOS reflect the CI matrix; no broader platform claim. |
 | 15–20: package eligibility | This is an independent memory provider, not a skin or bundled-plugin fork. No executable payload, password-manager backend, infringing-media purpose, or token promotion identified in the candidate. Confirm the provider/catalog name and packaging again at the chosen release pin. |
 
-## Rule 11 — move credentials behind Hermes
+## Rule 11: move credentials behind Hermes
 
 The profile maps each identity to `memory.service_accounts.<identity>.credentials_file` and an expected `account_id`. [Profile setup](../central_brain/profile_setup.py) resolves that binding; the [credential reader](../central_brain/credential_file.py) opens the file; the [service account client](../central_brain/service_account.py) exchanges the credentials for a bearer via `client_credentials`, caches it in memory, and reacquires it as needed. Permissions, no secret entry in the wizard, and no token on disk reduce exposure but do not exempt direct credential-file reads or plugin-managed OAuth. An empty `requires_env` list is accurate now; changing the declaration alone would not fix this.
 
@@ -27,11 +27,11 @@ The profile maps each identity to `memory.service_accounts.<identity>.credential
 - For OAuth, the policy calls for a declared `oauth:` client and `credentialed_provider_request`, with HTTPS endpoints and approved API hosts; Hermes must own token handling. The pinned [Hermes OAuth implementation](https://github.com/NousResearch/hermes-agent/blob/3158e0779add50282a6fa69e16e4eb2a26a9a623/hermes_cli/plugin_oauth.py) implements authorization-code and refresh-token flows, not the noninteractive Atlassian service-account `client_credentials` grant used here. Do not present a browser/user grant as the same service identity. If the flow is still unsupported, request a public Hermes-managed grant/request seam or omit that auth path from the catalog build; do not keep the file reader as a fallback.
 - A migration should require explicit re-provisioning through Hermes and a fresh **Check → Apply**. Preserve profile isolation, pinned account and tenant, least privilege, and same-credential guard/readback across each mutation. If a supported request helper cannot guarantee those properties, do not ship Auto-Write through it. Re-test credential rotation/revocation, denied access, cross-profile isolation, and ambiguous writes; update capability declarations and disclosures to match the release. No migration or behavioral change is part of this draft.
 
-## Rule 9 — replace or remove private integrations
+## Rule 9: replace or remove private integrations
 
 The JSON validator warned about the fallback `PluginManifest`/`get_plugin_manager` bridge for `ctx.llm`, connector availability/management/dispatch, profile config locks, and the dashboard `_require_token` helper. The current [registration](../__init__.py), [profile setup](../central_brain/profile_setup.py), [connector transport](../central_brain/transport.py), and [dashboard API](../dashboard/plugin_api.py) should move to documented equivalents, or the catalog build should omit the unsupported path. Ask for the public seam where none exists. Re-run selected-provider activation, profile/config safety and Desktop route authorization through the actual runtime; a registration probe alone is not enough.
 
-## Rule 13 — carry disclosure into release review
+## Rule 13: carry disclosure into release review
 
 The README records the Atlassian HTTPS destinations and legacy connector route, credential and other out-of-plugin reads, profile settings and local SQLite journal, bounded background work, and the absence of automatic shell commands or telemetry. It distinguishes three disclosures that must carry forward:
 
