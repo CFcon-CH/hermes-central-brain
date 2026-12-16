@@ -6,9 +6,8 @@ from dataclasses import replace
 from time import monotonic
 
 from .contracts import Candidate, EVIDENCE_LABELS
-from .observation_writer import OBSERVATION_LABEL
 from .onboarding import SetupError, cql_string, numeric_id, obj, records
-from .publisher_v2 import MARKER, OUTDATED, global_labels, latest_state, managed_content, numbered_state
+from .publisher_v2 import MANAGED_LABEL, MARKER, OUTDATED, global_labels, latest_state, managed_content, numbered_state
 from .search import INCOMPLETE_SEARCH, BoundedCalls, BoundSearch, SearchFailure, finish, remaining
 from .search_model import ModelSearch, snippet, text_filter, words
 from .setup_v2 import Destination, cursor, label_pairs
@@ -71,7 +70,7 @@ def _storage_value(page):
 
 def _write_inventory(destination, deadline):
     # Do not text-filter duplicate candidates or follow URLs from Confluence.
-    condition = ' AND label = ' + cql_string(OBSERVATION_LABEL)
+    condition = ' AND label = ' + cql_string(MANAGED_LABEL)
     rows, seen = [], set()
     after = expected_total = None
     for _ in range(WRITE_PAGE_LIMIT):
@@ -243,7 +242,10 @@ class ConnectorSearch(BoundSearch):
             if labels is None:
                 skipped = True
                 continue
-            candidate = self._candidate(page_id, page, global_labels(labels), row)
+            names = global_labels(labels)
+            if self.for_write and MANAGED_LABEL not in names:
+                raise SearchFailure(INCOMPLETE_SEARCH)  # Indexed membership was not confirmed.
+            candidate = self._candidate(page_id, page, names, row)
             if candidate is not None:
                 result.append(candidate)
         return result, skipped

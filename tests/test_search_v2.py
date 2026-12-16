@@ -45,7 +45,7 @@ class SearchV2Tests(unittest.TestCase):
         long_query = 'Analyse whether the current build packaging parser validation workflow can verify distinct targets today'
 
         def read(name, args, request_id):
-            if name.endswith('CQL_SEARCH') and ' AND label = "type-observation"' not in args['cql']:
+            if name.endswith('CQL_SEARCH') and ' AND label = "cb-managed"' not in args['cql']:
                 rows = [{'content': fixture.known | {'type': 'page', 'space': {'id': '1', 'key': 'KB'}}}]
                 return reply({'results': rows, 'size': 1, 'start': 0, 'totalSize': 50,
                               '_links': fixture.origin | {'next': '/next'}})
@@ -68,7 +68,19 @@ class SearchV2Tests(unittest.TestCase):
         destination = publisher_fixtures.PublisherV2Tests()
         destination.setUp()
         config = replace(destination.config, writer=CFG.writer)
-        client = publisher_fixtures.FakePublisherClient(destination.dispatch, alias='example')
+
+        def dispatch(name, args, request_id):
+            if name.endswith('CQL_SEARCH') and ' AND label = "type-observation"' in args['cql']:
+                start = int(args.get('cursor', '0'))
+                rows = [{'content': {'id': str(i), 'type': 'page', 'status': 'current',
+                                     'space': {'id': '1', 'key': 'KB'}}}
+                        for i in range(100 + start, 100 + min(start + 25, 501))]
+                links = {'next': f'/rest/api/search?cursor={start + 25}'} if start + 25 < 501 else {}
+                return reply({'results': rows, 'size': len(rows), 'start': start, 'totalSize': 501,
+                              '_links': destination.origin | links})
+            return destination.dispatch(name, args, request_id)
+
+        client = publisher_fixtures.FakePublisherClient(dispatch, alias='example')
         rank = Mock()
         search = ConnectorSearch(config, destination.scope, client, rank, for_write=True)
         publisher = publisher_fixtures.Publisher(config, destination.scope, client, reserve=lambda *_: True)
@@ -84,7 +96,7 @@ class SearchV2Tests(unittest.TestCase):
         self.assertFalse(receipt.duplicate)
         self.assertEqual([op for op, _ in destination.calls].count('CREATE_PAGE'), 1)
         searches = [args['cql'] for op, args in destination.calls if op == 'CQL_SEARCH']
-        self.assertIn(' AND label = "type-observation"', searches[0])
+        self.assertIn(' AND label = "cb-managed"', searches[0])
         self.assertTrue(any(' AND title = ' in cql for cql in searches[1:]))
 
     def test_writer_refuses_inconsistent_empty_inventory(self):
@@ -98,6 +110,14 @@ class SearchV2Tests(unittest.TestCase):
 
         fixture.dispatch = read
         self.assertEqual(self.query(fixture, for_write=True).reason, 'incomplete_search')
+        self.assertFalse(self.calls)
+
+    def test_writer_refuses_stale_space_index_marker(self):
+        fixture = self.fixture()
+        labels = {('my', 'cb-managed'), ('global', 'type-observation')}
+        with patch('central_brain.search_v2.Destination.labels', return_value=labels):
+            result = self.query(fixture, for_write=True)
+        self.assertEqual(result.reason, 'incomplete_search')
         self.assertFalse(self.calls)
 
     def test_writer_refuses_unverified_pool(self):
@@ -147,19 +167,29 @@ class SearchV2Tests(unittest.TestCase):
         self.assertFalse(self.calls)
 
     def test_writer_ranker_miss_does_not_skip_exact_duplicate_check(self):
+        self.assert_exact_duplicate_without_related_hits(legacy=False)
+
+    def test_unmarked_legacy_page_still_blocks_exact_duplicate(self):
+        self.assert_exact_duplicate_without_related_hits(legacy=True)
+
+    def assert_exact_duplicate_without_related_hits(self, *, legacy):
         from central_brain.observation_runtime import run_observation
         from test_writer import TURN, CFG, model
 
         fixture = self.fixture()
+        if legacy:
+            fixture.labels.remove('cb-managed')
         config = replace(fixture.config, writer=CFG.writer)
         client = publisher_fixtures.FakePublisherClient(fixture.dispatch, alias='example')
-        search = ConnectorSearch(config, fixture.scope, client, lambda *_: '{"selections":[]}', for_write=True)
+        rank = Mock(return_value='{"selections":[]}')
+        search = ConnectorSearch(config, fixture.scope, client, rank, for_write=True)
         publisher = publisher_fixtures.Publisher(config, fixture.scope, client, reserve=lambda *_: True)
         brief = fixture.finding.observation
         evidence = replace(TURN, scope=fixture.scope, sanitized_brief=brief)
         receipt = run_observation(config, fixture.scope, evidence, model({'findings': [{'quote': brief, 'node': 'Operations'}]}),
                                   lambda: publisher, search=search, is_current=lambda: True, deadline=time.monotonic() + 30)
         self.assertTrue(receipt.duplicate)
+        self.assertEqual(rank.call_count, int(not legacy))
         self.assertEqual([op for op, _ in fixture.calls].count('CREATE_PAGE'), 1)
 
     def paginated_writer(self, continuation, *, total=26, second_id='66'):
@@ -174,7 +204,7 @@ class SearchV2Tests(unittest.TestCase):
         cursors = []
 
         def dispatch(name, args, request_id):
-            inventory = name.endswith('CQL_SEARCH') and ' AND label = "type-observation"' in args['cql']
+            inventory = name.endswith('CQL_SEARCH') and ' AND label = "cb-managed"' in args['cql']
             if inventory:
                 cursor = args.get('cursor')
                 cursors.append(cursor)
@@ -193,7 +223,7 @@ class SearchV2Tests(unittest.TestCase):
             if name.endswith('GET_PAGE_BY_ID') and 41 <= int(args['id']) <= 66:
                 return reply(indexed.known | {'id': args['id']})
             if name.endswith('GET_LABELS_FOR_PAGE') and 41 <= int(args['id']) <= 66:
-                labels = [{'name': 'type-observation', 'prefix': 'global'}]
+                labels = [{'name': 'cb-managed', 'prefix': 'global'}]
                 if args['id'] != '66':
                     labels.append({'name': 'cb-state-2-outdated', 'prefix': 'global'})
                 return reply({'results': labels, '_links': indexed.origin})

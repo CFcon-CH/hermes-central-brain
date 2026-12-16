@@ -94,6 +94,7 @@ class PublisherV2Tests(unittest.TestCase):
         self.assertEqual(self.publish().page_id, '12')
         self.assertIn('operator-added', self.labels)
         self.assertIn('type-observation', self.labels)
+        self.assertIn('cb-managed', self.labels)
         self.assertIn('cb-state-1-assumed', self.labels)
         create = next(args for name, args in self.calls if name == 'CREATE_PAGE')
         self.assertEqual(create['parentId'], '11')
@@ -124,12 +125,15 @@ class PublisherV2Tests(unittest.TestCase):
     def test_replacement_updates_managed_page_in_place_with_next_version(self):
         from dataclasses import replace
         self.publish()
+        self.labels.remove('cb-managed')
         change = replace(self.finding, observation='The corrected durable observation for this test.',
                          related_page_ids=('12',), replace_page_id='12')
         self.assertEqual(self.publish(change).page_id, '12')
         update = next(args for name, args in self.calls if name == 'UPDATE_PAGE')
         self.assertEqual(update['version']['number'], 2)
         self.assertIn(html.escape(change.observation), update['body']['value'])
+        self.assertIn('cb-managed', self.labels)
+        self.assertIn('cb-state-1-assumed', self.labels)
 
     def test_unmanaged_page_cannot_be_replaced(self):
         from dataclasses import replace

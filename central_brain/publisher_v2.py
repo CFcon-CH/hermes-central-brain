@@ -18,6 +18,7 @@ OUTDATED = 'outdated'
 EVIDENCE_STATE_PREFIX = 'Evidence state: '
 OUTDATED_LINE = EVIDENCE_STATE_PREFIX + OUTDATED
 MARKER = 'Central Brain observation v2'
+MANAGED_LABEL = 'cb-managed'
 STATES = ('assumed', 'confirmed', 'reconfirmed', OUTDATED)
 STATE_PREFIX = 'cb-state-'
 MAX_STATE_NUMBER = 999_999_999
@@ -353,7 +354,7 @@ class _Publication:
             raise ObservationError('publication_labels_unconfirmed')
 
     def add_labels(self, destination, page_id, page, *, extra_labels=(), sequence=None):
-        desired = set(observation_labels(self.finding)) | {runtime_label(), *extra_labels}
+        desired = set(observation_labels(self.finding)) | {MANAGED_LABEL, runtime_label(), *extra_labels}
         state = numbered_state(self.state)
         collided = None
         while True:
