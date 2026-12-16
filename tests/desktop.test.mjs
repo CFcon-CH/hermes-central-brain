@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 
 const mocks = {
-  '@hermes/plugin-sdk': `export const host = {state:{profile:'profile', connectionId:'backend'}, navigate:(url)=>globalThis.navigation=url}, Button='button', Input='input', Switch='switch', useValue=(atom)=>atom;`,
+  '@hermes/plugin-sdk': `export const host = {state:{profile:'profile', connectionId:'backend'}, navigate:(url)=>globalThis.navigation=url}, Button='button', Input='input', Switch='switch', Badge='badge', Select='sdk-select', SelectTrigger='select-trigger', SelectValue='select-value', SelectContent='select-content', SelectItem='select-item', useValue=(atom)=>atom;`,
   react: `export const useEffect=(...args)=>globalThis.hooks.effect(...args), useRef=(...args)=>globalThis.hooks.ref(...args), useState=(...args)=>globalThis.hooks.state(...args);`,
   'react/jsx-runtime': `export const jsx=(type,props,key)=>({type,props,key}), jsxs=jsx;`,
 };
@@ -29,12 +29,16 @@ test('preselects the provisioned saved identity and loads saved space without Co
     site_input: 'https://example.atlassian.net' } });
   ui.draw();
   await flush();
-  assert.equal(ui.find((el) => el.type === 'select').value, 'codex');
+  assert.equal(ui.find((el) => el.type === 'sdk-select').value, 'codex');
+  assert.equal(ui.find((el) => el.type === 'select-trigger').id, 'central-brain-identity');
+  assert.equal(ui.button('Use service account').variant, 'default');
+  assert.deepEqual(ui.find((el) => el.props['aria-current'] === 'step').children, ['1. ', 'Connection']);
   await ui.click('Use service account');
   assert.equal(ui.calls.at(-1).path, '/setup/spaces?draft=named');
   assert.equal(ui.find((el) => el.props.type === 'radio').checked, true);
+  assert.deepEqual(ui.find((el) => el.props['aria-current'] === 'step').children, ['2. ', 'Space']);
   await ui.click('Back');
-  assert.equal(ui.find((el) => el.type === 'option' && el.props.value === 'codex').children, 'codex (Fixture account)');
+  assert.equal(ui.find((el) => el.type === 'select-item' && el.props.value === 'codex').children, 'codex (Fixture account)');
 });
 
 test('switches and destination clear only incompatible inputs', () => {
@@ -63,6 +67,9 @@ test('overview labels each page count and puts the setup hint below the managed 
   const ui = fixture({ overview: () => overview }, Settings);
   ui.draw();
   await flush();
+  assert.equal(ui.find((el) => el.type === 'badge' && el.props.children === 'Connected').variant, 'success');
+  assert.equal(ui.button('Change setup').variant, 'default');
+  assert.equal(ui.button('Refresh').variant, 'secondary');
   const [managed, hint] = ui.row('Pages written by Central Brain').props.children;
   assert.equal(managed.props.children, 0);
   assert.equal(hint.type, 'small');
@@ -88,9 +95,9 @@ test('configured profile opens on the overview and launches setup only on reques
   await flush();
   ui.text('Step 1 of 6 · Connection');
   assert.deepEqual(ui.calls.map(({ route }) => route), ['status']);
-  assert.equal(ui.find((el) => el.type === 'option' && el.props.value === 'codex').children, 'codex (Fixture Service)');
+  assert.equal(ui.find((el) => el.type === 'select-item' && el.props.value === 'codex').children, 'codex (Fixture Service)');
   ui.input('Canonical Confluence site', 'https://other.example');
-  assert.equal(ui.find((el) => el.type === 'option' && el.props.value === 'codex').children, 'codex');
+  assert.equal(ui.find((el) => el.type === 'select-item' && el.props.value === 'codex').children, 'codex');
   await ui.click('Use service account');
   await ui.click('Cancel');
   ui.text('Checking connection…');
@@ -98,6 +105,35 @@ test('configured profile opens on the overview and launches setup only on reques
   ui.text('Central Brain overview');
   assert.deepEqual(ui.calls.map(({ route }) => route), ['status', 'status', 'spaces', 'discard']);
   assert.equal(ui.overviewCalls.length, 2);
+});
+
+test('overview uses the scoped header route and displays its PNG with alternative text', async () => {
+  const ui = fixture({ overview: () => overview }, Settings);
+  ui.draw();
+  await flush();
+  const image = ui.find((el) => el.type === 'img');
+  assert.equal(image.alt, 'Central Brain');
+  assert.equal(image.src, 'data:image/png;base64,iVBORw0KGgo=');
+  assert.deepEqual(ui.headerCalls.map(({ path }) => path), ['/setup/header']);
+});
+
+test('an older backend with no header route still shows the overview', async () => {
+  const ui = fixture({ overview: () => overview, header: () => { throw new Error('missing'); } }, Settings);
+  ui.draw();
+  await flush();
+  ui.text('Connected');
+  assert.ok(!ui.draw().some((el) => el.type === 'img'));
+});
+
+test('a pending header result does not update an unmounted overview', async () => {
+  let resolve;
+  const ui = fixture({ overview: () => overview, header: () => new Promise((done) => { resolve = done; }) }, Settings);
+  ui.draw();
+  await flush();
+  ui.unmount();
+  resolve({ png: 'iVBORw0KGgo=' });
+  await flush();
+  assert.ok(!ui.draw().some((el) => el.type === 'img'));
 });
 
 test('activating Site and Space links uses the Hermes SDK without opening a renderer window', async () => {
@@ -145,7 +181,8 @@ test('overview keeps known settings visible when connection and counts cannot be
     managed_pages: { reason: 'confluence_timeout' }, space_pages: { reason: 'connection_not_verified' } }) }, Settings);
   ui.draw();
   await flush();
-  for (const text of ['Connection failed', 'Reason: connection_binding_mismatch', 'Service account',
+  assert.equal(ui.find((el) => el.type === 'badge' && el.props.children === 'Error').variant, 'destructive');
+  for (const text of ['Reason: connection_binding_mismatch', 'Service account',
     'OBS', 'On', 'Off', 'fixture / writing', 'Unavailable (confluence_timeout)', 19]) ui.text(text);
   assert.equal(ui.row('All pages in space'), 'Unavailable (connection_not_verified)');
   assert.equal(ui.button('Change setup').disabled, false);
@@ -287,7 +324,7 @@ const status = { connection: 'connected', draft: 'draft-1', revision: 'initial',
   nodes: ['Atlassian', 'Development/General', 'Development/DC Apps', 'Operations'] };
 
 function fixture(overrides = {}, Page = Wizard, os, appActions) {
-  const calls = [], overviewCalls = [], slots = [], effects = [];
+  const calls = [], overviewCalls = [], headerCalls = [], slots = [], effects = [];
   let index = 0;
   globalThis.hooks = {
     effect(callback, deps) {
@@ -318,6 +355,7 @@ function fixture(overrides = {}, Page = Wizard, os, appActions) {
   }
   const responses = {
     overview: () => ({ configured: false }),
+    header: () => ({ png: 'iVBORw0KGgo=' }),
     status: (body) => body ? status : selectionStatus, spaces: () => ({ ok: true, spaces: [space] }), validate: () => ({ ok: true }),
     check: ({ values }) => ({ ok: true, verification: 'verified', stages: { connection: 'passed' }, summary: {
       target: { space_id: '1', nodes: values.nodes }, features: values,
@@ -327,7 +365,7 @@ function fixture(overrides = {}, Page = Wizard, os, appActions) {
   };
   const ctx = { os, ...appActions, rest: async (path, options) => {
     const route = path.split('/').at(-1).split('?')[0];
-    (route === 'overview' ? overviewCalls : calls).push({ route, options, path });
+    ({ overview: overviewCalls, header: headerCalls }[route] ?? calls).push({ route, options, path });
     return responses[route](options.body);
   } };
   function draw() {
@@ -351,8 +389,10 @@ function fixture(overrides = {}, Page = Wizard, os, appActions) {
   const row = (label) => find((el) => el.type === 'div' &&
     Array.isArray(el.props.children) && el.props.children[0]?.type === 'dt' &&
     el.props.children[0].props.children === label).children[1].props.children;
-  const input = (id, value) => find((el) => el.type === 'input' && el.props.id === id).onChange({ target: { value } });
-  return { draw, button, click, input, find, text, row, calls, overviewCalls, unmount: () => slots.forEach((slot) => slot?.cleanup?.()) };
+  const input = (name, value) => find((el) => el.type === 'input' &&
+    el.props.id === `central-brain-${name.replaceAll(' ', '-')}`).onChange({ target: { value } });
+  return { draw, button, click, input, find, text, row, calls, overviewCalls, headerCalls,
+    unmount: () => slots.forEach((slot) => slot?.cleanup?.()) };
 }
 
 async function openSpace(ui) {
@@ -559,7 +599,7 @@ test('service setup needs explicit identity and site and reuses compatible draft
   ui.draw();
   await flush();
   assert.equal(ui.button('Use service account').disabled, true);
-  ui.find((el) => el.type === 'select').onChange({ target: { value: 'codex' } });
+  ui.find((el) => el.type === 'sdk-select').onValueChange('codex');
   assert.equal(ui.button('Use service account').disabled, true);
   ui.input('Canonical Confluence site', 'https://fixture.atlassian.net');
   await ui.click('Use service account');
@@ -654,7 +694,7 @@ test('Check points back to a failing mapped parent', async () => {
   await ui.click('Continue');
   await ui.click('Check');
   ui.text('Wrong parent');
-  ui.find((el) => el.props.id === 'Operations parent page ID');
+  ui.find((el) => el.type === 'label' && el.props.children === 'Operations parent page ID');
 });
 
 test('Cancel without edits discards the draft directly', async () => {

@@ -1,5 +1,6 @@
 """Authenticated, profile-aware backend for the Central Brain Settings page."""
 
+from base64 import b64encode
 from collections import OrderedDict
 from contextlib import nullcontext
 from functools import partial
@@ -184,6 +185,13 @@ def overview(owner: Owner):
         return _read_overview(owner, deadline, result)
     except Exception as error:
         return result | {'connection': 'error', 'reason': _overview_reason(error)}
+
+
+@router.get('/header')
+def header(owner: Owner):
+    # Desktop's scoped REST API transports JSON, not a binary response.
+    artwork = Path(__file__).with_name('central-brain-header.png')
+    return {'png': b64encode(artwork.read_bytes()).decode('ascii')}
 
 
 def _read_overview(owner, deadline, result):

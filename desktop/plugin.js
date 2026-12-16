@@ -1,10 +1,15 @@
-import { Button, Input, Switch, host, useValue } from '@hermes/plugin-sdk';
+import { Badge, Button, Input, Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
+  Switch, host, useValue } from '@hermes/plugin-sdk';
 import { useEffect, useRef, useState } from 'react';
 import { jsx, jsxs } from 'react/jsx-runtime';
 
 const connectionHelp = 'Provision the service account and expected identity in this profile before connecting.';
 const writingPaused = 'Automatic writing is paused. Check and apply the connection again.';
 const checkLimits = 'Check verifies read access and advertised OAuth scopes. It does not prove write permissions or model access.';
+const page = 'mx-auto grid max-w-3xl gap-4 p-4 sm:p-8';
+const card = 'grid min-w-0 gap-4 rounded-lg border border-(--ui-stroke-secondary) p-4 sm:p-6';
+const muted = 'text-sm text-(--ui-text-secondary)';
+const footer = 'flex flex-wrap items-center justify-end gap-2 border-t border-(--ui-stroke-secondary) pt-4';
 const blankModel = () => ({ provider: '', model: '' });
 export const emptyDraft = () => ({ space_id: '', space_key: '', recall: false, auto_write: false,
   ranker: blankModel(), writer: blankModel(), nodes: {} });
@@ -35,8 +40,12 @@ function requestReason(error) {
   return error instanceof Error ? 'Error' : 'Unknown error';
 }
 
-function button(text, onClick, disabled = false) {
-  return jsx(Button, { type: 'button', disabled, onClick, children: text });
+function button(text, onClick, disabled = false, variant = 'secondary') {
+  return jsx(Button, { type: 'button', variant, disabled, onClick, children: text });
+}
+
+function alert(text) {
+  return jsx('p', { role: 'alert', className: 'rounded-md border border-(--ui-stroke-secondary) bg-muted p-3 text-sm', children: text });
 }
 
 function requestFailure(error) {
@@ -47,29 +56,37 @@ function requestFailure(error) {
 function MissingPluginNotice({ ctx }) {
   const [openFailed, setOpenFailed] = useState(false);
   const canOpenAgents = ctx.listActions?.().some(({ id }) => id === 'nav.agents');
-  return jsxs('div', { children: [
+  return jsxs('div', { className: 'grid justify-items-start gap-3 text-sm', children: [
     jsx('p', { role: 'status', children: 'The active Hermes Desktop agent does not have a current, enabled Central Brain plugin. Open the agent list, select the agent that uses Central Brain, then press Refresh.' }),
     canOpenAgents && button('Open agents', () => setOpenFailed(!ctx.runAction('nav.agents').ok)),
-    openFailed && jsx('p', { role: 'alert', children: 'Could not open the agent list. Open it manually, then select the agent that uses Central Brain.' }),
+    openFailed && alert('Could not open the agent list. Open it manually, then select the agent that uses Central Brain.'),
   ] });
 }
 
-function field(label, value, onChange, id = label) {
-  return jsxs('label', { className: 'grid gap-1', htmlFor: id, children: [
-    jsx('span', { children: label }), jsx(Input, { id, value, onChange: (event) => onChange(event.target.value) }),
+function fieldGroup(label, id, help, control) {
+  return jsxs('div', { className: 'grid min-w-0 gap-1.5', children: [
+    jsx('label', { htmlFor: id, className: 'text-sm font-medium', children: label }),
+    control,
+    jsx('p', { id: `${id}-help`, className: muted, children: help }),
   ] }, id);
 }
 
+function field(label, help, value, onChange, name = label) {
+  const id = `central-brain-${name.replaceAll(' ', '-')}`;
+  return fieldGroup(label, id, help, jsx(Input, { id, value, className: 'border-(--ui-stroke-secondary)', 'aria-describedby': `${id}-help`,
+    onChange: (event) => onChange(event.target.value) }));
+}
+
 function modelFields(title, value, edit) {
-  return jsxs('fieldset', { className: 'grid gap-2', children: [jsx('legend', { children: title }),
-    field('Provider', value.provider, (provider) => edit({ ...value, provider }), `${title}-provider`),
-    field('Model', value.model, (model) => edit({ ...value, model }), `${title}-model`),
+  return jsxs('fieldset', { className: 'grid gap-4', children: [jsx('legend', { className: 'mb-2 font-medium', children: title }),
+    field('Provider', 'Enter the configured model provider.', value.provider, (provider) => edit({ ...value, provider }), `${title}-provider`),
+    field('Model', 'Enter the model identifier for that provider.', value.model, (model) => edit({ ...value, model }), `${title}-model`),
   ] });
 }
 
 function toggle(label, description, checked, onCheckedChange) {
   return jsxs('div', { className: 'flex items-center justify-between gap-4', children: [
-    jsxs('div', { children: [jsx('div', { children: label }), jsx('p', { children: description })] }),
+    jsxs('div', { children: [jsx('div', { className: 'font-medium', children: label }), jsx('p', { className: muted, children: description })] }),
     jsx(Switch, { 'aria-label': label, checked, onCheckedChange }),
   ] });
 }
@@ -77,11 +94,12 @@ function toggle(label, description, checked, onCheckedChange) {
 function chooseSpace(choices, draft, edit, search, setSearch) {
   const query = search.toLowerCase().trim();
   const matches = choices.filter((row) => `${row.name} ${row.key}`.toLowerCase().includes(query));
-  return jsxs('div', { className: 'grid gap-2', children: [
-    field('Filter spaces', search, setSearch),
-    jsx('p', { role: 'status', children: matches.length ? `${matches.length} matching spaces` : 'No matching spaces.' }),
+  return jsxs('div', { className: 'grid gap-3', children: [
+    field('Filter spaces', 'Search by space name or key.', search, setSearch),
+    jsx('p', { role: 'status', className: muted, children: matches.length ? `${matches.length} matching spaces` : 'No matching spaces.' }),
     jsx('div', { role: 'group', 'aria-label': 'Current spaces', className: 'grid gap-2', children: matches.map((row) =>
-      jsxs('label', { children: [jsx('input', { type: 'radio', name: 'central-brain-space',
+      jsxs('label', { className: 'flex items-center gap-2 rounded-md border border-(--ui-stroke-secondary) p-3 text-sm',
+        children: [jsx('input', { type: 'radio', name: 'central-brain-space', style: { accentColor: 'var(--ui-accent)' },
         checked: draft.space_id === row.id, onChange: () => edit('space', row) }),
       ` ${row.name} (${row.key})`] }, row.id)) }),
   ] });
@@ -93,30 +111,43 @@ function review(summary, choice) {
   const rows = [['Connection', 'Connected'], ['Space', `${choice.name} (${choice.key})`],
     ['Auto-Recall', summary.features.recall ? 'On' : 'Off'], ['Auto-Write', summary.features.auto_write ? 'On' : 'Off'],
     ['Recall model', model(summary.ranker)], ['Writer model', model(summary.writer)], ['Parents', parents.join(', ') || 'None']];
-  return jsx('dl', { className: 'grid gap-2', children: rows.map(([title, value]) =>
-    jsxs('div', { children: [jsx('dt', { children: title }), jsx('dd', { children: value, className: 'break-words' })] }, title)) });
+  return details(rows);
 }
 
-function recovery(state, status, refresh, fields) {
+function recovery(state, status, fields) {
   const text = { connected: 'Confluence read connection verified',
     service_selection: 'Choose a provisioned service account',
     unavailable: 'Connection status unavailable', loading: 'Checking connection…' };
   const reason = status?.reason;
-  return jsxs('div', { children: [jsx('p', { role: 'status', children: text[state] }),
+  return jsxs('div', { className: 'grid gap-4', children: [jsx('p', { role: 'status', className: 'font-medium', children: text[state] }),
     reason && jsx('p', { children: reason === 'legacy_connector_removed'
       ? 'The legacy connector was removed. Choose a provisioned service account.' : `Reason: ${reason}` }),
-    status?.writing_paused && jsx('p', { role: 'alert', children: writingPaused }),
-    jsx('p', { children: connectionHelp }), fields,
-    button('Refresh', () => refresh(), state === 'loading')] });
+    status?.writing_paused && alert(writingPaused),
+    jsx('p', { className: muted, children: connectionHelp }), fields,
+  ] });
 }
 
-function serviceFields(identities, label, connect, identity, setIdentity, site, setSite) {
-  return jsxs('div', { children: [jsxs('label', { children: ['Service account',
-    jsx('select', { value: identity, onChange: (event) => setIdentity(event.target.value), children: [
-      jsx('option', { value: '', children: 'Select an identity' }, ''),
-      ...identities.map((key) => jsx('option', { value: key, children: label(key) }, key)),
-    ] })] }), field('Canonical Confluence site', site, setSite),
-    button('Use service account', connect, !identity || !site.trim())] });
+function serviceFields(identities, label, identity, setIdentity, site, setSite, busy) {
+  const id = 'central-brain-identity';
+  return jsxs('div', { className: 'grid gap-4', children: [
+    fieldGroup('Service account', id, 'Choose an identity provisioned for this Hermes agent.',
+      jsxs(Select, { value: identity, onValueChange: setIdentity, disabled: busy, children: [
+        jsx(SelectTrigger, { id, className: 'w-full border-(--ui-stroke-secondary)', 'aria-describedby': `${id}-help`,
+          children: jsx(SelectValue, { placeholder: 'Select an identity' }) }),
+        jsx(SelectContent, { children: identities.map((key) => jsx(SelectItem, { value: key, children: label(key) }, key)) }),
+      ] })),
+    field('Canonical Confluence site', 'Enter the HTTPS site URL without a wiki path.', site, setSite),
+  ] });
+}
+
+function stepper(flow, state) {
+  return jsx('ol', { 'aria-label': 'Setup steps', className: 'flex flex-wrap gap-2', children: flow.map((step, index) => {
+    const current = state === step;
+    return jsxs('li', { 'aria-current': current ? 'step' : undefined,
+      className: `rounded-md px-2 py-1 text-xs ${current ? 'bg-muted font-semibold' : 'text-(--ui-text-secondary)'}`,
+      children: [`${index + 1}. `, step],
+    }, step);
+  }) });
 }
 
 function StatusRows({ nodes, stages }) {
@@ -313,21 +344,21 @@ export function Wizard({ ctx, onClose, overview }) {
     });
   }
 
-  if (saved) return jsxs('section', { className: 'grid gap-4', children: [
-    jsx('h2', { ref: heading, tabIndex: -1, children: saved === 'saved' ? 'Saved' : 'Save unconfirmed' }),
+  if (saved) return jsxs('section', { className: page, children: [
+    jsx('h2', { className: 'text-xl font-semibold', ref: heading, tabIndex: -1, children: saved === 'saved' ? 'Saved' : 'Save unconfirmed' }),
     jsx('p', { role: 'status', children: saved === 'saved'
       ? 'Restart any running gateway and start a new session.' : 'Check the result without repeating Apply.' }),
-    error && jsx('p', { role: 'alert', children: error }),
-    saved === 'saved' ? button('Done', () => onClose ? onClose(false) : host.navigate('/settings'), busy)
-      : button('Check result', reconcile, busy),
+    error && alert(error),
+    jsx('footer', { className: footer, children: saved === 'saved'
+      ? button('Done', () => onClose ? onClose(false) : host.navigate('/settings'), busy, 'default')
+      : button('Check result', reconcile, busy, 'default') }),
   ] });
 
+  const missing = active.current?.pluginMissing;
   const content = {
-    Connection: () => active.current?.pluginMissing
-      ? jsxs('div', { children: [jsx(MissingPluginNotice, { ctx }), button('Refresh', () => refresh())] })
-      : recovery(connection, active.current, refresh,
-        serviceFields(identities, label, connect, identity, setIdentity, site, setSite)),
-    Space: () => jsxs('div', { children: [jsx('p', { children: label(identity) }),
+    Connection: () => missing ? jsx(MissingPluginNotice, { ctx }) : recovery(connection, active.current,
+      serviceFields(identities, label, identity, setIdentity, site, setSite, busy)),
+    Space: () => jsxs('div', { className: 'grid gap-4', children: [jsx('p', { className: muted, children: label(identity) }),
       !busy && !error && chooseSpace(choices, draft, edit, search, setSearch)] }),
     Automation: () => jsxs('div', { className: 'grid gap-4', children: [
       toggle('Auto-Recall', 'Add short, source-linked context to relevant primary turns.', draft.recall, (value) => edit('recall', value)),
@@ -339,7 +370,8 @@ export function Wizard({ ctx, onClose, overview }) {
       draft.auto_write && modelFields('Writer model', draft.writer, (value) => edit('writer', value)),
     ] }) : jsx('p', { children: 'No model is needed when both automations are off.' }),
     Nodes: () => jsxs('div', { className: 'grid gap-2', children: [
-      ...nodes.slice(0, expanded ? nodes.length : 3).map((name) => field(`${name} parent page ID`, draft.nodes[name] ?? '',
+      ...nodes.slice(0, expanded ? nodes.length : 3).map((name) => field(`${name} parent page ID`,
+        'Leave blank if this node should not receive automatic writes.', draft.nodes[name] ?? '',
         (value) => edit('nodes', { ...draft.nodes, [name]: value }))),
       button(expanded ? 'Show fewer nodes' : 'Show more nodes', () => setExpanded(!expanded), busy),
     ] }),
@@ -365,25 +397,35 @@ export function Wizard({ ctx, onClose, overview }) {
     });
     setError(''); setState(flow[position + 1]);
   }
-  return jsxs('section', { className: 'h-full overflow-auto', 'aria-busy': busy, children: [
-    jsxs('div', { className: 'mx-auto grid max-w-3xl gap-5 p-4 sm:p-8', children: [
-      jsx('h2', { ref: heading, tabIndex: -1, children: `Step ${position + 1} of ${flow.length} · ${state}` }),
-      jsx('p', { children: 'Central Brain uses a checked profile-local Confluence connection.' }),
-      jsx('fieldset', { disabled: busy, children: content[state]() }),
-      busy && jsx('p', { role: 'status', children: 'Working…' }),
-      error && jsx('p', { role: 'alert', children: error }),
-      state === 'Space' && error && button('Retry spaces', loadSpaces, busy),
-      confirm && jsxs('div', { role: 'group', 'aria-label': 'Discard draft?', children: [
-        button('Keep editing', () => setConfirm(false)), button('Discard draft', discard),
+  const back = () => { setChecked(null); setError(''); setState(flow[position - 1]); };
+  const cancel = () => dirty ? setConfirm(true) : discard();
+  const mainAction = position === 0
+    ? !missing && button('Use service account', connect, busy || !identity || !site.trim(), 'default')
+    : button(state === 'Review' ? 'Apply' : 'Continue', following, stopped || confirm, 'default');
+  return jsx('section', { className: 'h-full overflow-auto', children: jsxs('div', { className: page, children: [
+    jsx('h2', { className: 'text-xl font-semibold', children: 'Central Brain setup' }),
+    stepper(flow, state),
+    jsxs('section', { className: card, 'aria-busy': busy, children: [
+      jsx('h3', { className: 'text-lg font-semibold', ref: heading, tabIndex: -1, children: `Step ${position + 1} of ${flow.length} · ${state}` }),
+      jsx('fieldset', { className: 'min-w-0', disabled: busy, children: content[state]() }),
+      busy && jsx('p', { role: 'status', className: muted, children: 'Working…' }),
+      error && alert(error),
+      state === 'Space' && error && jsx('div', { children: button('Retry spaces', loadSpaces, busy) }),
+      confirm && jsxs('div', { role: 'group', 'aria-label': 'Discard draft?', className: card, children: [
+        jsx('p', { children: 'Discard unsaved changes?' }),
+        jsxs('div', { className: 'flex flex-wrap gap-2', children: [
+          button('Keep editing', () => setConfirm(false)), button('Discard draft', discard, false, 'destructive'),
+        ] }),
       ] }),
-      jsxs('footer', { className: 'flex flex-wrap gap-2', children: [
-        button('Back', () => { setChecked(null); setError(''); setState(flow[position - 1]); }, busy || position === 0),
-        state !== 'Connection' && button(state === 'Review' ? 'Apply' : 'Continue', following, stopped || confirm),
-        button('Cancel', () => dirty ? setConfirm(true) : discard(), busy || confirm),
+      jsxs('footer', { className: footer, children: [
+        position === 0 && button('Refresh', () => refresh(), busy),
+        button('Cancel', cancel, busy || confirm, 'ghost'),
+        button('Back', back, busy || position === 0),
+        mainAction,
       ] }),
-      jsx('p', { children: 'Terminal alternative: hermes memory setup central-brain' }),
     ] }),
-  ] });
+    jsx('p', { className: muted, children: 'Terminal alternative: hermes memory setup central-brain' }),
+  ] }) });
 }
 
 function overviewRows(data, ctx) {
@@ -392,9 +434,8 @@ function overviewRows(data, ctx) {
       event.preventDefault();
       return ctx.os.openExternal(url).catch(() => false);
     },
-    className: 'underline break-all', children: label });
+    className: 'break-words text-(--ui-accent) underline underline-offset-2', children: label });
   const model = (target) => target ? `${target.provider} / ${target.model}` : 'None';
-  const count = (value) => value.total ?? `Unavailable (${value.reason})`;
   return [
     ['Account', data.account.name ? `${data.account.name} (${data.account.type})` : data.account.type],
     ['Site URL', link(data.site, data.site)],
@@ -402,26 +443,52 @@ function overviewRows(data, ctx) {
     ['Auto-Recall', data.features.recall ? 'On' : 'Off'],
     ['Auto-Write (saved setting)', data.features.auto_write ? 'On' : 'Off'],
     ['Ranker model', model(data.ranker)], ['Writer model', model(data.writer)],
-    ['Pages written by Central Brain', jsxs('div', { children: [
-      jsx('span', { children: count(data.managed_pages) }),
-      jsx('small', { className: 'block text-xs', children: 'since the plugin was set up' }),
-    ] })],
-    ['Observation pages', count(data.observations)],
-    ['All pages in space', count(data.space_pages ?? { reason: 'count_not_supported' })],
   ];
+}
+
+function details(rows) {
+  return jsx('dl', { className: 'grid text-sm', children: rows.map(([title, value]) =>
+    jsxs('div', { className: 'grid grid-cols-2 gap-3 border-t border-(--ui-stroke-secondary) py-2', children: [
+      jsx('dt', { className: 'break-words text-(--ui-text-secondary)', children: title }),
+      jsx('dd', { className: 'min-w-0 break-words font-medium', children: value }),
+    ] }, title)) });
+}
+
+function metrics(data) {
+  const count = (value) => value.total ?? `Unavailable (${value.reason})`;
+  const rows = [['Pages written by Central Brain', jsxs('div', { children: [
+    jsx('span', { children: count(data.managed_pages) }),
+    jsx('small', { className: `block font-normal ${muted}`, children: 'since the plugin was set up' }),
+  ] })], ['Observation pages', count(data.observations)],
+  ['All pages in space', count(data.space_pages ?? { reason: 'count_not_supported' })]];
+  return jsx('dl', { className: 'grid gap-3', style: { gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12rem), 1fr))' },
+    children: rows.map(([title, value]) => jsxs('div', { className: 'grid content-start gap-2 rounded-md bg-muted p-4', children: [
+      jsx('dt', { className: muted, children: title }),
+      jsx('dd', { className: 'break-words text-lg font-semibold tabular-nums', children: value }),
+    ] }, title)),
+  });
 }
 
 export function Settings({ ctx }) {
   const [data, setData] = useState(null);
+  const [header, setHeader] = useState('');
   const [attempt, setAttempt] = useState(0);
   const [editing, setEditing] = useState(false);
   const [cleanupUnconfirmed, setCleanupUnconfirmed] = useState(false);
   useEffect(() => {
     let current = true;
+    async function loadHeader() {
+      try {
+        const { png } = await ctx.rest('/setup/header', { timeoutMs: 5000 });
+        if (current) setHeader(`data:image/png;base64,${png}`);
+      } catch { /* The artwork is optional on older agents. */ }
+    }
     async function load() {
       try {
         const summary = await ctx.rest('/setup/overview', { timeoutMs: 12000 });
-        if (current) setData(summary);
+        if (!current) return;
+        setData(summary);
+        if (summary.configured) void loadHeader();
       } catch (error) {
         if (current) setData(requestFailure(error));
       }
@@ -438,25 +505,36 @@ export function Settings({ ctx }) {
   }
   if (editing) return jsx(Wizard, { ctx, onClose: closeWizard, overview: data });
   if (data?.configured === false) return jsx(Wizard, { ctx });
-  const status = data === null ? 'Checking connection…'
-    : data.connection === 'connected' ? 'Connected'
-    : data.connection === 'error' ? 'Connection failed' : 'Connection status unavailable';
-  return jsx('section', { className: 'h-full overflow-auto', 'aria-busy': data === null, children:
-    jsxs('div', { className: 'mx-auto grid max-w-3xl gap-5 p-4 sm:p-8', children: [
-      jsx('h2', { children: 'Central Brain overview' }),
-      data?.pluginMissing ? jsx(MissingPluginNotice, { ctx }) : jsx('p', { role: 'status', children: status }),
-      cleanupUnconfirmed && jsx('p', { role: 'alert', children: 'Draft cleanup on the server could not be confirmed.' }),
-      data?.reason && jsx('p', { children: `Reason: ${data.reason}` }),
-      data?.auto_write_block_reason && jsx('p', { role: 'alert', children: `Automatic writing is blocked (${data.auto_write_block_reason}).` }),
-      data?.writing_paused && jsx('p', { role: 'alert', children: writingPaused }),
-      data?.configured && jsx('dl', { className: 'grid gap-2', children: overviewRows(data, ctx).map(([title, value]) =>
-        jsxs('div', { children: [jsx('dt', { children: title }), jsx('dd', { children: value, className: 'break-words' })] }, title)) }),
-      jsxs('footer', { className: 'flex flex-wrap gap-2', children: [
-        data?.configured && button('Change setup', () => setEditing(true)),
+  const [status, variant] = data === null ? ['Checking connection…', 'muted']
+    : data.connection === 'connected' ? ['Connected', 'success']
+    : data.connection === 'error' ? ['Error', 'destructive'] : ['Unavailable', 'muted'];
+  return jsx('section', { className: 'h-full overflow-auto', children: jsxs('div', { className: page, children: [
+    jsxs('header', { className: 'grid gap-3', children: [
+      header && jsx('img', { src: header, alt: 'Central Brain', className: 'w-full rounded-lg',
+        style: { aspectRatio: '4 / 1', maxHeight: 160, objectFit: 'cover' } }),
+      jsx('h2', { className: 'text-xl font-semibold', children: 'Central Brain overview' }),
+    ] }),
+    jsxs('section', { className: card, children: [
+      jsxs('div', { className: 'flex flex-wrap items-center justify-between gap-2', children: [
+        jsx('h3', { className: 'text-lg font-semibold', children: 'Connection' }),
+        jsx('div', { role: 'status', children: jsx(Badge, { variant, children: status }) }),
+      ] }),
+      data?.pluginMissing && jsx(MissingPluginNotice, { ctx }),
+      cleanupUnconfirmed && alert('Draft cleanup on the server could not be confirmed.'),
+      data?.reason && jsx('p', { className: muted, children: `Reason: ${data.reason}` }),
+      data?.auto_write_block_reason && alert(`Automatic writing is blocked (${data.auto_write_block_reason}).`),
+      data?.writing_paused && alert(writingPaused),
+      data?.configured && details(overviewRows(data, ctx)),
+      jsxs('footer', { className: footer, children: [
+        data?.configured && button('Change setup', () => setEditing(true), false, 'default'),
         button('Refresh', refresh, data === null),
       ] }),
     ] }),
-  });
+    data?.configured && jsxs('section', { className: card, children: [
+      jsx('h3', { className: 'text-lg font-semibold', children: 'Page counts' }),
+      metrics(data),
+    ] }),
+  ] }) });
 }
 
 function ScopedSettings({ ctx }) {

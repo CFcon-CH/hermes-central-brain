@@ -43,6 +43,10 @@ A configured profile opens on a read-only overview with saved destination and au
 
 The counts may overlap and should not be added together. A saved Auto-Write switch is not proof that the writer is active; setup blocks and publication holds are shown separately. Site and space links open in the system browser. Select **Change setup** to reopen the wizard.
 
+![Central Brain overview with example data](docs/media/desktop-overview.png)
+
+![Connection and Space steps of the Central Brain setup wizard with example data](docs/media/desktop-setup.png)
+
 ## Privacy and data flow
 
 - **Atlassian network access.** The service-account transport sends the OAuth client ID and secret to `auth.atlassian.com` for a short-lived bearer token. It checks tenant identity at the configured `*.atlassian.net` site without authorization and sends the bearer only to `api.atlassian.com` for Confluence operations. Reads can include search terms, page bodies, versions, and labels; authorized writes send managed observations and labels. When Auto-Write searches for related pages, it sends terms derived from the admitted brief to Confluence **before** the writer proposes a finding or the plugin checks it. Those terms can reach Atlassian even if nothing is published. The transport requires TLS and ignores environment proxies, including `HTTPS_PROXY`. There is no plugin telemetry or usage reporting.

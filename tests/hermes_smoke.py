@@ -1,7 +1,8 @@
 """Native Hermes setup, recall, writer, memory mirror, and API in two disposable homes."""
-from ipaddress import ip_address
+from base64 import b64decode
 import csv
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
@@ -153,9 +154,16 @@ def desktop(home, fixture, *, service_setup=False):
     with TestClient(app) as client:
         assert client.get(prefix + '/status').status_code == 401
         assert client.get(prefix + '/overview').status_code == 401
+        assert client.get(prefix + '/header').status_code == 401
         selection = {'transport': 'service_account', 'identity': 'codex', 'site': fixture.site}
         legacy = {'transport': 'connector'}
         client.headers['X-Fixture-Owner'] = 'allowed'
+        header = client.get(prefix + '/header')
+        assert header.status_code == 200 and header.headers['cache-control'] == 'no-store'
+        assert header.headers['content-type'] == 'application/json'
+        pixels = b64decode(header.json()['png'], validate=True)
+        assert pixels.startswith(b'\x89PNG\r\n\x1a\n')
+        assert pixels == (directory / 'central-brain-header.png').read_bytes()
         response = client.get(prefix + '/overview')
         assert response.status_code == 200 and response.headers['cache-control'] == 'no-store'
         overview = response.json()
