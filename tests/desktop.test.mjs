@@ -345,6 +345,37 @@ test('Cancel returns from editing even when there is no active server draft', as
   assert.deepEqual(ui.calls.map(({ route }) => route), ['status']);
 });
 
+for (const [failure, error] of [
+  ['rejected', new Error('private backend detail')],
+  ['timed out', new DOMException('private backend detail', 'TimeoutError')],
+]) {
+  test(`editing returns to a refreshed overview when discard ${failure}`, async () => {
+    const ui = fixture({ overview: () => overview, discard: async () => { throw error; } }, Settings);
+    ui.draw();
+    await flush();
+    await ui.click('Change setup');
+    if (failure === 'rejected') {
+      ui.draw();
+      await flush();
+      assert.equal(ui.button('Continue').disabled, false);
+      await ui.click('Cancel');
+    } else {
+      await openSpace(ui);
+      await ui.click('Cancel');
+      await ui.click('Discard draft');
+    }
+    ui.text('Checking connection…');
+    await flush();
+    ui.text('Central Brain overview');
+    ui.find(({ props }) => props.role === 'alert' &&
+      props.children === 'Draft cleanup on the server could not be confirmed.');
+    assert.equal(ui.overviewCalls.length, 2);
+    assert.deepEqual(ui.calls.map(({ route }) => route),
+      failure === 'rejected' ? ['status', 'discard'] : ['status', 'spaces', 'discard']);
+    assert.deepEqual(ui.calls.at(-1).options, { method: 'POST', body: { draft: status.draft }, timeoutMs: 5000 });
+  });
+}
+
 test('Cancel confirms discard without saving', async () => {
   const ui = fixture();
   await openSpace(ui);
