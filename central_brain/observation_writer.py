@@ -16,6 +16,7 @@ MAX_BRIEF = 500
 MAX_CANDIDATES = 3
 MAX_TITLE = 120
 MARKER = 'Central Brain observation: '
+OBSERVATION_LABEL = 'type-observation'
 WRITER_PURPOSE = 'central-brain.observation-writer'
 # A Git revision binding is `<name>@<40 hex>`, optionally `-dirty`; see OBSERVATION-WRITER.md.
 # A bare SHA is not a binding and stays subject to the privacy filter.
@@ -30,6 +31,7 @@ PRIVATE = re.compile(
     r'\b(?:pass(?:word|wd)|secret|token|api[-_ ]?key|authorization|bearer|private[-_ ]?key|redacted)\b|'
     r'\b[A-Za-z0-9_+/=-]{25,}\b', re.I,
 )
+INLINE_IDENTIFIER = re.compile(r'(?<![\w\\`])`([A-Za-z_][A-Za-z0-9_.-]*)`(?![\w`])')
 PHONE = re.compile(r'\b(?:\d[ .()+-]*){7,}\b')
 DATE = re.compile(r'\b(?a:\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})\b')
 SESSION = re.compile(r'[a-z0-9][a-z0-9._-]{0,79}')
@@ -71,6 +73,10 @@ def safe_brief(text: str, *, on_privacy_skip=None) -> bool:
         return False
     normalized = unicodedata.normalize('NFKC', text)
     masked = REVISION_TOKEN.sub(lambda match: ' ' + match[1].replace('/', ' ') + ' ', normalized)
+    # Remove only admitted delimiters from the privacy scan, not from the evidence.
+    # Mask revisions first so stripping delimiters cannot manufacture a revision binding.
+    if normalized.count('`') == text.count('`'):
+        masked = INLINE_IDENTIFIER.sub(r'\1', masked)
     admitted = (text == text.strip() and text.isprintable() and normalized.isprintable()
                 and not PRIVATE.search(masked) and not PHONE.search(DATE.sub(_mask_date, masked)))
     if not admitted and on_privacy_skip is not None:
@@ -116,7 +122,7 @@ def observation_title(text: str) -> str:
 
 def observation_labels(finding: Finding) -> tuple[str, ...]:
     """Kherep label axes a writer may set; the publisher adds the computed runtime label."""
-    return ('type-observation', 'evidence-' + finding.evidence, 'status-author-model',
+    return (OBSERVATION_LABEL, 'evidence-' + finding.evidence, 'status-author-model',
             'session-' + finding.session_id)
 
 

@@ -26,16 +26,120 @@ class SearchV2Tests(unittest.TestCase):
         self.calls = []
         return fixture
 
-    def query(self, fixture, *, ranker_answer='{"selections":[1]}', query='durable observation', overrides=None):
+    def query(self, fixture, *, ranker_answer='{"selections":[1]}', query='durable observation', overrides=None,
+              for_write=False):
         def rank(_target, messages, _deadline):
             self.calls.append(json.loads(messages[-1]['content']))
             if isinstance(ranker_answer, Exception):
                 raise ranker_answer
             return ranker_answer
 
-        adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(fixture.dispatch, alias='example'), rank)
+        adapter = ConnectorSearch(fixture.config, fixture.scope, Confluence(fixture.dispatch, alias='example'), rank,
+                                  for_write=for_write)
         kwargs = {'scope': fixture.scope, 'query': query, 'limit': 3, 'deadline': time.monotonic() + 5}
         return adapter.search(**(kwargs | (overrides or {})))
+
+    def test_writer_rates_managed_pages_even_when_space_wide_search_is_incomplete(self):
+        fixture = self.fixture()
+        dispatch = fixture.dispatch
+        long_query = 'Analyse whether the current build packaging parser validation workflow can verify distinct targets today'
+
+        def read(name, args, request_id):
+            if name.endswith('CQL_SEARCH') and ' AND label = "type-observation"' not in args['cql']:
+                rows = [{'content': fixture.known | {'type': 'page', 'space': {'id': '1', 'key': 'KB'}}}]
+                return reply({'results': rows, 'size': 1, 'start': 0, 'totalSize': 50,
+                              '_links': fixture.origin | {'next': '/next'}})
+            if name.endswith('CQL_SEARCH'):
+                self.assertNotIn('text ~', args['cql'])
+            return dispatch(name, args, request_id)
+
+        fixture.dispatch = read
+        self.assertEqual(self.query(fixture, query=long_query, ranker_answer='{"selections":[]}').reason,
+                         'incomplete_search')
+        ranked = self.query(fixture, query=long_query, ranker_answer='{"selections":[]}', for_write=True)
+        self.assertEqual(ranked.state.value, 'verified_empty')
+        self.assertEqual(self.calls[-1]['candidates'][0]['id'], '12')
+
+    def test_writer_refuses_empty_or_unverified_pool(self):
+        for case in ('empty', 'unmanaged', 'wrong_parent', 'withdrawn'):
+            with self.subTest(case=case):
+                fixture = self.fixture()
+                if case == 'empty':
+                    fixture.labels.remove('type-observation')
+                elif case == 'unmanaged':
+                    fixture.known['body']['storage']['value'] = '<p>Unmanaged title</p>'
+                elif case == 'wrong_parent':
+                    fixture.known['parentId'] = '10'
+                else:
+                    fixture.labels.add('cb-state-2-outdated')
+                self.assertEqual(self.query(fixture, for_write=True).reason, 'incomplete_search')
+                self.assertFalse(self.calls)
+
+    def test_writer_refuses_ranker_hits_that_would_be_truncated(self):
+        fixture = self.fixture()
+        dispatch = fixture.dispatch
+
+        def read(name, args, request_id):
+            if name.endswith('CQL_SEARCH'):
+                rows = [{'content': fixture.known | {'id': str(i), 'type': 'page', 'space': {'id': '1', 'key': 'KB'}}}
+                        for i in range(12, 16)]
+                return reply({'results': rows, 'size': len(rows), 'start': 0, 'totalSize': len(rows),
+                              '_links': fixture.origin})
+            if name.endswith('GET_PAGE_BY_ID'):
+                return reply(fixture.known | {'id': args['id']})
+            return dispatch(name, args, request_id)
+
+        fixture.dispatch = read
+        result = self.query(fixture, for_write=True, ranker_answer='{"selections":[1,2,3,4]}')
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual((result.hits, result.reason), ((), 'incomplete_search'))
+
+    def test_writer_ranker_miss_does_not_skip_exact_duplicate_check(self):
+        from central_brain.observation_runtime import run_observation
+        from test_writer import TURN, CFG, model
+
+        fixture = self.fixture()
+        config = replace(fixture.config, writer=CFG.writer)
+        client = publisher_fixtures.FakePublisherClient(fixture.dispatch, alias='example')
+        search = ConnectorSearch(config, fixture.scope, client, lambda *_: '{"selections":[]}', for_write=True)
+        publisher = publisher_fixtures.Publisher(config, fixture.scope, client, reserve=lambda *_: True)
+        brief = fixture.finding.observation
+        evidence = replace(TURN, scope=fixture.scope, sanitized_brief=brief)
+        receipt = run_observation(config, fixture.scope, evidence, model({'findings': [{'quote': brief, 'node': 'Operations'}]}),
+                                  lambda: publisher, search=search, is_current=lambda: True, deadline=time.monotonic() + 30)
+        self.assertTrue(receipt.duplicate)
+        self.assertEqual([op for op, _ in fixture.calls].count('CREATE_PAGE'), 1)
+
+    def test_writer_can_create_after_complete_managed_search_and_title_check(self):
+        from central_brain.observation_runtime import run_observation
+        from test_writer import TURN, CFG, model
+
+        indexed = self.fixture()
+        assert indexed.known is not None
+        indexed.known['id'] = '41'
+        destination = publisher_fixtures.PublisherV2Tests()
+        destination.setUp()
+
+        def dispatch(name, args, request_id):
+            inventory = name.endswith('CQL_SEARCH') and ' AND label = "type-observation"' in args['cql']
+            indexed_page = name.endswith(('GET_PAGE_BY_ID', 'GET_LABELS_FOR_PAGE')) and args['id'] == '41'
+            if inventory or indexed_page:
+                return indexed.dispatch(name, args, request_id)
+            return destination.dispatch(name, args, request_id)
+
+        config = replace(destination.config, writer=CFG.writer)
+        client = publisher_fixtures.FakePublisherClient(dispatch, alias='example')
+        search = ConnectorSearch(config, destination.scope, client, lambda *_: '{"selections":[]}', for_write=True)
+        publisher = publisher_fixtures.Publisher(config, destination.scope, client, reserve=lambda *_: True)
+        brief = 'The `fixture` runner verifies correct package assembly.'
+        evidence = replace(TURN, scope=destination.scope, sanitized_brief=brief)
+        complete = model({'findings': [{'quote': brief, 'node': 'Operations'}]})
+        receipt = run_observation(config, destination.scope, evidence, complete, lambda: publisher, search=search,
+                                  is_current=lambda: True, deadline=time.monotonic() + 30)
+        self.assertFalse(receipt.duplicate)
+        self.assertNotEqual(receipt.page_id, '41')
+        self.assertEqual([op for op, _ in destination.calls].count('CREATE_PAGE'), 1)
+        self.assertEqual(publisher_fixtures.managed_content(destination.known)[1], 'Finding: ' + brief)
 
     def test_automatic_search_returns_verified_hits_while_ranker_is_stuck(self):
         fixture = self.fixture()

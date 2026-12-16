@@ -441,8 +441,11 @@ class HostTests(unittest.TestCase):
         self.context.assert_called_once()
 
     def test_entrypoint_writer_admission_releases_capacity_if_start_fails(self):
+        from test_observation_runtime import searching
+
         self.seed()
         plugin = self.plugin()
+        self.enterContext(patch.object(plugin, '_search_adapter', return_value=searching()))
         brain = plugin.CentralBrain(writer_complete=model({'findings': []}))
         query = 'Work brief: investigate parser migration'
         observation = 'Central Brain observation: ' + BRIEF
@@ -494,7 +497,7 @@ class HostTests(unittest.TestCase):
             self.assertEqual((record.levelname, record.getMessage(), record.exc_info),
                              (level, 'Central Brain observation: ' + diagnostic, None))
 
-    def test_memory_mirror_reports_incomplete_search_after_successful_ranker(self):
+    def test_memory_mirror_reports_incomplete_managed_search_before_ranking(self):
         self.seed()
         plugin = self.plugin()
         writer = model({'findings': []})
@@ -523,8 +526,11 @@ class HostTests(unittest.TestCase):
         brain.on_memory_write('add', 'memory', BRIEF, metadata=FOREGROUND_MEMORY)
         with self.assertLogs(plugin.logger, 'WARNING') as logs:
             self.spawn.call_args.args[0]()
-        ranker.assert_called_once()
+        ranker.assert_not_called()
         writer.assert_not_called()
+        query, = (args['cql'] for name, args, _ in (call.args for call in self.dispatch.call_args_list)
+                  if name.endswith('CQL_SEARCH'))
+        self.assertIn(' AND label = "type-observation"', query)
         with closing(sqlite3.connect(self.home / 'central-brain-publications.sqlite3')) as db:
             self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='create_intent'").fetchone())
         self.assertTrue(all(call.args[0].split('__')[-1].startswith(('GET_', 'CQL_'))
@@ -545,11 +551,34 @@ class HostTests(unittest.TestCase):
         ])
         self.spawn.assert_not_called()
 
-    def test_dated_memory_reaches_writer_unchanged_after_verified_empty_search(self):
+    def test_dated_memory_with_inline_code_reaches_writer_unchanged(self):
+        from central_brain.publisher_v2 import MARKER, storage
+
         _, brain = self.foreground_writer()
         brain._writer_complete = model({'findings': []})
-        brief = 'Fixture parser cutover completed on 15.12.2026.'
+        brief = 'Fixture `parser` cutover completed on 15.12.2026.'
+        page = {'id': '41', 'parentId': '30', 'spaceId': '20', 'status': 'current', 'title': 'Other fixture fact',
+                'body': {'storage': storage((MARKER, 'Finding: Other fixture fact', 'Evidence state: assumed',
+                                             'Origin: Fixture', 'Source: Fixture', 'Timestamp: Fixture'))}}
+
+        def read(name, params, request_id):
+            if name.endswith('CQL_SEARCH'):
+                self.assertIn(' AND label = "type-observation"', params['cql'])
+                indexed = {'content': page | {'type': 'page', 'space': {'id': '20', 'key': 'TEST'}}}
+                return reply({'results': [indexed], 'size': 1, 'start': 0, 'totalSize': 1})
+            if name.endswith('GET_PAGE_BY_ID') and params['id'] == '41':
+                return reply(page)
+            if name.endswith('GET_LABELS_FOR_PAGE'):
+                return reply({'results': [{'name': 'type-observation', 'prefix': 'global'}]})
+            return self.connector(name, params, request_id)
+
+        self.dispatch.side_effect = read
+        target = CFG.ranker
+        assert target is not None
+        brain._ranker_complete = Mock(return_value=SimpleNamespace(provider=target.provider, model=target.model,
+                                                                  text='{"selections":[]}'))
         brain.on_memory_write('add', 'memory', brief, metadata=FOREGROUND_MEMORY)
+        self.spawn.assert_called_once()
         self.spawn.call_args.args[0]()
         brain._writer_complete.assert_called_once()
         request = json.loads(brain._writer_complete.call_args.kwargs['messages'][-1]['content'])

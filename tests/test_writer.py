@@ -33,6 +33,20 @@ def model(payload):
 
 
 class WriterTests(unittest.TestCase):
+    def test_inline_identifiers_do_not_bypass_private_material_rules(self):
+        from central_brain.observation_writer import safe_brief
+
+        self.assertTrue(safe_brief('The `fixture.parser` uses the `_fallback` adapter.'))
+        for private in ('`password`', '`api-key`', '`authorization`', '`secret`',
+                        '`abcdefghijklmnopqrstuvwxyz012345`', 'a@example.invalid', 'www.example.invalid',
+                        'https://example.invalid', r'C:\private', '/private', '<sample>', '+1 (202) 555-0147',
+                        '｀parser｀', '`parser', '``parser``', '```parser```', r'\`parser`', '`two words`',
+                        f'`parser`@{SHA}', 'a\tvalue'):
+            with self.subTest(private=private):
+                skip = Mock()
+                self.assertFalse(safe_brief(f'The `fixture` rule rejects {private} in inputs.', on_privacy_skip=skip))
+                skip.assert_called_once_with()
+
     def test_valid_empty_only_sends_brief_nodes_and_related_titles(self):
         from central_brain.observation_writer import ObservationWriter
         complete = model({'findings': []})

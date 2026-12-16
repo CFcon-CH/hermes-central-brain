@@ -6,15 +6,17 @@ from dataclasses import replace
 from time import monotonic
 
 from .contracts import Candidate, EVIDENCE_LABELS
-from .onboarding import SetupError, numeric_id, obj, records
+from .observation_writer import OBSERVATION_LABEL
+from .onboarding import SetupError, cql_string, numeric_id, obj, records
 from .publisher_v2 import MARKER, OUTDATED, global_labels, latest_state, managed_content, numbered_state
-from .search import BoundedCalls, BoundSearch, SearchFailure, finish, remaining
+from .search import INCOMPLETE_SEARCH, BoundedCalls, BoundSearch, SearchFailure, finish, remaining
 from .search_model import ModelSearch, snippet, text_filter, words
 from .setup_v2 import Destination, label_pairs
 from .service_transport import client_budget
 from .transport import ConnectionNeedsAttention
 
 POOL_LIMIT = 6
+WRITE_POOL_LIMIT = 25
 READ_WORKERS = 4
 RECALL_POOL_LIMIT = 4
 RECALL_READ_SECONDS = 4.0
@@ -87,11 +89,12 @@ def _lexical(query, candidates):
 
 
 class ConnectorSearch(BoundSearch):
-    def __init__(self, config, scope, client, rank, *, automatic=False, check_scope=None):
+    def __init__(self, config, scope, client, rank, *, automatic=False, check_scope=None, for_write=False):
         super().__init__(config, scope)
         self.client = client
         self.ranker = ModelSearch(config.ranker, rank)
         self.automatic = automatic
+        self.for_write = for_write
         self._check_scope = check_scope
         self._reads = BoundedCalls(READ_WORKERS)
         self._ranks = BoundedCalls(1)
@@ -99,30 +102,46 @@ class ConnectorSearch(BoundSearch):
     def _search(self, query, limit, deadline):
         if self.ranker.target is None:
             raise SearchFailure('ranker_not_configured')
-        condition, query_cut = text_filter(query)
         rank_deadline = deadline - RECALL_RENDER_RESERVE
         read_deadline = min(rank_deadline, monotonic() + RECALL_CANDIDATE_SECONDS) if self.automatic else deadline
-        client = RecallReads(self.client, self._reads, read_deadline) if self.automatic else self.client
-        try:
-            with client_budget(self.client, read_deadline):
-                destination = Destination(client, self._target)
-                remaining(read_deadline)
-                pool_limit = RECALL_POOL_LIMIT if self.automatic else POOL_LIMIT
-                expand = RECALL_EXPAND if self.automatic else EXPAND
-                rows, more = destination.search(condition, limit=pool_limit, expand=expand)
-                candidates, skipped = self._candidates(destination, rows, read_deadline)
-        except ConnectionNeedsAttention:
-            raise SearchFailure('connection_needs_attention') from None
-        except TimeoutError:
-            raise SearchFailure('timeout') from None
+        candidates, incomplete = self._pool(query, read_deadline)
         remaining(deadline)
-        incomplete = query_cut or more or skipped
         if self.automatic:
             outcome = self._recall_rank(query, limit, rank_deadline, candidates, incomplete)
             if self._check_scope is not None:
                 self._check_scope()
             return outcome
-        return self.ranker.rank_candidates(query, limit, deadline, candidates, incomplete)
+        ranked = self.ranker.rank_candidates(query, limit, deadline, candidates, incomplete)
+        if self.for_write and ranked.truncated:
+            raise SearchFailure(INCOMPLETE_SEARCH)
+        return ranked
+
+    def _pool(self, query, deadline):
+        if self.for_write:
+            # Inventory observations without a query-dependent text prefilter; exact
+            # title and digest reconciliation still run independently before mutation.
+            condition, query_cut = ' AND label = ' + cql_string(OBSERVATION_LABEL), False
+            pool_limit, expand = WRITE_POOL_LIMIT, 'content.space'
+        else:
+            condition, query_cut = text_filter(query)
+            pool_limit = RECALL_POOL_LIMIT if self.automatic else POOL_LIMIT
+            expand = RECALL_EXPAND if self.automatic else EXPAND
+        client = RecallReads(self.client, self._reads, deadline) if self.automatic else self.client
+        try:
+            with client_budget(self.client, deadline):
+                destination = Destination(client, self._target)
+                remaining(deadline)
+                rows, more = destination.search(condition, limit=pool_limit, expand=expand)
+                if self.for_write and more:
+                    raise SearchFailure(INCOMPLETE_SEARCH)
+                candidates, skipped = self._candidates(destination, rows, deadline)
+        except ConnectionNeedsAttention:
+            raise SearchFailure('connection_needs_attention') from None
+        except TimeoutError:
+            raise SearchFailure('timeout') from None
+        if self.for_write and not candidates:
+            raise SearchFailure(INCOMPLETE_SEARCH)
+        return candidates, query_cut or more or skipped
 
     def _recall_rank(self, query, limit, deadline, candidates, incomplete):
         if not candidates:
@@ -221,6 +240,8 @@ class ConnectorSearch(BoundSearch):
 
     def _candidate(self, page_id, page, labels, row):
         content = managed_content(page)
+        if self.for_write and (content is None or numeric_id(page.get('parentId')) not in self._target.nodes.values()):
+            return None
         visible, evidence = current_evidence(page, labels, content)
         if not visible:
             return None
