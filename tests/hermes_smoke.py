@@ -123,7 +123,10 @@ class Fixture:
             case 'GET_PAGE_BY_ID':
                 data = {'42': self.node, '43': self.page}[arguments['id']]
             case 'GET_LABELS_FOR_PAGE':
-                data = {'results': [{'name': 'evidence-assumed', 'prefix': 'global'}]}
+                labels = [{'name': 'evidence-assumed', 'prefix': 'global'}]
+                if arguments['id'] == self.page['id']:
+                    labels.append({'name': 'cb-managed', 'prefix': 'global'})
+                data = {'results': labels}
             case _:
                 raise AssertionError('Unexpected connector operation')
         return json.dumps({'account': ALIAS, 'response': {'successful': True,
