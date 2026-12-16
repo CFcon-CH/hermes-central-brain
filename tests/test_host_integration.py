@@ -532,7 +532,7 @@ class HostTests(unittest.TestCase):
         writer.assert_not_called()
         first, followup = (args for name, args, _ in (call.args for call in self.dispatch.call_args_list)
                            if name.endswith('CQL_SEARCH'))
-        self.assertIn(' AND label = "type-observation"', first['cql'])
+        self.assertIn(' AND label = "cb-managed"', first['cql'])
         self.assertEqual(followup['cql'], first['cql'])
         self.assertEqual(followup['cursor'], 'fixture')
         with closing(sqlite3.connect(self.home / 'central-brain-publications.sqlite3')) as db:
@@ -567,13 +567,13 @@ class HostTests(unittest.TestCase):
 
         def read(name, params, request_id):
             if name.endswith('CQL_SEARCH'):
-                self.assertIn(' AND label = "type-observation"', params['cql'])
+                self.assertIn(' AND label = "cb-managed"', params['cql'])
                 indexed = {'content': page | {'type': 'page', 'space': {'id': '20', 'key': 'TEST'}}}
                 return reply({'results': [indexed], 'size': 1, 'start': 0, 'totalSize': 1})
             if name.endswith('GET_PAGE_BY_ID') and params['id'] == '41':
                 return reply(page)
             if name.endswith('GET_LABELS_FOR_PAGE'):
-                return reply({'results': [{'name': 'type-observation', 'prefix': 'global'}]})
+                return reply({'results': [{'name': 'cb-managed', 'prefix': 'global'}]})
             return self.connector(name, params, request_id)
 
         self.dispatch.side_effect = read
