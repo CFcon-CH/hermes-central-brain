@@ -33,7 +33,13 @@ The JSON validator warned about the fallback `PluginManifest`/`get_plugin_manage
 
 ## Rule 13 — carry disclosure into release review
 
-The README records the Atlassian HTTPS destinations and legacy connector route, credential and other out-of-plugin reads, profile settings and local SQLite journal, bounded background work, and the absence of automatic shell commands or telemetry. It distinguishes data sent to the ranker and writer from data persisted to Confluence, including managed labels, page history and withdrawal semantics. After the credential and host changes, revise these disclosures to describe the exact pinned release, and restate the material data flows and permissions in the future PR. Documentation makes this pilot transparent; it does not waive rule 11.
+The README records the Atlassian HTTPS destinations and legacy connector route, credential and other out-of-plugin reads, profile settings and local SQLite journal, bounded background work, and the absence of automatic shell commands or telemetry. It distinguishes three disclosures that must carry forward:
+
+- Auto-Write can send search terms derived from an admitted brief to Confluence before writer proposal checks and even if no page is published.
+- Both ranker and writer use the Hermes plugin LLM interface. Hermes may send their inputs to a fallback route before Central Brain can reject a mismatched response.
+- Confluence retains finding text and source/lifecycle metadata, including Hermes session and turn identifiers and, where present, writer model provenance, timestamps, revision references, and related page IDs. Withdrawal excludes the page from Central Brain recall without revoking Confluence permissions, removing text or identifiers from the current page, or deleting earlier revisions or existing labels.
+
+After the credential and host changes, revise these disclosures to describe the exact pinned release, and restate the material data flows and permissions in the future PR. Documentation makes this pilot transparent; it does not waive rule 11.
 
 ## Release checklist (not executed)
 
