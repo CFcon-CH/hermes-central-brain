@@ -25,7 +25,7 @@ The plugin rejects a response reported from a different route. Hermes itself can
 
 ## Memory-write mirror
 
-Eligible built-in Hermes memory writes become managed observation pages in the bound space through `MemoryProvider.on_memory_write`. The hub's built-in memory remains authoritative; the mirror is not a copy of the memory file, and there is no operator linking, snapshot, reload, proactive backfill, reverse sync, or second connector. `sync_turn` and its `Central Brain observation:` line keep working independently, including the explicit lifecycle directives. See the [design](docs/design/memory-mirror.md) for the pinned Hermes contract.
+Eligible built-in Hermes memory writes become managed observation pages in the bound space through `MemoryProvider.on_memory_write`. The hub's built-in memory remains authoritative; the mirror is not a copy of the memory file, and there is no operator linking, snapshot, reload, proactive backfill, reverse sync, or separate Confluence transport. `sync_turn` and its `Central Brain observation:` line keep working independently, including the explicit lifecycle directives. See the [design](docs/design/memory-mirror.md) for the pinned Hermes contract.
 
 Admission constraints:
 
@@ -41,7 +41,7 @@ Page decisions per operation:
 | Operation | Behavior |
 | --- | --- |
 | Add | Hermes v1.0.4 emits the same successful callback for a new append and a duplicate add, including in committed batches. A qualifying duplicate add counts as foreground confirmation and may publish a fact without a prior claim, subject to normal admission and deduplication. If no shared digest match exists, use deterministic title lookup and managed-page checks before create. Bind the verified ID after readback. |
-| Replace | Resolve the full `metadata.previous_content` through the journal, then directly verify the managed page, mapped parent, and exact prior finding; include it within the candidate limit even if search missed it. Pin `replace_page_id` to that verified related ID, rejecting conflicting model choices or placement, and update the same ID and title at the next version. Never fall back to create. If a supplied replacement fails `safe_brief`, withdraw only the verified prior fact without sending the rejected text to a model or connector. An absent replacement payload does not trigger withdrawal. |
+| Replace | Resolve the full `metadata.previous_content` through the journal, then directly verify the managed page, mapped parent, and exact prior finding; include it within the candidate limit even if search missed it. Pin `replace_page_id` to that verified related ID, rejecting conflicting model choices or placement, and update the same ID and title at the next version. Never fall back to create. If a supplied replacement fails `safe_brief`, withdraw only the verified prior fact without sending the rejected text to a model or Confluence. An absent replacement payload does not trigger withdrawal. |
 | Remove | Use `metadata.previous_content`, not the possibly empty `content`. Verify the same binding and prior finding, send the existing publisher a withdrawn finding for that page only, mark the body outdated, then append `cb-state-<n>-outdated` with the next global sequence. Preserve history; never delete. Repair a missing label only against the matching withdrawal revision. |
 
 A missing previous entry, unknown binding, ambiguous match, or changed revision stops the mutation. A substring is not identity. An add or replace cannot reconfirm a withdrawn or superseded fact. When a replacement points back to a locally withdrawn or superseded digest, it withdraws only the verified prior binding rather than reviving the historical fact.
@@ -81,7 +81,7 @@ Indexing and the create/label calls are not atomic. Both hubs can finish before 
 
 ## Service-account guard
 
-The observation writer and memory mirror share the OAuth service-account publisher. The legacy Hermes connector is read-only; neither path can publish through it, even if an old profile still has its Auto-Write flag enabled.
+The observation writer and memory mirror share the OAuth service-account publisher. Old connector profiles are inactive, even if their Auto-Write flag is set. No writes are queued until a service account has been checked and explicitly applied with Auto-Write enabled.
 
 If a grant omits `scope`, Check tests read access and shows `service_account_write_scopes_unverified`. It does not send a test mutation. A real mutation denied with HTTP 403 on such a grant, or with an explicit insufficient-scope response, triggers `service_account_scope_missing:write` and the same persisted write hold. Correct provisioning, then run a fresh Check and Apply.
 

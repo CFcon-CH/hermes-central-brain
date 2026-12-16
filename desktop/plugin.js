@@ -2,7 +2,7 @@ import { Button, Input, Switch, host, useValue } from '@hermes/plugin-sdk';
 import { useEffect, useRef, useState } from 'react';
 import { jsx, jsxs } from 'react/jsx-runtime';
 
-const connectionHelp = 'Provision the service account and expected identity in this profile before connecting. Legacy connectors are read-only.';
+const connectionHelp = 'Provision the service account and expected identity in this profile before connecting.';
 const writingPaused = 'Automatic writing is paused. Check and apply the connection again.';
 const checkLimits = 'Check verifies read access and advertised OAuth scopes. It does not prove write permissions or model access.';
 const blankModel = () => ({ provider: '', model: '' });
@@ -76,51 +76,47 @@ function toggle(label, description, checked, onCheckedChange) {
 
 function chooseSpace(choices, draft, edit, search, setSearch) {
   const query = search.toLowerCase().trim();
-  const matches = choices.filter((row) => `${row.name} ${row.key} ${row.id}`.toLowerCase().includes(query));
+  const matches = choices.filter((row) => `${row.name} ${row.key}`.toLowerCase().includes(query));
   return jsxs('div', { className: 'grid gap-2', children: [
     field('Filter spaces', search, setSearch),
     jsx('p', { role: 'status', children: matches.length ? `${matches.length} matching spaces` : 'No matching spaces.' }),
     jsx('div', { role: 'group', 'aria-label': 'Current spaces', className: 'grid gap-2', children: matches.map((row) =>
       jsxs('label', { children: [jsx('input', { type: 'radio', name: 'central-brain-space',
         checked: draft.space_id === row.id, onChange: () => edit('space', row) }),
-      ` ${row.name} (${row.key}) · ${row.id}`] }, row.id)) }),
+      ` ${row.name} (${row.key})`] }, row.id)) }),
   ] });
 }
 
 function review(summary, choice) {
   const model = (target) => target ? `${target.provider} / ${target.model}` : 'None';
   const parents = Object.entries(summary.target.nodes).map(([name, id]) => `${name}: ${id}`);
-  const rows = [['Connection', 'Connected'], ['Space', `${choice.name} (${choice.key}) · ${choice.id}`],
+  const rows = [['Connection', 'Connected'], ['Space', `${choice.name} (${choice.key})`],
     ['Auto-Recall', summary.features.recall ? 'On' : 'Off'], ['Auto-Write', summary.features.auto_write ? 'On' : 'Off'],
     ['Recall model', model(summary.ranker)], ['Writer model', model(summary.writer)], ['Parents', parents.join(', ') || 'None']];
   return jsx('dl', { className: 'grid gap-2', children: rows.map(([title, value]) =>
     jsxs('div', { children: [jsx('dt', { children: title }), jsx('dd', { children: value, className: 'break-words' })] }, title)) });
 }
 
-function recovery(state, status, refresh, alias, setAlias, identity, setIdentity, site, setSite) {
-  const text = { connected: 'Confluence read connection verified', disconnected: 'No Confluence connection',
+function recovery(state, status, refresh, fields) {
+  const text = { connected: 'Confluence read connection verified',
     service_selection: 'Choose a provisioned service account',
-    unavailable: 'Connection status unavailable', loading: 'Checking connection…',
-    selection_required: 'Choose a Confluence account' };
+    unavailable: 'Connection status unavailable', loading: 'Checking connection…' };
+  const reason = status?.reason;
   return jsxs('div', { children: [jsx('p', { role: 'status', children: text[state] }),
-    status?.reason && jsx('p', { children: `Reason: ${status.reason}` }),
+    reason && jsx('p', { children: reason === 'legacy_connector_removed'
+      ? 'The legacy connector was removed. Choose a provisioned service account.' : `Reason: ${reason}` }),
     status?.writing_paused && jsx('p', { role: 'alert', children: writingPaused }),
-    jsx('p', { children: connectionHelp }),
-    state === 'service_selection' && serviceFields(status, refresh, identity, setIdentity, site, setSite),
-    state === 'selection_required' && field('Confluence account alias', alias, setAlias),
-    state === 'selection_required' && button('Use alias', () => refresh({ transport: 'connector', alias: alias.trim() }), !alias.trim()),
-    button('Use legacy connector (read-only)', () => refresh({ transport: 'connector' }), state === 'loading'),
+    jsx('p', { children: connectionHelp }), fields,
     button('Refresh', () => refresh(), state === 'loading')] });
 }
 
-function serviceFields(status, refresh, identity, setIdentity, site, setSite) {
+function serviceFields(identities, label, connect, identity, setIdentity, site, setSite) {
   return jsxs('div', { children: [jsxs('label', { children: ['Service account',
     jsx('select', { value: identity, onChange: (event) => setIdentity(event.target.value), children: [
       jsx('option', { value: '', children: 'Select an identity' }, ''),
-      ...status.identities.map((name) => jsx('option', { value: name, children: name }, name)),
+      ...identities.map((key) => jsx('option', { value: key, children: label(key) }, key)),
     ] })] }), field('Canonical Confluence site', site, setSite),
-    button('Use service account', () => refresh({ transport: 'service_account', identity, site: site.trim() }),
-      !identity || !site.trim())] });
+    button('Use service account', connect, !identity || !site.trim())] });
 }
 
 function StatusRows({ nodes, stages }) {
@@ -134,7 +130,7 @@ function WriteScopeNotice({ stages }) {
   return stages[code] === 'notice' ? jsx('p', { role: 'status', children: code }) : null;
 }
 
-export function Wizard({ ctx, onClose }) {
+export function Wizard({ ctx, onClose, overview }) {
   const api = actions(ctx);
   const live = useRef(true);
   const inFlight = useRef(false);
@@ -143,7 +139,10 @@ export function Wizard({ ctx, onClose }) {
   const operation = useRef(null);
   const [state, setState] = useState('Connection');
   const [connection, setConnection] = useState('loading');
-  const [alias, setAlias] = useState('');
+  const [identities, setIdentities] = useState([]);
+  const verified = useRef(overview && {
+    identity: overview.verified_identity, site: overview.site, name: overview.account?.name,
+  });
   const [identity, setIdentity] = useState('');
   const [site, setSite] = useState('');
   const [draft, setDraft] = useState(emptyDraft);
@@ -160,6 +159,12 @@ export function Wizard({ ctx, onClose }) {
   const flow = steps(draft);
   const position = flow.indexOf(state);
   const nodes = active.current?.nodes ?? [];
+  const selection = () => ({ transport: 'service_account', identity, site: site.trim() });
+  const connect = () => refresh(selection());
+  const label = (key) => {
+    const result = verified.current;
+    return result?.identity === key && result.site === site.trim() && result.name ? `${key} (${result.name})` : key;
+  };
 
   async function run(work, fallback = 'Request failed. Retry or use the terminal setup wizard.') {
     if (inFlight.current) return;
@@ -179,27 +184,36 @@ export function Wizard({ ctx, onClose }) {
     setChoices([]); setSearch(''); setExpanded(false);
   }
 
-  function refresh(selection) {
+  function refresh(request) {
     return run(async () => {
       if (active.current?.draft) await api('discard', { draft: active.current.draft });
       if (!live.current) return;
       active.current = null;
+      if (request) verified.current = null;
       clear(); setState('Connection'); setConnection('loading');
+      let status;
       try {
-        const status = await api('status', selection);
-        if (!live.current) return;
-        active.current = status;
-        if (status.connection === 'service_selection') {
-          setIdentity(''); setSite(status.site_input);
-        }
-        setConnection(status.connection);
+        status = await api('status', request);
       } catch (error) {
         if (live.current) {
           active.current = requestFailure(error);
           setConnection('unavailable');
         }
+        return;
       }
-    });
+      if (!live.current) return;
+      active.current = status;
+      setConnection(status.connection);
+      if (status.connection === 'service_selection') {
+        setIdentities(status.identities);
+        setIdentity(status.identity_input); setSite(status.site_input);
+      }
+      if (status.connection === 'connected') {
+        verified.current = { ...request, name: status.account_name };
+        setState('Space');
+        await readSpaces(status);
+      }
+    }, 'Could not list spaces. Retry or check the connection.');
   }
 
   useEffect(() => {
@@ -217,25 +231,33 @@ export function Wizard({ ctx, onClose }) {
   function report(reply) {
     setError(reply.reason ? `${reply.message} (${reply.reason})` : reply.message);
     if (reply.stage === 'connection') {
+      verified.current = null;
       clear(); setConnection('unavailable'); setState('Connection');
     } else if (nodes.includes(reply.stage)) {
       setExpanded(true); setState('Nodes');
-    } else if (reply.stage === 'space') setState('Space');
+    } else if (reply.stage === 'space') {
+      clear(); setState('Space');
+    }
+  }
+
+  async function readSpaces(status) {
+    const reply = await api(`spaces?draft=${status.draft}`);
+    if (!live.current) return;
+    if (reply.ok) {
+      const defaults = status.defaults;
+      setChoices(reply.spaces);
+      if (defaults && reply.spaces.some((row) => row.id === defaults.space_id && row.key === defaults.space_key)) {
+        setDraft({ ...emptyDraft(), ...defaults });
+      }
+    } else if (reply.stage === 'connection') {
+      report(reply);
+    } else {
+      setError(reply.message);
+    }
   }
 
   function loadSpaces() {
-    return run(async () => {
-      const reply = await api(`spaces?draft=${active.current.draft}`);
-      if (!live.current) return;
-      if (reply.ok) {
-        const defaults = active.current.defaults;
-        setChoices(reply.spaces); setState('Space');
-        if (defaults && reply.spaces.some((row) => row.id === defaults.space_id && row.key === defaults.space_key)) {
-          setDraft({ ...emptyDraft(), ...defaults });
-        }
-      }
-      else report(reply);
-    });
+    return run(() => readSpaces(active.current), 'Could not list spaces. Retry or check the connection.');
   }
 
   function check() {
@@ -303,12 +325,13 @@ export function Wizard({ ctx, onClose }) {
   const content = {
     Connection: () => active.current?.pluginMissing
       ? jsxs('div', { children: [jsx(MissingPluginNotice, { ctx }), button('Refresh', () => refresh())] })
-      : recovery(connection, active.current, refresh, alias, setAlias, identity, setIdentity, site, setSite),
-    Space: () => chooseSpace(choices, draft, edit, search, setSearch),
+      : recovery(connection, active.current, refresh,
+        serviceFields(identities, label, connect, identity, setIdentity, site, setSite)),
+    Space: () => jsxs('div', { children: [jsx('p', { children: label(identity) }),
+      !busy && !error && chooseSpace(choices, draft, edit, search, setSearch)] }),
     Automation: () => jsxs('div', { className: 'grid gap-4', children: [
       toggle('Auto-Recall', 'Add short, source-linked context to relevant primary turns.', draft.recall, (value) => edit('recall', value)),
-      active.current.transport !== 'connector' &&
-        toggle('Auto-Write', 'Search related facts and submit a sanitized brief to the authorized writer.', draft.auto_write,
+      toggle('Auto-Write', 'Search related facts and submit a sanitized brief to the authorized writer.', draft.auto_write,
           (value) => edit('auto_write', value)),
     ] }),
     'Recall model': () => draft.recall || draft.auto_write ? jsxs('div', { className: 'grid gap-4', children: [
@@ -330,10 +353,9 @@ export function Wizard({ ctx, onClose }) {
       jsx('p', { children: checkLimits }),
     ] }),
   };
-  const stopped = busy || (state === 'Connection' && connection !== 'connected') ||
-    (state === 'Space' && !draft.space_id) || (state === 'Check' && !checked);
+  const stopped = busy ||
+    (state === 'Space' && (!draft.space_id || Boolean(error))) || (state === 'Check' && !checked);
   function following() {
-    if (state === 'Connection') return loadSpaces();
     if (state === 'Review') return apply();
     if (state === 'Recall model' || state === 'Nodes') return run(async () => {
       const reply = await api('validate', { draft: active.current.draft, values: draft, stage: state });
@@ -356,7 +378,7 @@ export function Wizard({ ctx, onClose }) {
       ] }),
       jsxs('footer', { className: 'flex flex-wrap gap-2', children: [
         button('Back', () => { setChecked(null); setError(''); setState(flow[position - 1]); }, busy || position === 0),
-        button(state === 'Review' ? 'Apply' : 'Continue', following, stopped || confirm),
+        state !== 'Connection' && button(state === 'Review' ? 'Apply' : 'Continue', following, stopped || confirm),
         button('Cancel', () => dirty ? setConfirm(true) : discard(), busy || confirm),
       ] }),
       jsx('p', { children: 'Terminal alternative: hermes memory setup central-brain' }),
@@ -414,7 +436,7 @@ export function Settings({ ctx }) {
     setEditing(false);
     refresh();
   }
-  if (editing) return jsx(Wizard, { ctx, onClose: closeWizard });
+  if (editing) return jsx(Wizard, { ctx, onClose: closeWizard, overview: data });
   if (data?.configured === false) return jsx(Wizard, { ctx });
   const status = data === null ? 'Checking connection…'
     : data.connection === 'connected' ? 'Connected'

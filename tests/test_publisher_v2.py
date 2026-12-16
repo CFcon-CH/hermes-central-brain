@@ -11,11 +11,11 @@ from central_brain.contracts import ConfigV2, ConnectorTarget, FeatureFlags, Fin
 from central_brain.observation_writer import ObservationError
 from central_brain.publisher_v2 import MARKER, Publisher, managed_content
 from central_brain.setup_v2 import Destination
-from central_brain.transport import Binding, ConnectorError, Confluence, ConnectionNeedsAttention, LabelConflict
-from test_connector import SITE, reply, user
+from central_brain.transport import ConnectorError, ConnectionNeedsAttention, LabelConflict, ServiceBinding
+from confluence_fixture import FixtureReader, SITE, reply, user
 
 
-class FakePublisherClient(Confluence):
+class FakePublisherClient(FixtureReader):
     """Mutation seam for managed-content algorithm tests only."""
 
     def write(self, expected, operation, args):
@@ -40,7 +40,7 @@ class FakePublisherClient(Confluence):
 class PublisherV2Tests(unittest.TestCase):
     def setUp(self):
         self.origin = {'base': SITE + '/wiki'}
-        self.binding = Binding('example', 'account-1', SITE)
+        self.binding = ServiceBinding('codex', 'account-1', SITE, 'fixture-cloud')
         self.config = ConfigV2(ConnectorTarget(self.binding, '1', 'KB', {'Operations': '11'}),
                                FeatureFlags(False, True), ModelTarget('rank', 'one'), ModelTarget('write', 'two'))
         self.scope = Scope.bind(Path.cwd(), self.config.target)

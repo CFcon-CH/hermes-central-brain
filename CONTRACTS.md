@@ -1,12 +1,12 @@
 # Central Brain configuration and adapters
 
-`ConfigV2.from_dict` validates `memory.central-brain` against runtime invariants. The [schema 3 contract](config.v3.schema.json) describes new setups. Valid [schema 2 settings](config.v2.schema.json) retain already-enabled connector recall but cannot write; version 1 requires setup. A settings change invalidates a pending Check.
+`ConfigV2.from_dict` validates `memory.central-brain` against runtime invariants. The [schema 3 contract](config.v3.schema.json) accepts only `service_account` bindings. Schema 2 and schema 3 connector settings report `legacy_connector_removed` without dispatching or saving. Choose a service account and explicitly Check and Apply. A settings change invalidates a pending Check.
 
 `recall_timeout_seconds` is optional, defaults to 7, and accepts an integer from 1 through 7, below stock Hermes' 8-second external prefetch limit. When loading an existing v2 profile, previously valid values from 8 through 15 are interpreted as 7 without a configuration write. The absolute budget starts at provider prefetch entry.
 
 ## Binding and isolation
 
-`ConnectorTarget` holds the tagged connection binding, numeric space ID, key and mapped parents. Service bindings pin identity, expected account, canonical HTTPS site and cloud; connector bindings pin the selected alias, account and site for reads. Credential files are provisioned separately in the active profile and never exported by the wizard. `Scope.bind(profile_home, target)` identifies the site, space and canonical profile. These are checked before serving an adapter result. The setup backend uses Hermes' authenticated profile scope and a short-lived server-owned Check record; clients cannot supply a verified result or a profile path.
+`ConnectorTarget` holds the tagged connection binding, numeric space ID, key and mapped parents. Service bindings pin identity, expected account, canonical HTTPS site and cloud. Credential files are provisioned separately in the active profile and never exported by the wizard. `Scope.bind(profile_home, target)` identifies the site, space and canonical profile. These are checked before serving an adapter result. The setup backend uses Hermes' authenticated profile scope and a short-lived server-owned Check record; clients cannot supply a verified result or a profile path.
 
 ## Search and recall
 

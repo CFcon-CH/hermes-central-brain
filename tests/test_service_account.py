@@ -9,17 +9,11 @@ from central_brain.service_transport import ServiceConfluence
 from central_brain.profile_setup import service_accounts
 from central_brain.setup_service import Setup
 from central_brain.setup_v2 import check, draft_config
-from central_brain.transport import Binding, Confluence, ConnectionNeedsAttention, ServiceBinding
+from central_brain.transport import ConnectionNeedsAttention, ServiceBinding
 from test_service_wire import OAuthFixture
 
 
 class GrantTest(unittest.TestCase):
-    def test_legacy_transport_cannot_dispatch_mutations(self):
-        binding = Binding(None, 'fixture', 'https://fixture.atlassian.net')
-        client = Confluence(lambda *args: self.fail('connector was called'))
-        with self.assertRaisesRegex(ConnectionNeedsAttention, '^service_account_required$'):
-            client.write(binding, 'CREATE_PAGE', {})
-
     def test_service_binding_keeps_site_and_cloud_separate(self):
         binding = ServiceBinding('codex', 'fixture', 'https://fixture.atlassian.net', 'cloud-fixture')
         self.assertEqual(binding.transport, 'service_account')
@@ -141,8 +135,6 @@ class CheckTest(unittest.TestCase):
         with self.assertRaisesRegex(ConnectionNeedsAttention, '^service_account_author_unverifiable$'):
             check(self.client, write, progress=states.__setitem__)
         self.assertEqual(states['Operations'], 'failed')
-        with self.assertRaisesRegex(ConnectionNeedsAttention, '^service_account_required$'):
-            draft_config(Binding(None, self.oauth.account, self.oauth.site), write)
         self.assertFalse(any(method != 'GET' and not url.endswith('/oauth/token') for method, url, _ in self.oauth.calls))
 
     def test_check_probes_unadvertised_read_scopes_and_notices_only_for_writes(self):

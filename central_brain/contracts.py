@@ -9,9 +9,10 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from .onboarding import SetupError, node_map, numeric_id
-from .transport import Binding, ConnectorError, ServiceBinding
+from .transport import ConnectorError, ServiceBinding
 
 CONFIG_VERSION = 3
+LEGACY_CONNECTOR_REMOVED = 'legacy_connector_removed'
 ADAPTER_VERSION = 1
 RECALL_TIMEOUT_SECONDS = 7  # Stock Hermes allows 8 seconds for external prefetch.
 # Kherep evidence axis: every value is readable; an observation run writes only confirmed or assumed.
@@ -44,7 +45,7 @@ class FeatureFlags:
 
 @dataclass(frozen=True)
 class ConnectorTarget:
-    binding: Binding | ServiceBinding
+    binding: ServiceBinding
     space_id: str
     space_key: str
     nodes: dict[str, str]
@@ -71,7 +72,7 @@ class ConfigV2:
 
     @property
     def write_enabled(self):
-        return isinstance(self.target.binding, ServiceBinding) and self.features.auto_write
+        return self.features.auto_write
 
     def __post_init__(self):
         if type(self.recall_timeout_seconds) is not int or not 1 <= self.recall_timeout_seconds <= RECALL_TIMEOUT_SECONDS:
@@ -83,28 +84,33 @@ class ConfigV2:
 
     def to_dict(self):
         data = asdict(self)
-        if self.schema_version == CONFIG_VERSION:
-            data['target']['binding']['transport'] = self.target.binding.transport
+        data['target']['binding']['transport'] = self.target.binding.transport
         return {key: value for key, value in data.items() if value is not None}
 
     @classmethod
     def from_dict(cls, data):
         try:
             version = data['schema_version']
-            if type(version) is not int or version not in (2, CONFIG_VERSION):
+            if legacy_connector(data):
+                raise SetupError(LEGACY_CONNECTOR_REMOVED)
+            if type(version) is not int or version != CONFIG_VERSION:
                 raise SetupError('Run Central Brain setup to replace legacy settings')
             if set(data) - {'schema_version', 'target', 'features', 'ranker', 'writer', 'recall_timeout_seconds'}:
                 raise SetupError('Invalid Central Brain configuration fields')
             target = dict(data['target'])
-            binding = _binding(version, target.pop('binding'))
+            raw_binding = target.pop('binding')
+            if not isinstance(raw_binding, dict):
+                raise SetupError('Invalid connection transport')
+            binding_fields = raw_binding.copy()
+            if binding_fields.pop('transport') != ServiceBinding.transport:
+                raise SetupError('Invalid connection transport')
+            binding = ServiceBinding(**binding_fields)
             target.setdefault('nodes', {})
             flags = data['features']
             if flags.keys() != {'recall', 'auto_write'}:
                 raise SetupError('Both Central Brain feature flags must be specified')
             ranker = data.get('ranker')
             writer = data.get('writer')
-            if version == CONFIG_VERSION and isinstance(binding, Binding) and flags['auto_write'] is True:
-                raise SetupError('service_account_required')
             return cls(ConnectorTarget(binding=binding, **target), FeatureFlags(**flags),
                        None if ranker is None else ModelTarget(**ranker),
                        None if writer is None else ModelTarget(**writer),
@@ -114,18 +120,15 @@ class ConfigV2:
             raise SetupError('Invalid Central Brain configuration; run setup') from None
 
 
-def _binding(version, raw):
-    if version == 2:
-        return Binding(**({'alias': None} | raw))
-    if not isinstance(raw, dict):
-        raise SetupError('Invalid connection transport')
-    value = raw.copy()
-    tag = value.pop('transport')
-    if tag == Binding.transport:
-        return Binding(**({'alias': None} | value))
-    if tag == ServiceBinding.transport:
-        return ServiceBinding(**value)
-    raise SetupError('Invalid connection transport')
+def legacy_connector(data):
+    if not isinstance(data, dict):
+        return False
+    version = data.get('schema_version')
+    if type(version) is int and version == 2:
+        return True
+    target = data.get('target')
+    binding = target.get('binding') if isinstance(target, dict) else None
+    return type(version) is int and version == CONFIG_VERSION and isinstance(binding, dict) and binding.get('transport') == 'connector'
 
 
 @dataclass(frozen=True)

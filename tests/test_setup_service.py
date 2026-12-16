@@ -1,12 +1,13 @@
 from copy import deepcopy
+from dataclasses import replace
 import unittest
 
 from unittest.mock import Mock, patch
 
 from central_brain.onboarding import SetupError
-from central_brain.transport import Confluence, ConnectionNeedsAttention
+from central_brain.transport import ConnectionNeedsAttention
 import test_setup_v2 as fixtures
-from test_connector import reply, user
+from confluence_fixture import FixtureReader, reply, user
 
 
 class SetupApplyTests(unittest.TestCase):
@@ -18,7 +19,7 @@ class SetupApplyTests(unittest.TestCase):
         self.revision = 'original'
         self.saved = []
         self.clock = 0
-        self.client = Confluence(lambda op, args, request_id: {
+        self.client = FixtureReader(lambda op, args, request_id: {
             'GET_CURRENT_USER': user(), 'GET_SPACE_BY_ID': reply(fixture.space), 'CQL_SEARCH': reply(fixture.search),
         }[op.split('__')[-1]], alias='example')
         self.draft = {'space_id': '1', 'space_key': 'KB', 'recall': False, 'auto_write': False}
@@ -83,7 +84,7 @@ class SetupApplyTests(unittest.TestCase):
 
     def test_apply_refuses_changed_or_failed_identity(self):
         binding = self.client.identity()
-        for outcome in (binding.__class__('example', 'changed', binding.site), ConnectionNeedsAttention('unavailable')):
+        for outcome in (replace(binding, account_id='changed'), ConnectionNeedsAttention('unavailable')):
             with self.subTest(outcome=outcome):
                 service = self.service()
                 checked = service.verify('profile', 'caller', self.client, binding, self.draft, 'original')

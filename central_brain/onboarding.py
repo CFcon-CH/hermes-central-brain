@@ -1,4 +1,4 @@
-"""Validation shared by the connector setup and observation flows."""
+"""Validation shared by Confluence setup and observation flows."""
 import re
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID

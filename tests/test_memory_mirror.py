@@ -27,7 +27,7 @@ from central_brain.service_account import Credentials, Session, WireError
 from central_brain.service_transport import PUBLISH_SCOPES, ServiceConfluence
 from central_brain.transport import ConnectionNeedsAttention, ConnectorError, ServiceBinding
 from service_fixture import service_fixture
-from test_connector import reply, user
+from confluence_fixture import reply, user
 from test_observation_runtime import searching
 import test_publisher_v2 as publisher_tests
 from test_writer import BRIEF, CFG, model

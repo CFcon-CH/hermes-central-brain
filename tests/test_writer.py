@@ -7,9 +7,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from central_brain.contracts import Candidate, ConfigV2, ConnectorTarget, FeatureFlags, ModelTarget, Scope, TurnEvidence
-from central_brain.transport import Binding
+from central_brain.transport import ServiceBinding
 
-TARGET = ConnectorTarget(Binding('fixture', 'publisher', 'https://fixture.atlassian.net'),
+TARGET = ConnectorTarget(ServiceBinding('codex', 'publisher', 'https://fixture.atlassian.net', 'fixture-cloud'),
                          '20', 'TEST', {'Operations': '30'})
 CFG = ConfigV2(TARGET, features=FeatureFlags(True, True), ranker=ModelTarget('ranker', 'ranking'),
                writer=ModelTarget('writer', 'writing'))

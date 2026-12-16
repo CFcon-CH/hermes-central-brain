@@ -1,8 +1,8 @@
 # Confluence transport for service accounts
 
-**Decision:** Only a profile-bound Atlassian service account may publish. The Hermes Confluence aliases currently resolve to the same personal account. An alias, model name or active browser session therefore cannot establish which runtime authored a change.
+**Decision:** Use a profile-bound Atlassian service account for all Confluence reads and writes. A model name or active browser session does not establish which runtime authored a change.
 
-Keep the operation boundary in `central_brain/transport.py` (`identity`, `read`, guarded `write`). Use one profile-aware client factory for terminal and dashboard setup, recall and background work. Keep the writer, managed content, matching, reservations, version checks, evidence labels, conflict repair and deduplication unchanged. A memory mirror uses the same guarded publisher, never a separate HTTP path. This design does not add mirror hooks to the base revision or change local memory success on remote failure.
+Keep the operation boundary in `central_brain/service_transport.py` (`identity`, `read`, guarded `write`). Use one profile-aware client factory for terminal and dashboard setup, recall and background work. Keep the writer, managed content, matching, reservations, version checks, evidence labels, conflict repair and deduplication unchanged. A memory mirror uses the same guarded publisher, never a separate HTTP path. This design does not add mirror hooks to the base revision or change local memory success on remote failure.
 
 ## Profile and migration
 
@@ -11,13 +11,12 @@ Use a tagged `target.binding` in schema 3. Keep the existing destination, featur
 | Binding | Required local settings | Allowed operations |
 | --- | --- | --- |
 | `service_account` | `identity` (exactly `codex`, `claude` or `localai`), `account_id`, `site`, `cloud_id` | Setup and recall reads; publication reads and mutations only with explicit Auto-Write |
-| `connector` | Existing `alias` (possibly unnamed), `account_id`, `site` | Explicit legacy read-only setup and recall; reject Auto-Write |
 
-Use `transport` as the tag. New setup starts with service account and no identity selected. Store the credential path **only** in the active profile's local configuration, in a private `service_accounts` map keyed by identity. Each provisioned entry contains `credentials_file` and the administrator-confirmed expected `account_id`. Keep the map separate from the checked target, wizard payloads, exports, journal and model context. Require distinct accounts and files for distinct identities; do not derive a path from a name or search other profiles. Reject an unprovisioned choice. Never learn the expected account from the first successful login.
+Use `transport` as the tag. Setup preselects the saved identity when provisioned, otherwise the sole provisioned identity when there is one. Store the credential path **only** in the active profile's local configuration, in a private `service_accounts` map keyed by identity. Each provisioned entry contains `credentials_file` and the administrator-confirmed expected `account_id`. Keep the map separate from the checked target, wizard payloads, exports, journal and model context. Require distinct accounts and files for distinct identities; do not derive a path from a name or search other profiles. Reject an unprovisioned choice. Never learn the expected account from the first successful login.
 
-- Parse valid schema 2 settings under their original rules. Retain their bound connector for already-enabled recall only. Inhibit all writes **before** queueing or dispatch, even if the old flag is true; show `service_account_required`. Do not rewrite settings on load. Older or invalid settings require setup.
-- On migration, offer the existing site, space, nodes and model choices as draft inputs. Never copy the personal account pin into the service binding. Require identity selection, fresh CHECK and explicit APPLY with a new opt-in. Saving connector-only recall instead clears write-only settings. Stop old gateway processes before cutover and restart on the new configuration; a new policy cannot constrain an old binary.
-- One transport per checked setup. No runtime fallback in either direction, including on expiry, denied access or partial reads. Enforce read-only at the connector's mutation boundary too. Invalidate cached sessions, drafts, results and queued work on profile, binding or provisioning changes. Do not transfer outstanding writes to another identity. Preserve existing fact and event keys.
+- Schema 2 and schema 3 connector settings report `legacy_connector_removed` and cannot activate recall or queue publication. Do not rewrite settings on load. Older or invalid settings require setup.
+- On migration, offer only the old canonical site as a hint. Never copy the personal account pin into the service binding. Require a provisioned identity, fresh CHECK and explicit APPLY with a new opt-in. Stop old gateway processes before cutover and restart on the new configuration; a new policy cannot constrain an old binary.
+- No runtime credential fallback, including on expiry, denied access or partial reads. Invalidate cached sessions, drafts, results and queued work on profile, binding or provisioning changes. Do not transfer outstanding writes to another identity. Preserve existing fact and event keys.
 
 ## Local credentials and session
 
@@ -71,7 +70,7 @@ Translate operation arguments to native REST shapes, including storage represent
 
 Expose only fixed anonymous reason codes such as `credentials_invalid`, `token_unavailable`, `connection_needs_attention`, `connection_binding_mismatch`, `publication_author_unverified`, `publication_label_conflict`, `publication_reconciliation_required` and `read_unavailable`. Map failures at the boundary, suppress exception chains and HTTP tracing. Never log or include in diagnostics any path, credential, token, header, identifier, site, URL, query, content, raw exception or remote response. Keep operational page links in authorized results separate from diagnostics.
 
-Verify offline with a disposable profile and fake grant, tenant and REST endpoints. Cover each identity, strict parsing, expiry and concurrent refresh, cross-profile isolation, legacy write refusal, stale APPLY, changed account or cloud between body and label, token replacement during guard, persistent pause and explicit recovery. Test a peer-created page updated by the selected account, wrong or missing revision author, uncertain outcomes, duplicate and label-only repair, and recall isolation. Assert zero connector writes and no sensitive values in captured diagnostics, including failure paths.
+Verify offline with a disposable profile and fake grant, tenant and REST endpoints. Cover each identity, strict parsing, expiry and concurrent refresh, cross-profile isolation, retired connector refusal, stale APPLY, changed account or cloud between body and label, token replacement during guard, persistent pause and explicit recovery. Test a peer-created page updated by the selected account, wrong or missing revision author, uncertain outcomes, duplicate and label-only repair, and recall isolation. Assert no mutations during Check and no sensitive values in captured diagnostics, including failure paths.
 
 ## Open questions
 

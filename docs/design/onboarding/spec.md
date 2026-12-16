@@ -1,6 +1,6 @@
 # Central Brain · Desktop setup v2
 
-Design for issue #3, not a shipped interface. The hosted Hermes Confluence connection replaces direct site and sign-in setup. Central Brain never asks for credentials. The [first screen](01-connected-light.png) reports connection status; only [Check](06-verified-light.png) establishes read access. Only [Apply](07-review-light.png) saves settings. All examples are synthetic.
+Historical design for issue #3, not a shipped interface. The images show the retired hosted-connector prototype. Use the [current setup guide](../../../README.md) and [service-account design](../service-accounts.md) for behavior. Central Brain never asks for credentials. The [first screen](01-connected-light.png) reports connection status; only [Check](06-verified-light.png) establishes read access. Only [Apply](07-review-light.png) saves settings. All examples are synthetic.
 
 ## Placement and navigation
 
