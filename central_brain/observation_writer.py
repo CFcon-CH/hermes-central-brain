@@ -28,9 +28,13 @@ DIRTY_BINDING = 'no exact binding: dirty tree'
 # Fail closed on recognizable private material; not a general DLP classifier.
 PRIVATE = re.compile(
     r'https?://|www\.|@|[a-z]:\\|(?:^|\s)/\w|[<>`]|'
-    r'\b(?:pass(?:word|wd)|secret|token|api[-_ ]?key|authorization|bearer|private[-_ ]?key|redacted)\b|'
-    r'\b[A-Za-z0-9_+/=-]{25,}\b', re.I,
+    r'\b(?:pass(?:word|wd)|secret|token|api[-_ ]?key|authorization|bearer|private[-_ ]?key|redacted)\b', re.I,
 )
+# Keep internal dots and credential punctuation in the same word, but not sentence-ending dots.
+BRIEF_WORD = re.compile(r'[\w+/=-]+(?:\.+[\w+/=-]+)*')
+LOWERCASE_IDENTIFIER = re.compile(r'[a-z]{2,}(?:[_.-][a-z]{2,})+')
+CREDENTIAL_PREFIX = re.compile(r'(?:^|\.)(?:ghp_|sk-)', re.I)
+HEX_SEGMENT = re.compile(r'(?:^|[_.-])[a-f]{25,}(?=$|[_.-])')
 INLINE_IDENTIFIER = re.compile(r'(?<![\w\\`])`([A-Za-z_][A-Za-z0-9_.-]*)`(?![\w`])')
 PHONE = re.compile(r'\b(?:\d[ .()+-]*){7,}\b')
 DATE = re.compile(r'\b(?a:\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})\b')
@@ -68,6 +72,16 @@ def _mask_date(match: re.Match) -> str:
     return ' '
 
 
+def _has_private_word(text: str) -> bool:
+    for word in BRIEF_WORD.findall(text):
+        if len(word) < 25:
+            continue
+        if (len(word) > 80 or not LOWERCASE_IDENTIFIER.fullmatch(word)
+                or CREDENTIAL_PREFIX.search(word) or HEX_SEGMENT.search(word)):
+            return True
+    return False
+
+
 def safe_brief(text: str, *, on_privacy_skip=None) -> bool:
     if not isinstance(text, str) or not 20 <= len(text) <= MAX_BRIEF:
         return False
@@ -78,7 +92,8 @@ def safe_brief(text: str, *, on_privacy_skip=None) -> bool:
     if normalized.count('`') == text.count('`'):
         masked = INLINE_IDENTIFIER.sub(r'\1', masked)
     admitted = (text == text.strip() and text.isprintable() and normalized.isprintable()
-                and not PRIVATE.search(masked) and not PHONE.search(DATE.sub(_mask_date, masked)))
+                and not PRIVATE.search(masked) and not _has_private_word(masked)
+                and not PHONE.search(DATE.sub(_mask_date, masked)))
     if not admitted and on_privacy_skip is not None:
         on_privacy_skip()
     return admitted

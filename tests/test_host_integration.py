@@ -771,10 +771,14 @@ class HostTests(unittest.TestCase):
         brief = 'Synthetic contact number +1 (202) 555-0147.'
         with self.assertLogs(plugin.logger, 'INFO') as logs:
             brain.on_memory_write('add', 'memory', brief, metadata=FOREGROUND_MEMORY)
+            prior = 'The fixture value is sk-' + 'Ab3' * 12 + '.'
+            brain.on_memory_write('replace', 'memory', BRIEF,
+                                  metadata=FOREGROUND_MEMORY | {'previous_content': prior})
             brain.sync_turn('Work brief: investigate parser migration', 'Central Brain observation: ' + brief,
                             session_id='session')
         self.assertEqual([(record.levelname, record.getMessage()) for record in logs.records], [
-            ('INFO', 'Central Brain memory mirror: privacy_skip'), ('INFO', 'Central Brain observation: privacy_skip'),
+            ('INFO', 'Central Brain memory mirror: privacy_skip'), ('INFO', 'Central Brain memory mirror: privacy_skip'),
+            ('INFO', 'Central Brain observation: privacy_skip'),
         ])
         self.spawn.assert_not_called()
 

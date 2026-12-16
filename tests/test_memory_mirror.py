@@ -673,6 +673,15 @@ class MirrorPublicationTests(unittest.TestCase):
         self.assertTrue(Journal(self.home).suspended(self.generation))
         self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
 
+    def test_replace_publishes_when_previous_entry_contains_a_long_identifier(self):
+        prior = 'The fixture uses memory.central_brain_mirror_opt_in.'
+        page = self.deliver(brief=prior).page_id
+
+        published = self.deliver('replace', REVISED, prior=prior)
+
+        self.assertEqual(published.page_id, page)
+        self.assertIn(REVISED, self.cloud.pages[page]['body']['storage']['value'])
+
     def test_privacy_rejected_replacement_only_withdraws_the_bound_fact(self):
         self.deliver()
         writer = Mock(side_effect=AssertionError('Withdrawal must not call the writer'))
@@ -1217,6 +1226,14 @@ class FactJournalTests(unittest.TestCase):
 
 
 class MemoryAdmissionTests(unittest.TestCase):
+    def test_replace_rejects_credential_shaped_previous_entry(self):
+        skip = Mock()
+        prior = 'The fixture value is ghp_' + 'Ab3' * 12 + '.'
+        event = admit_memory_write('session', 'replace', REVISED, PROVENANCE | {'previous_content': prior},
+                                   on_privacy_skip=skip)
+        self.assertIsNone(event)
+        skip.assert_called_once_with()
+
     def test_invalid_or_unqualified_entries_never_become_events(self):
         for action, brief, metadata in (
             ('list', BRIEF, PROVENANCE), ('add', FILTERED, PROVENANCE), ('remove', '', PROVENANCE),
