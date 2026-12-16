@@ -94,7 +94,7 @@ test('configured profile opens on the overview and launches setup only on reques
   assert.deepEqual(ui.calls, []);
   for (const text of ['Connected', 'Fixture Service (Service account)', 'Fixture (OBS)', 'On', 'Off',
     'fixture / ranking', 'None', 0, 19]) ui.text(text);
-  assert.equal(ui.row('Auto-Write (saved setting)'), 'Off');
+  featureBadges(ui, ['On', 'Off', 'Off']);
   await ui.click('Change setup');
   ui.draw();
   await flush();
@@ -107,18 +107,37 @@ test('configured profile opens on the overview and launches setup only on reques
   await ui.click('Cancel');
   ui.text('Checking connection…');
   await flush();
-  ui.text('Central Brain overview');
+  ui.text('Central Brain');
   assert.deepEqual(ui.calls.map(({ route }) => route), ['status', 'status', 'spaces', 'discard']);
   assert.equal(ui.overviewCalls.length, 2);
 });
 
-test('overview uses the scoped header route and displays its PNG with alternative text', async () => {
+function featureBadges(ui, states) {
+  for (const [index, title] of ['Auto-Recall', 'Auto-Write', 'Memory mirror'].entries()) {
+    const label = `${title}: ${states[index]}`;
+    assert.equal(ui.find((el) => el.type === 'badge' && el.props['aria-label'] === label).children, states[index]);
+  }
+}
+
+test('one decorative 2:1 banner survives overview Refresh and setup transitions', async () => {
   const ui = fixture({ overview: () => overview }, Settings);
   ui.draw();
   await flush();
   const image = ui.find((el) => el.type === 'img');
-  assert.equal(image.alt, 'Central Brain');
-  assert.equal(image.src, 'data:image/png;base64,iVBORw0KGgo=');
+  assert.equal(image.alt, '');
+  assert.equal(image.width / image.height, 2);
+  assert.equal(image.src, 'data:image/webp;base64,UklGRg==');
+  await ui.click('Refresh');
+  assert.equal(ui.find((el) => el.type === 'img').src, image.src);
+  await flush();
+  await ui.click('Change setup');
+  assert.equal(ui.find((el) => el.type === 'img').src, image.src);
+  await flush();
+  await ui.click('Refresh');
+  await ui.click('Cancel');
+  ui.draw();
+  await flush();
+  assert.equal(ui.find((el) => el.type === 'img').src, image.src);
   assert.deepEqual(ui.headerCalls.map(({ path }) => path), ['/setup/header']);
 });
 
@@ -136,7 +155,7 @@ test('a pending header result does not update an unmounted overview', async () =
   ui.draw();
   await flush();
   ui.unmount();
-  resolve({ png: 'iVBORw0KGgo=' });
+  resolve({ webp: 'UklGRg==' });
   await flush();
   assert.ok(!ui.draw().some((el) => el.type === 'img'));
 });
@@ -169,6 +188,34 @@ test('a rejected openExternal call is handled without navigating the renderer', 
   await assert.doesNotReject(async () => link.onClick({ preventDefault() {} }));
 });
 
+test('Documentation opens the three fixed GitHub files through the OS SDK', async () => {
+  const opened = [];
+  const ui = fixture({ overview: () => overview }, Settings, {
+    openExternal: async (url) => { opened.push(url); return true; },
+  });
+  ui.draw();
+  await flush();
+  ui.text('Documentation');
+  const files = ['README.md', 'RECALL.md', 'OBSERVATION-WRITER.md'];
+  const urls = files.map((file) => `https://github.com/CFcon-CH/hermes-central-brain/blob/main/${file}`);
+  for (const [index, file] of files.entries()) {
+    const link = ui.find((el) => el.type === 'a' && el.props.children === file);
+    assert.equal(link.href, urls[index]);
+    let prevented = false;
+    await link.onClick({ preventDefault: () => { prevented = true; } });
+    assert.ok(prevented);
+  }
+  assert.deepEqual(opened, urls);
+});
+
+test('an older backend PNG does not replace the 2:1 banner', async () => {
+  const ui = fixture({ overview: () => overview, header: () => ({ png: 'iVBORw0KGgo=' }) }, Settings);
+  ui.draw();
+  await flush();
+  assert.ok(!ui.draw().some((el) => el.type === 'img'));
+  ui.text('Connected');
+});
+
 test('unconfigured profile opens the wizard without user action', async () => {
   const ui = fixture({}, Settings);
   ui.draw();
@@ -177,6 +224,8 @@ test('unconfigured profile opens the wizard without user action', async () => {
   await flush();
   ui.text('Step 1 of 6 · Connection');
   assert.deepEqual(ui.calls.map(({ route }) => route), ['status']);
+  assert.equal(ui.find((el) => el.type === 'img').alt, '');
+  assert.equal(ui.headerCalls.length, 1);
 });
 
 test('overview keeps known settings visible when connection and counts cannot be verified', async () => {
@@ -186,7 +235,8 @@ test('overview keeps known settings visible when connection and counts cannot be
     managed_pages: { reason: 'confluence_timeout' }, space_pages: { reason: 'connection_not_verified' } }) }, Settings);
   ui.draw();
   await flush();
-  assert.equal(ui.find((el) => el.type === 'badge' && el.props.children === 'Error').variant, 'destructive');
+  assert.equal(ui.find((el) => el.type === 'badge' && el.props.children === 'Connection failed').variant, 'destructive');
+  featureBadges(ui, ['Off', 'On', 'On']);
   for (const text of ['Reason: connection_binding_mismatch', 'Service account',
     'OBS', 'On', 'Off', 'fixture / writing', 'Unavailable (confluence_timeout)', 19]) ui.text(text);
   assert.equal(ui.row('All pages in space'), 'Unavailable (connection_not_verified)');
@@ -214,7 +264,7 @@ test('overview distinguishes saved Auto-Write from writing blocked by setup', as
     features: { recall: false, auto_write: true }, auto_write_block_reason: reason }) }, Settings);
   ui.draw();
   await flush();
-  assert.equal(ui.row('Auto-Write (saved setting)'), 'On');
+  featureBadges(ui, ['Off', 'On', 'On']);
   ui.find((el) => el.props.role === 'alert' && el.props.children === `Automatic writing is blocked (${reason}).`);
 });
 
@@ -223,7 +273,7 @@ test('overview shows a pause even though the saved Auto-Write setting is on', as
     features: { ...overview.features, auto_write: true } }) }, Settings);
   ui.draw();
   await flush();
-  assert.equal(ui.row('Auto-Write (saved setting)'), 'On');
+  featureBadges(ui, ['On', 'On', 'On']);
   ui.text('Automatic writing is paused. Check and apply the connection again.');
 });
 
@@ -360,7 +410,7 @@ function fixture(overrides = {}, Page = Wizard, os, appActions) {
   }
   const responses = {
     overview: () => ({ configured: false }),
-    header: () => ({ png: 'iVBORw0KGgo=' }),
+    header: () => ({ webp: 'UklGRg==' }),
     status: (body) => body ? status : selectionStatus, spaces: () => ({ ok: true, spaces: [space] }), validate: () => ({ ok: true }),
     check: ({ values }) => ({ ok: true, verification: 'verified', stages: { connection: 'passed' }, summary: {
       target: { space_id: '1', nodes: values.nodes }, features: values,
@@ -480,7 +530,7 @@ test('Done after changing setup reloads the overview rather than navigating away
   await ui.click('Done');
   ui.text('Checking connection…');
   await flush();
-  ui.text('Central Brain overview');
+  ui.text('Central Brain');
   assert.equal(ui.overviewCalls.length, 2);
 });
 
@@ -517,7 +567,7 @@ for (const [failure, error] of [
     }
     ui.text('Checking connection…');
     await flush();
-    ui.text('Central Brain overview');
+    ui.text('Central Brain');
     ui.find(({ props }) => props.role === 'alert' &&
       props.children === 'Draft cleanup on the server could not be confirmed.');
     assert.equal(ui.overviewCalls.length, 2);

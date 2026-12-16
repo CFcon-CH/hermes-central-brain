@@ -120,8 +120,11 @@ class HostTests(unittest.TestCase):
 
     def test_desktop_header_serves_packaged_artwork_without_reading_profile_settings(self):
         response = self.dashboard().router.routes['/setup/header'](OWNER)
-        self.assertEqual(b64decode(response['png'], validate=True),
-                         (ROOT / 'dashboard/central-brain-header.png').read_bytes())
+        artwork = b64decode(response['webp'], validate=True)
+        self.assertEqual(artwork, (ROOT / 'dashboard/central-brain-banner.webp').read_bytes())
+        self.assertEqual(artwork[:4], b'RIFF')
+        self.assertEqual(artwork[8:12], b'WEBP')
+        self.assertLess(len(artwork), (ROOT / 'assets/banner.png').stat().st_size)
         self.load_config.assert_not_called()
         self.dispatch.assert_not_called()
 

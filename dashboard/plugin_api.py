@@ -190,8 +190,8 @@ def overview(owner: Owner):
 @router.get('/header')
 def header(owner: Owner):
     # Desktop's scoped REST API transports JSON, not a binary response.
-    artwork = Path(__file__).with_name('central-brain-header.png')
-    return {'png': b64encode(artwork.read_bytes()).decode('ascii')}
+    artwork = Path(__file__).with_name('central-brain-banner.webp')
+    return {'webp': b64encode(artwork.read_bytes()).decode('ascii')}
 
 
 def _read_overview(owner, deadline, result):
