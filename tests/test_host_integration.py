@@ -1,4 +1,5 @@
 """Exercise plugin host seams with disposable config and offline connector responses."""
+from base64 import b64decode
 from contextlib import closing, nullcontext, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import replace
@@ -116,6 +117,13 @@ class HostTests(unittest.TestCase):
         api = load('_test_brain_dashboard', ROOT / 'dashboard/plugin_api.py')
         self.service_wire(api.profile)
         return api
+
+    def test_desktop_header_serves_packaged_artwork_without_reading_profile_settings(self):
+        response = self.dashboard().router.routes['/setup/header'](OWNER)
+        self.assertEqual(b64decode(response['png'], validate=True),
+                         (ROOT / 'dashboard/central-brain-header.png').read_bytes())
+        self.load_config.assert_not_called()
+        self.dispatch.assert_not_called()
 
     def test_overview_is_read_only_and_counts_labeled_pages_and_the_whole_space(self):
         self.seed()
