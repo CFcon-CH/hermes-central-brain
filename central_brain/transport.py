@@ -137,11 +137,14 @@ class Confluence:
         return data
 
     def identity(self) -> Binding:
+        return self.account_info()[0]
+
+    def account_info(self):
         data = self.read('GET_CURRENT_USER', {})
         account = data.get('accountId')
         if data.get('type') != 'known' or not isinstance(account, str):
             raise ConnectionNeedsAttention('connection_identity_unverified')
-        return Binding(self.alias, account, response_site(data))
+        return Binding(self.alias, account, response_site(data)), data.get('displayName')
 
     def write(self, _expected, _operation, _args):
         raise ConnectionNeedsAttention('service_account_required')

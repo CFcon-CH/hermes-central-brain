@@ -17,7 +17,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from test_connector import reply, user
 from test_writer import BRIEF, CFG as WRITER_CFG, FOUND, model
-from central_brain.transport import ServiceBinding
+from central_brain.transport import Binding, ServiceBinding
 from service_fixture import service_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -130,6 +130,119 @@ class HostTests(unittest.TestCase):
         api = load('_test_brain_dashboard', ROOT / 'dashboard/plugin_api.py')
         self.service_wire(api.profile)
         return api
+
+    def test_overview_is_read_only_and_counts_the_two_labels(self):
+        self.seed(**{'central-brain': LEGACY_CFG.to_dict()})
+        api = self.dashboard()
+
+        def read(name, params, request_id):
+            if name.endswith('__GET_CURRENT_USER'):
+                data = json.loads(user(LEGACY_CFG.target.binding.account_id, LEGACY_CFG.target.site))['response']['data']
+                return reply(data | {'displayName': 'Fixture Reader'}, alias=params.get('connector_alias'))
+            if name.endswith('__CQL_SEARCH'):
+                self.assertEqual(params['limit'], 1)
+                self.assertIn(params['cql'], ['type = page AND space = "TEST" AND label = "cb-managed"',
+                                              'type = page AND space = "TEST" AND label = "type-observation"'])
+                managed = 'cb-managed' in params['cql']
+                rows = [{'content': {'id': '42', 'space': SPACE, 'type': 'page', 'status': 'current'}}] if managed else []
+                links = {'base': LEGACY_CFG.target.site}
+                if managed:
+                    links['next'] = '/rest/api/search?cursor=fixture'
+                return reply({'totalSize': 15 if managed else 0, 'results': rows, 'size': len(rows),
+                              'start': 0, '_links': links}, alias=params.get('connector_alias'))
+            return self.connector(name, params, request_id)
+
+        self.dispatch.side_effect = read
+        result = api.router.routes['/setup/overview'](OWNER)
+        self.assertEqual(result['connection'], 'connected')
+        self.assertEqual(result['account'], {'name': 'Fixture Reader', 'type': 'Legacy connector'})
+        self.assertTrue(result['features']['auto_write'])
+        self.assertEqual(result['auto_write_block_reason'], 'service_account_required')
+        self.assertEqual(result['space'], {'name': SPACE['name'], 'key': SPACE['key'],
+                                           'url': LEGACY_CFG.target.site + '/wiki/spaces/TEST'})
+        self.assertEqual((result['managed_pages'], result['observations']), ({'total': 15}, {'total': 0}))
+        self.assertNotIn('account_id', json.dumps(result))
+        self.save_config.assert_not_called()
+        self.assertEqual(list(self.home.iterdir()), [self.path])
+
+    def test_overview_shows_auto_write_off_without_a_block_warning(self):
+        read_only = replace(LEGACY_CFG, features=replace(LEGACY_CFG.features, recall=True, auto_write=False),
+                            target=replace(LEGACY_CFG.target, nodes={}), writer=None)
+        self.seed(**{'central-brain': read_only.to_dict()})
+        result = self.dashboard().overview(OWNER)
+        self.assertEqual(result['connection'], 'connected')
+        self.assertFalse(result['features']['auto_write'])
+        self.assertIsNone(result['auto_write_block_reason'])
+
+    def test_overview_shows_partial_counts_for_service_accounts(self):
+        self.seed()
+        api = self.dashboard()
+        for bad_total in (None, True, -1):
+            def read(name, params, request_id):
+                if name.endswith('__CQL_SEARCH') and 'type-observation' in params['cql']:
+                    return reply({'totalSize': bad_total, 'results': [], 'size': 0, '_links': {'base': CFG.target.site}})
+                return self.connector(name, params, request_id)
+
+            self.dispatch.side_effect = read
+            with self.subTest(total=bad_total):
+                result = api.overview(OWNER)
+                self.assertEqual(result['connection'], 'connected')
+                self.assertEqual(result['account'], {'name': '', 'type': 'Service account'})
+                self.assertEqual(result['features'], {'recall': CFG.features.recall, 'auto_write': True})
+                self.assertIsNone(result['auto_write_block_reason'])
+                self.assertEqual(result['writer'], CFG.to_dict()['writer'])
+                self.assertEqual(result['managed_pages'], {'total': 0})
+                self.assertEqual(result['observations'], {'reason': 'Incomplete or inconsistent CQL results'})
+        self.save_config.assert_not_called()
+        self.assertEqual(list(self.home.iterdir()), [self.path])
+
+    def test_overview_does_not_probe_unconfigured_or_unchecked_settings(self):
+        api = self.dashboard()
+        self.assertEqual(api.overview(OWNER), {'configured': False})
+        self.seed()
+        settings = self.read_config()
+        del settings['memory']['central_brain_verified_settings']
+        self.save_config(settings)
+        result = api.overview(OWNER)
+        self.assertTrue(result['configured'])
+        self.assertEqual(result['reason'], 'service_account_check_required')
+        self.assertTrue(result['features']['auto_write'])
+        self.assertEqual(result['auto_write_block_reason'], 'service_account_check_required')
+        self.dispatch.assert_not_called()
+
+    def test_overview_refuses_mismatched_identity_and_space(self):
+        api = self.dashboard()
+        self.seed(**{'central-brain': LEGACY_CFG.to_dict()})
+        binding = LEGACY_CFG.target.binding
+        assert isinstance(binding, Binding)
+        alias = binding.alias
+        for account, reason in [('different-fixture-account', 'connection_binding_mismatch'),
+                                (LEGACY_CFG.target.binding.account_id, 'Confluence space binding mismatch')]:
+            def read(name, params, _request_id):
+                if name.endswith('__GET_CURRENT_USER'):
+                    return reply({'type': 'known', 'accountId': account, 'displayName': 'Fixture',
+                                  '_links': {'base': LEGACY_CFG.target.site}}, alias=alias)
+                self.assertTrue(name.endswith('__GET_SPACE_BY_ID'), name)
+                return reply(SPACE | {'key': 'OTHER', '_links': {'base': LEGACY_CFG.target.site}}, alias=alias)
+
+            self.dispatch.side_effect = read
+            with self.subTest(reason=reason):
+                self.assertEqual(api.overview(OWNER)['reason'], reason)
+
+    def test_overview_handles_unavailable_client_and_failed_probes(self):
+        self.seed()
+        api = self.dashboard()
+        for error, reason in [(api.transport.ConnectorError('credentials_invalid'), 'credentials_invalid'),
+                              (OSError('private path'), 'connection_profile_io_error')]:
+            with self.subTest(reason=reason), patch.object(api.profile, 'profile_client', side_effect=error):
+                self.assertEqual(api.overview(OWNER)['reason'], reason)
+        for error, reason in [(TimeoutError(), 'confluence_timeout'),
+                              (api.transport.ConnectorError('read_unavailable'), 'read_unavailable'),
+                              (OSError('private path'), 'connection_profile_io_error'),
+                              (ValueError('private remote text'), 'confluence_response_invalid')]:
+            with self.subTest(reason=reason), patch.object(api._overview_calls, 'call', side_effect=error):
+                self.assertEqual(api.overview(OWNER)['reason'], reason)
+        self.dispatch.assert_not_called()
 
     def service_wire(self, profile, *, alias='fixture', account=SERVICE.account_id):
         contract = sys.modules[profile.__package__ + '.service_transport']

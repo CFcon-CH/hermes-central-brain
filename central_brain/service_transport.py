@@ -183,7 +183,7 @@ class ServiceConfluence:
         user = self._get(_V1 + '/user/current', DETAILS, cloud, token, deadline)
         if user.get('type') != 'known' or user.get('accountId') != self._account:
             raise ConnectionNeedsAttention(_BINDING_MISMATCH)
-        return ServiceBinding(self._identity, self._account, self._site, cloud)
+        return ServiceBinding(self._identity, self._account, self._site, cloud), user.get('displayName')
 
     def _read_authenticated(self, deadline, operation, *, retry=True):
         if not self._is_provisioned():
@@ -191,8 +191,8 @@ class ServiceConfluence:
         cloud = self._tenant(deadline)
         token = self._session.token(deadline)
         try:
-            binding = self._account_at(cloud, token, deadline)
-            response = operation(binding, token)
+            binding, name = self._account_at(cloud, token, deadline)
+            response = operation(binding, token, name)
             if not self._is_provisioned():
                 raise ConnectionNeedsAttention(_BINDING_MISMATCH)
             self._cloud = cloud
@@ -207,15 +207,18 @@ class ServiceConfluence:
             raise ConnectorError('read_unavailable') from None
 
     def identity(self):
-        return self._read_authenticated(self._until(), lambda binding, _token: binding)
+        return self.account_info()[0]
+
+    def account_info(self):
+        return self._read_authenticated(self._until(), lambda binding, _token, name: (binding, name))
 
     def check_scopes(self, auto_write):
-        return self._read_authenticated(self._until(), lambda _, token: _scopes(
+        return self._read_authenticated(self._until(), lambda _binding, token, _name: _scopes(
             token, PUBLISH_SCOPES if auto_write else RECALL_SCOPES))
 
     def check_label_scope(self):
         deadline = self._until()
-        self._read_authenticated(deadline, lambda binding, token: self._get(
+        self._read_authenticated(deadline, lambda binding, token, _name: self._get(
             _V2 + '/labels', LABEL, binding.cloud_id, token, deadline, params={'limit': 1}))
 
     def read(self, operation, args, *, site=None):
@@ -227,10 +230,10 @@ class ServiceConfluence:
         deadline = self._until()
         path, params = _read_route(operation, args)
         if operation == 'GET_CURRENT_USER':
-            binding = self._read_authenticated(deadline, lambda binding, _token: binding, retry=retry)
+            binding = self._read_authenticated(deadline, lambda binding, _token, _name: binding, retry=retry)
             return {'type': 'known', 'accountId': binding.account_id, '_links': {'base': binding.site}}
 
-        def read_bound(binding, token):
+        def read_bound(binding, token, _name):
             scope, = SCOPES[operation]
             return self._get(path, scope, binding.cloud_id, token, deadline, params=params)
 
@@ -292,7 +295,7 @@ class ServiceConfluence:
             cloud = self._tenant(deadline)
             token = self._session.token(deadline)
             _scopes(token, PUBLISH_SCOPES)
-            binding = self._account_at(cloud, token, deadline)
+            binding, _ = self._account_at(cloud, token, deadline)
             if binding == expected and self._is_provisioned():
                 return cloud, token
         except WireError as error:

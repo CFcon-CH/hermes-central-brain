@@ -1,5 +1,6 @@
 """Authenticated, profile-aware backend for the Central Brain Settings page."""
 
+from contextlib import nullcontext
 from importlib import import_module
 import json
 from pathlib import Path
@@ -26,6 +27,8 @@ contracts = import_module('.onboarding', _package)
 models = import_module('.contracts', _package)
 transport = import_module('.transport', _package)
 runtime = import_module('.observation_runtime', _package)
+search = import_module('.search', _package)
+ServiceConfluence = import_module('.service_transport', _package).ServiceConfluence
 
 
 class DraftOwner(NamedTuple):
@@ -54,6 +57,10 @@ router = APIRouter(prefix='/setup')
 service = checks.Setup(profile.revision, profile.persist)
 _lock = Lock()
 _drafts = {}
+# Four sequential read probes at most; cap outstanding calls even when a legacy
+# connector cannot cancel an in-flight request.
+_overview_calls = search.BoundedCalls(4)
+_overview_read_seconds = 2
 
 
 def _key(token, owner):
@@ -107,6 +114,86 @@ def status(owner: Owner):
             'site_input': '' if saved is None else saved.target.site, 'writing_paused': _writing_paused(),
             'reason': 'service_account_required' if saved is not None and saved.features.auto_write
             and not saved.write_enabled else None}
+
+
+def _overview_probe(client, operation):
+    deadline = monotonic() + _overview_read_seconds
+
+    def read():
+        budget = client.budget(deadline) if isinstance(client, ServiceConfluence) else nullcontext()
+        with budget:
+            return operation()
+
+    try:
+        return _overview_calls.call(deadline, read), None
+    except TimeoutError:
+        return None, 'confluence_timeout'
+    except transport.ConnectorError as error:
+        return None, str(error)
+    except OSError:
+        return None, 'connection_profile_io_error'
+    except ValueError as error:
+        return None, str(error) if isinstance(error, contracts.SetupError) else 'confluence_response_invalid'
+
+
+def _overview_count(destination, label):
+    _, total, _ = destination.search_page(f' AND label = "{label}"', limit=1, start=0)
+    return total
+
+
+@router.get('/overview')
+def overview(owner: Owner):
+    try:
+        config, _ = profile.configured()
+    except contracts.SetupError as error:
+        saved, _ = profile.setup_defaults()
+        if saved is None:
+            return {'configured': False}
+        reason = str(error)
+        return _overview_summary(saved, setup_error=reason) | {'connection': 'error', 'reason': reason}
+
+    result = _overview_summary(config)
+    target = config.target
+    expected = target.binding
+    try:
+        client = profile.profile_client(expected)
+    except transport.ConnectorError as error:
+        return result | {'connection': 'error', 'reason': str(error)}
+    except OSError:
+        return result | {'connection': 'error', 'reason': 'connection_profile_io_error'}
+
+    account, reason = _overview_probe(client, client.account_info)
+    if reason is not None:
+        return result | {'connection': 'error', 'reason': reason}
+    binding, name = account
+    if binding != expected:
+        return result | {'connection': 'error', 'reason': 'connection_binding_mismatch'}
+    if isinstance(name, str):
+        result['account']['name'] = name.strip()[:255]
+
+    destination, reason = _overview_probe(client, lambda: setup.Destination(client, target))
+    if reason is not None:
+        return result | {'connection': 'error', 'reason': reason}
+    result['space']['name'] = destination.space['name'].strip()
+    for field, label in [('managed_pages', 'cb-managed'), ('observations', 'type-observation')]:
+        total, reason = _overview_probe(client, lambda: _overview_count(destination, label))
+        result[field] = {'total': total} if reason is None else {'reason': reason}
+    return result | {'connection': 'connected'}
+
+
+def _overview_summary(config, *, setup_error=None):
+    target = config.target
+    data = config.to_dict()
+    account_type = {'service_account': 'Service account', 'connector': 'Legacy connector'}[target.binding.transport]
+    write_block = None
+    if config.features.auto_write:
+        write_block = setup_error if config.write_enabled else 'service_account_required'
+    return {'configured': True, 'site': target.site, 'account': {'name': '', 'type': account_type},
+            'space': {'name': '', 'key': target.space_key, 'url': target.site + '/wiki/spaces/' + target.space_key},
+            'features': {'recall': config.features.recall, 'auto_write': config.features.auto_write},
+            'auto_write_block_reason': write_block,
+            'ranker': data.get('ranker'), 'writer': data.get('writer'),
+            'managed_pages': {'reason': 'connection_not_verified'}, 'observations': {'reason': 'connection_not_verified'}}
 
 
 @router.post('/status')
