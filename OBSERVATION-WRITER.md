@@ -30,7 +30,7 @@ Eligible built-in Hermes memory writes become managed observation pages in the b
 Admission constraints:
 
 - Anything except `target == "memory"` is rejected before text inspection. Writes targeting `user` are never queued, hashed, logged, or published.
-- Mirroring requires an initialized, bound provider with `auto_write` on and a writer route, and is enabled only on the hub profile by deployment; primary context alone does not identify a hub.
+- Mirroring requires an initialized, bound provider with `auto_write` on and a writer route. On the hub profile only, set `memory.central_brain_mirror_opt_in` to the boolean `true` in the profile's `config.yaml` (`hermes --profile <hub> config set memory.central_brain_mirror_opt_in true`), then restart its agent processes. Missing, false, and non-boolean values leave mirroring off. The worker rechecks this flag before publication. The Desktop badge reflects saved settings, not connection or writer readiness. Auto-Write and primary context alone do not opt a profile in.
 - A mirrored write requires primary `agent_context`, a non-bot turn recorded at `on_turn_start`, and foreground provenance: `write_origin == "assistant_tool"`, `execution_context == "foreground"`, and a valid `session_id` matching the active session. Turn eligibility is cleared on session switch or shutdown; missing or conflicting signals, including background review, skip the write.
 - The mirror records relayed Hermes memory provenance, not a measured result or a Hermes reply, using the validated session and an opaque source UUID derived from origin, session, optional tool call ID, action, and entry fingerprints. Raw metadata, transcript, and `old_text` are never forwarded to a model.
 

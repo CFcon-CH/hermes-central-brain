@@ -236,7 +236,7 @@ test('overview keeps known settings visible when connection and counts cannot be
   ui.draw();
   await flush();
   assert.equal(ui.find((el) => el.type === 'badge' && el.props.children === 'Connection failed').variant, 'destructive');
-  featureBadges(ui, ['Off', 'On', 'On']);
+  featureBadges(ui, ['Off', 'On', 'Off']);
   for (const text of ['Reason: connection_binding_mismatch', 'Service account',
     'OBS', 'On', 'Off', 'fixture / writing', 'Unavailable (confluence_timeout)', 19]) ui.text(text);
   assert.equal(ui.row('All pages in space'), 'Unavailable (connection_not_verified)');
@@ -261,7 +261,7 @@ test('overview still renders when an older backend does not return a space count
 test('overview distinguishes saved Auto-Write from writing blocked by setup', async () => {
   const reason = 'service_account_check_required';
   const ui = fixture({ overview: () => ({ ...overview, connection: 'error', reason,
-    features: { recall: false, auto_write: true }, auto_write_block_reason: reason }) }, Settings);
+    features: { recall: false, auto_write: true, memory_mirror_opt_in: true }, auto_write_block_reason: reason }) }, Settings);
   ui.draw();
   await flush();
   featureBadges(ui, ['Off', 'On', 'On']);
@@ -270,11 +270,24 @@ test('overview distinguishes saved Auto-Write from writing blocked by setup', as
 
 test('overview shows a pause even though the saved Auto-Write setting is on', async () => {
   const ui = fixture({ overview: () => ({ ...overview, writing_paused: true,
-    features: { ...overview.features, auto_write: true } }) }, Settings);
+    features: { ...overview.features, auto_write: true, memory_mirror_opt_in: true } }) }, Settings);
   ui.draw();
   await flush();
   featureBadges(ui, ['On', 'On', 'On']);
   ui.text('Automatic writing is paused. Check and apply the connection again.');
+});
+
+test('Memory mirror is On only when saved Auto-Write and hub opt-in are both true', async () => {
+  for (const [auto_write, memory_mirror_opt_in, mirror] of [
+    [true, true, 'On'], [false, true, 'Off'], [true, false, 'Off'],
+    [true, undefined, 'Off'], [true, 'true', 'Off'],
+  ]) {
+    const ui = fixture({ overview: () => ({ ...overview,
+      features: { recall: true, auto_write, memory_mirror_opt_in } }) }, Settings);
+    ui.draw();
+    await flush();
+    featureBadges(ui, ['On', auto_write ? 'On' : 'Off', mirror]);
+  }
 });
 
 test('overview reports only a safe HTTP status or error class and can retry', async () => {
