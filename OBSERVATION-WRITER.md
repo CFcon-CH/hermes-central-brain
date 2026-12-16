@@ -38,6 +38,8 @@ Full entries are checked locally with `safe_brief` (20–500 printable character
 
 The 25-character privacy rule checks the whole normalized word, including internal dots. A sentence-ending dot outside backticks is punctuation, but a trailing dot inside backticks is part of the identifier and disqualifies it from the exemption. The only exemption is an identifier of at most 80 characters with at least two segments of two or more ASCII lowercase letters (`a-z`) separated by single `_`, `.` or `-` characters. Digits, uppercase letters, `+`, `/` and `=` are not allowed in the exemption. A `ghp_` or `sk-` prefix at the start of the word or after a dot still blocks it, as does a run of at least 25 lowercase hex digits, contiguous or grouped by single `_`, `.` or `-` separators on segment boundaries. All other privacy checks still apply. Previously blocked entries get no special path; they pass the privacy check on their next replacement if they meet the new rule and the other checks, but publication still requires an existing verified binding.
 
+Privacy keywords match even next to underscores or other non-alphanumeric characters, including inside identifiers such as `db_password` or `openai_api_key`. In addition to existing keywords, the filter blocks `passphrase`, `credential`, `credentials`, and `pwd`. A sentence such as "The password policy applies here." stays blocked. Long lowercase hyphenated values without a context keyword, such as internal host names, are admitted when they meet the exemption and pass the other privacy checks.
+
 Page decisions per operation:
 
 | Operation | Behavior |

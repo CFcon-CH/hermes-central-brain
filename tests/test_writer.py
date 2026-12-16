@@ -33,6 +33,38 @@ def model(payload):
 
 
 class WriterTests(unittest.TestCase):
+    def test_privacy_filter_rejects_keywords_in_context(self):
+        from central_brain.observation_writer import safe_brief
+
+        for brief in (
+            'The vault passphrase is correct-horse-battery-staple-orbit.',
+            'The db_password is correct-horse-battery-staple-orbit.',
+            'The client_secret value is plumb-crane-ivory-mantle-dusk.',
+            'The access_token is plumb-crane-ivory-mantle-dusk.',
+            'The openai_api_key is plumb-crane-ivory-mantle-dusk.',
+            'The private_key is plumb-crane-ivory-mantle-dusk.',
+            'The credential is plumb-crane-ivory-mantle-dusk.',
+            'The credentials are plumb-crane-ivory-mantle-dusk.',
+            'The pwd is plumb-crane-ivory-mantle-dusk.',
+            'The TOKEN_value is plumb-crane-ivory-mantle-dusk.',
+            'The password policy applies here.',
+        ):
+            with self.subTest(brief=brief):
+                self.assertFalse(safe_brief(brief))
+
+    def test_privacy_filter_admits_identifiers_without_context_keywords(self):
+        from central_brain.observation_writer import safe_brief
+
+        for brief in (
+            'memory.central_brain_mirror_opt_in is true on the hub profile.',
+            'The host name is north-regional-worker-farm.',
+            'The passwordless workflow is enabled.',
+            'The tokenizer uses the default parser.',
+            'The mytoken2 parser is enabled.',
+        ):
+            with self.subTest(brief=brief):
+                self.assertTrue(safe_brief(brief))
+
     def test_privacy_filter_admits_long_lowercase_identifiers(self):
         from central_brain.observation_writer import safe_brief
 
