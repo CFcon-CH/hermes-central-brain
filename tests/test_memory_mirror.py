@@ -682,6 +682,15 @@ class MirrorPublicationTests(unittest.TestCase):
         self.assertEqual(published.page_id, page)
         self.assertIn(REVISED, self.cloud.pages[page]['body']['storage']['value'])
 
+    def test_replace_admits_previous_long_identifier_but_requires_its_binding(self):
+        prior = 'The fixture uses memory.central_brain_mirror_opt_in.'
+
+        with self.assertRaisesRegex(ObservationError, '^memory_binding_missing$'):
+            self.deliver('replace', REVISED, prior=prior)
+
+        self.assertFalse(self.cloud.pages)
+        self.assertFalse(self.cloud.mutations('CREATE_PAGE'))
+
     def test_privacy_rejected_replacement_only_withdraws_the_bound_fact(self):
         self.deliver()
         writer = Mock(side_effect=AssertionError('Withdrawal must not call the writer'))

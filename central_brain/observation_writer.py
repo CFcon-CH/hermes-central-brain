@@ -34,7 +34,8 @@ PRIVATE = re.compile(
 BRIEF_WORD = re.compile(r'[\w+/=-]+(?:\.+[\w+/=-]+)*')
 LOWERCASE_IDENTIFIER = re.compile(r'[a-z]{2,}(?:[_.-][a-z]{2,})+')
 CREDENTIAL_PREFIX = re.compile(r'(?:^|\.)(?:ghp_|sk-)', re.I)
-HEX_SEGMENT = re.compile(r'(?:^|[_.-])[a-f]{25,}(?=$|[_.-])')
+# Count hex digits across separators, including UUID-shaped runs.
+HEX_RUN = re.compile(r'(?:^|[_.-])[a-f](?:[_.-]?[a-f]){24,}(?=$|[_.-])')
 INLINE_IDENTIFIER = re.compile(r'(?<![\w\\`])`([A-Za-z_][A-Za-z0-9_.-]*)`(?![\w`])')
 PHONE = re.compile(r'\b(?:\d[ .()+-]*){7,}\b')
 DATE = re.compile(r'\b(?a:\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})\b')
@@ -72,14 +73,18 @@ def _mask_date(match: re.Match) -> str:
     return ' '
 
 
-def _has_private_word(text: str) -> bool:
-    for word in BRIEF_WORD.findall(text):
-        if len(word) < 25:
-            continue
-        if (len(word) > 80 or not LOWERCASE_IDENTIFIER.fullmatch(word)
-                or CREDENTIAL_PREFIX.search(word) or HEX_SEGMENT.search(word)):
-            return True
-    return False
+def _is_private_word(word: str) -> bool:
+    if len(word) < 25:
+        return False
+    return (len(word) > 80 or LOWERCASE_IDENTIFIER.fullmatch(word) is None
+            or CREDENTIAL_PREFIX.search(word) is not None or HEX_RUN.search(word) is not None)
+
+
+def _inline_word_for_scan(match: re.Match) -> str:
+    word = match[1]
+    stem = word.rstrip('.')
+    # Underscores keep trailing code dots in the scanned word as invalid separators.
+    return stem + '_' * (len(word) - len(stem))
 
 
 def safe_brief(text: str, *, on_privacy_skip=None) -> bool:
@@ -89,10 +94,13 @@ def safe_brief(text: str, *, on_privacy_skip=None) -> bool:
     masked = REVISION_TOKEN.sub(lambda match: ' ' + match[1].replace('/', ' ') + ' ', normalized)
     # Remove only admitted delimiters from the privacy scan, not from the evidence.
     # Mask revisions first so stripping delimiters cannot manufacture a revision binding.
+    word_scan = masked
     if normalized.count('`') == text.count('`'):
+        word_scan = INLINE_IDENTIFIER.sub(_inline_word_for_scan, masked)
         masked = INLINE_IDENTIFIER.sub(r'\1', masked)
     admitted = (text == text.strip() and text.isprintable() and normalized.isprintable()
-                and not PRIVATE.search(masked) and not _has_private_word(masked)
+                and not PRIVATE.search(masked)
+                and not any(map(_is_private_word, BRIEF_WORD.findall(word_scan)))
                 and not PHONE.search(DATE.sub(_mask_date, masked)))
     if not admitted and on_privacy_skip is not None:
         on_privacy_skip()
