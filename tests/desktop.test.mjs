@@ -138,7 +138,6 @@ test('overview shows a pause even though the saved Auto-Write setting is on', as
 test('overview reports only a safe HTTP status or error class and can retry', async () => {
   const cases = [
     [Object.assign(new Error('private'), { statusCode: 401 }), 'HTTP 401'],
-    [new Error('404: private'), 'HTTP 404'],
     [{ status: 503, message: 'private' }, 'HTTP 503'],
     [{ statusCode: 399 }, 'Unknown error'],
     [Object.assign(new Error('private'), { statusCode: 600 }), 'Error'],
@@ -153,7 +152,6 @@ test('overview reports only a safe HTTP status or error class and can retry', as
   await flush();
   for (const [, reason] of [...cases]) {
     ui.text(`Reason: ${reason}`);
-    if (reason === 'HTTP 404') ui.text('Check that Central Brain is installed, enabled, and up to date for the selected Hermes profile.');
     assert.ok(!ui.draw().some(({ props }) => String(props.children).includes('private')));
     cases.shift();
     await ui.click('Refresh');
@@ -161,6 +159,62 @@ test('overview reports only a safe HTTP status or error class and can retry', as
     await flush();
   }
   ui.text('Connected');
+});
+
+function assertNoOpenAgents(ui) {
+  assert.ok(!ui.draw().some(({ type, props }) => type === 'button' && props.children === 'Open agents'));
+}
+
+for (const [route, Page, error, reply, recovered] of [
+  ['overview', Settings, { status: 404, message: 'private' }, overview, 'Connected'],
+  ['status', Wizard, new Error("Error invoking remote method 'hermes:api': Error: 404: private"),
+    { connection: 'connected' }, 'Confluence read connection verified'],
+]) {
+  test(`${route} explains an HTTP 404 and Refresh retries the endpoint`, async () => {
+    let requests = 0;
+    const ui = fixture({ [route]: () => {
+      if (requests++ === 0) throw error;
+      return reply;
+    } }, Page);
+    ui.draw();
+    await flush();
+    ui.text('The active Hermes Desktop agent does not have a current, enabled Central Brain plugin. Open the agent list, select the agent that uses Central Brain, then press Refresh.');
+    assertNoOpenAgents(ui);
+    const visible = ui.draw().map(({ props }) => props.children);
+    for (const text of ['Connection status unavailable', 'Reason: HTTP 404', 'Use legacy connector (read-only)', 'private']) {
+      assert.ok(!visible.some((value) => typeof value === 'string' && value.includes(text)), text);
+    }
+    await ui.click('Refresh');
+    ui.draw();
+    await flush();
+    ui.text(recovered);
+    assert.equal(requests, 2);
+  });
+}
+
+test('the 404 notice offers Open agents only when the host lists that action', async () => {
+  const available = [{ id: 'nav.settings' }];
+  const actions = [];
+  const ui = fixture({ overview: () => { throw new Error('404: private'); } }, Settings, undefined, {
+    listActions: () => available,
+    runAction: (id) => {
+      actions.push(id);
+      return actions.length === 1 ? { ok: false, reason: 'unavailable', error: 'private action detail' } : { ok: true };
+    },
+  });
+  ui.draw();
+  await flush();
+  assertNoOpenAgents(ui);
+  available.push({ id: 'nav.agents' });
+  const hint = 'Could not open the agent list. Open it manually, then select the agent that uses Central Brain.';
+  assert.ok(!ui.draw().some(({ props }) => props.children === hint));
+  await ui.click('Open agents');
+  assert.equal(ui.text(hint).role, 'alert');
+  assert.ok(!ui.draw().some(({ props }) => String(props.children).includes('private')));
+  await ui.click('Open agents');
+  assert.ok(!ui.draw().some(({ props }) => props.children === hint));
+  assert.deepEqual(actions, ['nav.agents', 'nav.agents']);
+  assert.equal(ui.overviewCalls.length, 1);
 });
 
 test('unmounted overview ignores both late success and late failure', async () => {
@@ -180,7 +234,7 @@ const space = { id: '1', name: 'Fixture', key: 'OBS' };
 const status = { connection: 'connected', draft: 'draft-1', revision: 'initial',
   nodes: ['Atlassian', 'Development/General', 'Development/DC Apps', 'Operations'] };
 
-function fixture(overrides = {}, Page = Wizard, os) {
+function fixture(overrides = {}, Page = Wizard, os, appActions) {
   const calls = [], overviewCalls = [], slots = [], effects = [];
   let index = 0;
   globalThis.hooks = {
@@ -219,7 +273,7 @@ function fixture(overrides = {}, Page = Wizard, os) {
     } }),
     apply: () => ({ result: 'saved' }), result: () => ({ result: 'saved' }), discard: () => ({ ok: true }), ...overrides,
   };
-  const ctx = { os, rest: async (path, options) => {
+  const ctx = { os, ...appActions, rest: async (path, options) => {
     const route = path.split('/').at(-1).split('?')[0];
     (route === 'overview' ? overviewCalls : calls).push({ route, options, path });
     return responses[route](options.body);
@@ -391,13 +445,13 @@ test('Cancel confirms discard without saving', async () => {
 test('connection recovery and space retry do not select an arbitrary space', async () => {
   let statuses = 0, lists = 0;
   const ui = fixture({ status: () => {
-    if (statuses++ === 0) throw new Error('Error invoking remote method \'hermes:api\': Error: 404: private gateway detail');
+    if (statuses++ === 0) throw new Error('Error invoking remote method \'hermes:api\': Error: 503: private gateway detail');
     return status;
   }, spaces: () => lists++ === 0 ? { ok: false, stage: 'space', message: 'Listing failed' } : { ok: true, spaces: [] } });
   ui.draw();
   await flush();
   ui.text('Connection status unavailable');
-  ui.text('Reason: HTTP 404');
+  ui.text('Reason: HTTP 503');
   assert.equal(ui.button('Continue').disabled, true);
   await ui.click('Refresh');
   await ui.click('Continue');
