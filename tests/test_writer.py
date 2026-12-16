@@ -33,6 +33,29 @@ def model(payload):
 
 
 class WriterTests(unittest.TestCase):
+    def test_privacy_filter_admits_long_lowercase_identifiers(self):
+        from central_brain.observation_writer import safe_brief
+
+        for identifier in ('memory.central_brain_mirror_opt_in', 'observation_writer_related_search',
+                           'observation-writer-related-search', 'aa.' + 'g' * 77):
+            for brief in (identifier, f'The setting is {identifier}.', f'The setting is `{identifier}`.'):
+                with self.subTest(brief=brief):
+                    self.assertTrue(safe_brief(brief))
+
+    def test_privacy_filter_rejects_long_non_identifiers(self):
+        from central_brain.observation_writer import safe_brief
+
+        name = 'observation_writer_related_search'
+        cases = ('abcdef' * 6, ('abcdef' * 6) + '.parser', 'VGhpcyBpcyBhIGZpeHR1cmU0Mg==',
+                 'ghp_' + name, 'sk-' + name, 'ns.ghp_' + name, 'ObservationWriterRelatedSearch',
+                 'observation_Writer_related_search', 'observation_x_related_search', 'g' * 30,
+                 'aa.' + 'g' * 78, ('parser.' * 12) + 'config', 'observation_writer2_related_search',
+                 name + '.v2', 'UPPER.' + name, 'observation__writer_related_search', 'ns..' + name,
+                 '+' + name, name + '/path', name + '=', 'eyJhbGci.eyJzdWIi.MTIzNDU2Nzg5')
+        for word in cases:
+            with self.subTest(word=word):
+                self.assertFalse(safe_brief(f'The fixture value is {word}.'))
+
     def test_inline_identifiers_do_not_bypass_private_material_rules(self):
         from central_brain.observation_writer import safe_brief
 
