@@ -42,6 +42,21 @@ class WriterTests(unittest.TestCase):
                 with self.subTest(brief=brief):
                     self.assertTrue(safe_brief(brief))
 
+    def test_privacy_filter_rejects_trailing_dot_inside_long_inline_identifier(self):
+        from central_brain.observation_writer import safe_brief
+
+        for brief in ('The setting is `observation_writer_related_search.`',
+                      'The setting is observation_writer_related.`search.`'):
+            with self.subTest(brief=brief):
+                self.assertFalse(safe_brief(brief))
+        self.assertTrue(safe_brief('The setting uses `parser.`'))
+        self.assertTrue(safe_brief('The setting is observation_writer_related.`search`.'))
+
+    def test_privacy_filter_rejects_formatted_hex(self):
+        from central_brain.observation_writer import safe_brief
+
+        self.assertFalse(safe_brief('The fixture value is abcdefab-cdef-abcd-efab-cdefabcdefab.'))
+
     def test_privacy_filter_rejects_long_non_identifiers(self):
         from central_brain.observation_writer import safe_brief
 
