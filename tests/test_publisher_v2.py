@@ -114,6 +114,13 @@ class PublisherV2Tests(unittest.TestCase):
               self.assertRaisesRegex(ObservationError, '^publication_readback_mismatch$')):
             prepared.commit(destination, '12', expected=expected)
 
+    def test_inline_code_and_html_entities_round_trip_without_creating_markup(self):
+        brief = 'The `parser` handles Tom & Jerry\'s "fixture" input.'
+        self.publish(replace(self.finding, observation=brief))
+        create = next(args for name, args in self.calls if name == 'CREATE_PAGE')
+        self.assertIn(html.escape(brief).replace('`', '&#96;'), create['body']['storage']['value'])
+        self.assertEqual(managed_content(self.known)[1], 'Finding: ' + brief)
+
     def test_replacement_updates_managed_page_in_place_with_next_version(self):
         from dataclasses import replace
         self.publish()

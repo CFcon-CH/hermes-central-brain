@@ -104,7 +104,8 @@ def source_line(session_id, turn_id):
 
 
 def storage(lines):
-    return {'representation': 'storage', 'value': ''.join('<p>' + escape(line) + '</p>' for line in lines)}
+    value = ''.join('<p>' + escape(line).replace('`', '&#96;') + '</p>' for line in lines)
+    return {'representation': 'storage', 'value': value}
 
 
 def page_version(page):

@@ -313,9 +313,13 @@ def native_hooks(fixture):
         block = _memory_turn_start_and_prefetch(agent, QUERY, None, '')
         assert fixture.site in block and provider.recall_status().count == 1, provider.last_recall
         native_memory_mirror(agent, provider)
-        fixture.mode = 'empty'
+        fixture.page['parentId'] = fixture.node['id']
+        fixture.page['body']['storage']['value'] = (
+            '<p>Central Brain observation v2</p><p>Finding: Gateway migration finished.</p>'
+            '<p>Evidence state: assumed</p><p>Origin: Fixture</p><p>Source: Fixture</p><p>Timestamp: Fixture</p>')
         manager.sync_all(QUERY, 'Central Brain observation: ' + BRIEF, session_id=SESSION)
         assert done.wait(5), 'Hermes did not dispatch the writer hook'
+        fixture.mode = 'empty'  # Lifecycle directives use the existing related-page path.
         transcript = []
         for verb in ('withdrawn', 'reconfirmed', 'reconfirmed'):
             directive = f'Central Brain evidence {verb}: ' + BRIEF
@@ -330,7 +334,7 @@ def native_hooks(fixture):
     _, withdrawal, first, second, redelivery = captured_turn_ids
     assert withdrawal not in (first, second)
     assert first != second and second == redelivery
-    assert model_calls == ['ranking'] + ['writing'] * 5, model_calls
+    assert model_calls == ['ranking', 'ranking'] + ['writing'] * 5, model_calls
     assert not ({'CREATE_PAGE', 'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & set(fixture.tools))
     manager.shutdown_all()
 

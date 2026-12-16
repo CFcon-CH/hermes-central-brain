@@ -256,12 +256,13 @@ def _suspended(home):
         return True
 
 
-def _search_adapter(config, scope, complete, client=None, *, automatic=False):
+def _search_adapter(config, scope, complete, client=None, *, automatic=False, for_write=False):
     if Scope.bind(get_hermes_home(), config.target) != scope:
         raise SetupError('Active profile mismatch')
     rank = partial(profile_rank, config.target, scope, complete) if complete is not None else None
     return ConnectorSearch(config, scope, client or profile_client(config.target.binding), rank,
-                           automatic=automatic, check_scope=partial(require_profile_scope, config.target, scope))
+                           automatic=automatic, for_write=for_write,
+                           check_scope=partial(require_profile_scope, config.target, scope))
 
 
 def _is_current(config, scope, generation):
@@ -301,9 +302,9 @@ def _observe(config, scope, generation, session_id, turn_id, brief, disposition,
             with publication_errors(enabled=mirror is None):
                 tracked = (TrackedPublication(make_publisher(), FactJournal(journal, scope), evidence, mirror, deadline)
                            if disposition == 'observed' else None)
-            return run_observation(config, scope, evidence, complete, make_publisher, tracked=tracked,
-                                   search=_search_adapter(config, scope, ranker_complete, client), is_current=is_current,
-                                   deadline=deadline)
+            search = _search_adapter(config, scope, ranker_complete, client, for_write=disposition == 'observed')
+            return run_observation(config, scope, evidence, complete, make_publisher, tracked=tracked, search=search,
+                                   is_current=is_current, deadline=deadline)
     except ConnectionNeedsAttention:
         if is_current():
             journal.suspend(generation)

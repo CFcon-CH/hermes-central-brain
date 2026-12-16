@@ -8,6 +8,8 @@ from time import monotonic
 
 from .contracts import SearchResult, SearchState, Scope
 
+INCOMPLETE_SEARCH = 'incomplete_search'
+
 
 class SearchFailure(Exception):
     """Stable search diagnostic, never remote content."""
@@ -41,7 +43,7 @@ def finish(hits, *, limit, incomplete=False):
     if hits:
         return SearchResult(SearchState.HITS, tuple(hits[:limit]), truncated=incomplete or len(hits) > limit)
     if incomplete:
-        return unavailable('incomplete_search')
+        return unavailable(INCOMPLETE_SEARCH)
     return SearchResult(SearchState.VERIFIED_EMPTY)
 
 
