@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { jsx, jsxs } from 'react/jsx-runtime';
 
 const connectionHelp = 'Provision the service account and expected identity in this profile before connecting. Legacy connectors are read-only.';
+const writingPaused = 'Automatic writing is paused. Check and apply the connection again.';
 const checkLimits = 'Check verifies read access and advertised OAuth scopes. It does not prove write permissions or model access.';
 const blankModel = () => ({ provider: '', model: '' });
 export const emptyDraft = () => ({ space_id: '', space_key: '', recall: false, auto_write: false,
@@ -88,7 +89,7 @@ function recovery(state, status, refresh, alias, setAlias, identity, setIdentity
     selection_required: 'Choose a Confluence account' };
   return jsxs('div', { children: [jsx('p', { role: 'status', children: text[state] }),
     status?.reason && jsx('p', { children: `Reason: ${status.reason}` }),
-    status?.writing_paused && jsx('p', { role: 'alert', children: 'Automatic writing is paused. Check and apply the connection again.' }),
+    status?.writing_paused && jsx('p', { role: 'alert', children: writingPaused }),
     jsx('p', { children: connectionHelp }),
     state === 'service_selection' && serviceFields(status, refresh, identity, setIdentity, site, setSite),
     state === 'selection_required' && field('Confluence account alias', alias, setAlias),
@@ -118,7 +119,7 @@ function WriteScopeNotice({ stages }) {
   return stages[code] === 'notice' ? jsx('p', { role: 'status', children: code }) : null;
 }
 
-export function Wizard({ ctx }) {
+export function Wizard({ ctx, onClose }) {
   const api = actions(ctx);
   const live = useRef(true);
   const inFlight = useRef(false);
@@ -261,7 +262,11 @@ export function Wizard({ ctx }) {
 
   function discard() {
     setConfirm(false);
-    return refresh();
+    if (!onClose) return refresh();
+    return run(async () => {
+      if (active.current?.draft) await api('discard', { draft: active.current.draft });
+      if (live.current) onClose();
+    });
   }
 
   if (saved) return jsxs('section', { className: 'grid gap-4', children: [
@@ -269,7 +274,7 @@ export function Wizard({ ctx }) {
     jsx('p', { role: 'status', children: saved === 'saved'
       ? 'Restart any running gateway and start a new session.' : 'Check the result without repeating Apply.' }),
     error && jsx('p', { role: 'alert', children: error }),
-    saved === 'saved' ? button('Done', () => host.navigate('/settings'), busy) : button('Check result', reconcile, busy),
+    saved === 'saved' ? button('Done', onClose ?? (() => host.navigate('/settings')), busy) : button('Check result', reconcile, busy),
   ] });
 
   const content = {
@@ -338,7 +343,7 @@ function overviewRows(data, ctx) {
   const link = (url, label) => jsx('a', { href: url, target: '_blank', rel: 'noreferrer',
     onClick: (event) => {
       event.preventDefault();
-      return ctx.os.openExternal(url);
+      return ctx.os.openExternal(url).catch(() => false);
     },
     className: 'underline break-all', children: label });
   const model = (target) => target ? `${target.provider} / ${target.model}` : 'None';
@@ -372,10 +377,16 @@ export function Settings({ ctx }) {
     return () => { current = false; };
   }, [ctx, attempt]);
 
-  if (editing || data?.configured === false) return jsx(Wizard, { ctx });
-  const refresh = () => { setData(null); setAttempt(attempt + 1); };
+  const refresh = () => { setData(null); setAttempt((previous) => previous + 1); };
+  function closeWizard() {
+    setEditing(false);
+    refresh();
+  }
+  if (editing) return jsx(Wizard, { ctx, onClose: closeWizard });
+  if (data?.configured === false) return jsx(Wizard, { ctx });
   const status = data === null ? 'Checking connection…'
-    : data.connection === 'connected' ? 'Connected' : 'Connection status unavailable';
+    : data.connection === 'connected' ? 'Connected'
+    : data.connection === 'error' ? 'Connection failed' : 'Connection status unavailable';
   return jsx('section', { className: 'h-full overflow-auto', 'aria-busy': data === null, children:
     jsxs('div', { className: 'mx-auto grid max-w-3xl gap-5 p-4 sm:p-8', children: [
       jsx('h2', { children: 'Central Brain overview' }),
@@ -383,6 +394,7 @@ export function Settings({ ctx }) {
       data?.reason && jsx('p', { children: `Reason: ${data.reason}` }),
       data?.reason === 'HTTP 404' && jsx('p', { children: 'Check that Central Brain is installed, enabled, and up to date for the selected Hermes profile.' }),
       data?.auto_write_block_reason && jsx('p', { role: 'alert', children: `Automatic writing is blocked (${data.auto_write_block_reason}).` }),
+      data?.writing_paused && jsx('p', { role: 'alert', children: writingPaused }),
       data?.configured && jsx('dl', { className: 'grid gap-2', children: overviewRows(data, ctx).map(([title, value]) =>
         jsxs('div', { children: [jsx('dt', { children: title }), jsx('dd', { children: value, className: 'break-words' })] }, title)) }),
       jsxs('footer', { className: 'flex flex-wrap gap-2', children: [

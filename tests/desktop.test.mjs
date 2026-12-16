@@ -58,6 +58,12 @@ test('configured profile opens on the overview and launches setup only on reques
   await flush();
   ui.text('Step 1 of 6 · Connection');
   assert.deepEqual(ui.calls.map(({ route }) => route), ['status']);
+  await ui.click('Cancel');
+  ui.text('Checking connection…');
+  await flush();
+  ui.text('Central Brain overview');
+  assert.deepEqual(ui.calls.map(({ route }) => route), ['status', 'discard']);
+  assert.equal(ui.overviewCalls.length, 2);
 });
 
 test('activating Site and Space links uses the Hermes SDK without opening a renderer window', async () => {
@@ -78,6 +84,16 @@ test('activating Site and Space links uses the Hermes SDK without opening a rend
   assert.deepEqual(opened, [overview.site, overview.space.url]);
 });
 
+test('a rejected openExternal call is handled without navigating the renderer', async () => {
+  const ui = fixture({ overview: () => overview }, Settings, {
+    openExternal: async () => { throw new Error('host unavailable'); },
+  });
+  ui.draw();
+  await flush();
+  const link = ui.find((el) => el.type === 'a');
+  await assert.doesNotReject(async () => link.onClick({ preventDefault() {} }));
+});
+
 test('unconfigured profile opens the wizard without user action', async () => {
   const ui = fixture({}, Settings);
   ui.draw();
@@ -95,7 +111,7 @@ test('overview keeps known settings visible when connection and counts cannot be
     managed_pages: { reason: 'confluence_timeout' } }) }, Settings);
   ui.draw();
   await flush();
-  for (const text of ['Connection status unavailable', 'Reason: connection_binding_mismatch', 'Service account',
+  for (const text of ['Connection failed', 'Reason: connection_binding_mismatch', 'Service account',
     'OBS', 'On', 'Off', 'fixture / writing', 'Unavailable (confluence_timeout)', 19]) ui.text(text);
   assert.equal(ui.button('Change setup').disabled, false);
 });
@@ -108,6 +124,15 @@ test('overview distinguishes saved Auto-Write from writing blocked by setup', as
   await flush();
   assert.equal(ui.row('Auto-Write (saved setting)'), 'On');
   ui.find((el) => el.props.role === 'alert' && el.props.children === `Automatic writing is blocked (${reason}).`);
+});
+
+test('overview shows a pause even though the saved Auto-Write setting is on', async () => {
+  const ui = fixture({ overview: () => ({ ...overview, writing_paused: true,
+    features: { ...overview.features, auto_write: true } }) }, Settings);
+  ui.draw();
+  await flush();
+  assert.equal(ui.row('Auto-Write (saved setting)'), 'On');
+  ui.text('Automatic writing is paused. Check and apply the connection again.');
 });
 
 test('overview reports only a safe HTTP status or error class and can retry', async () => {
@@ -292,6 +317,32 @@ test('an uncertain Apply is reconciled once, not submitted again', async () => {
   assert.equal(ui.calls.filter(({ route }) => route === 'apply').length, 1);
   assert.match(ui.calls.at(-1).path, new RegExp(`operation=${ui.calls.at(-2).options.body.operation}$`));
   ui.text('Saved');
+});
+
+test('Done after changing setup reloads the overview rather than navigating away', async () => {
+  const ui = fixture({ overview: () => overview }, Settings);
+  ui.draw();
+  await flush();
+  await ui.click('Change setup');
+  await throughCheck(ui, false);
+  await ui.click('Apply');
+  await ui.click('Done');
+  ui.text('Checking connection…');
+  await flush();
+  ui.text('Central Brain overview');
+  assert.equal(ui.overviewCalls.length, 2);
+});
+
+test('Cancel returns from editing even when there is no active server draft', async () => {
+  const ui = fixture({ overview: () => overview, status: () => ({ connection: 'unavailable' }) }, Settings);
+  ui.draw();
+  await flush();
+  await ui.click('Change setup');
+  ui.draw();
+  await flush();
+  await ui.click('Cancel');
+  ui.text('Checking connection…');
+  assert.deepEqual(ui.calls.map(({ route }) => route), ['status']);
 });
 
 test('Cancel confirms discard without saving', async () => {

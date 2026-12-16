@@ -1,6 +1,8 @@
 """Authenticated, profile-aware backend for the Central Brain Settings page."""
 
+from collections import OrderedDict
 from contextlib import nullcontext
+from functools import partial
 from importlib import import_module
 import json
 from pathlib import Path
@@ -57,10 +59,12 @@ router = APIRouter(prefix='/setup')
 service = checks.Setup(profile.revision, profile.persist)
 _lock = Lock()
 _drafts = {}
-# Four sequential read probes at most; cap outstanding calls even when a legacy
-# connector cannot cancel an in-flight request.
+# Cap outstanding calls even when a legacy connector cannot cancel a request.
 _overview_calls = search.BoundedCalls(4)
-_overview_read_seconds = 2
+_overview_read_seconds = 8
+_overview_count_seconds = 60
+_overview_count_capacity = 128
+_overview_counts = OrderedDict()
 
 
 def _key(token, owner):
@@ -94,13 +98,23 @@ def _error(stage, message):
 
 def _writing_paused():
     try:
-        config, generation = profile.configured()
+        configured = profile.configured()
     except contracts.SetupError:
         return False
+    return _journal_paused(*configured)
+
+
+def _journal_paused(config, generation):
     try:
         return config.features.auto_write and runtime.Journal(get_hermes_home()).suspended(generation)
     except contracts.SetupError:
         return True
+
+
+def _write_block(config, setup_error=None):
+    if config is None or not config.features.auto_write:
+        return None
+    return setup_error if config.write_enabled else 'service_account_required'
 
 
 @router.get('/status')
@@ -112,28 +126,26 @@ def status(owner: Owner):
     saved, _ = profile.setup_defaults()
     return {'connection': 'service_selection', 'identities': choices, 'nodes': contracts.NODES,
             'site_input': '' if saved is None else saved.target.site, 'writing_paused': _writing_paused(),
-            'reason': 'service_account_required' if saved is not None and saved.features.auto_write
-            and not saved.write_enabled else None}
+            'reason': _write_block(saved)}
 
 
-def _overview_probe(client, operation):
-    deadline = monotonic() + _overview_read_seconds
-
+def _overview_probe(deadline, operation, client=None):
     def read():
         budget = client.budget(deadline) if isinstance(client, ServiceConfluence) else nullcontext()
         with budget:
             return operation()
 
-    try:
-        return _overview_calls.call(deadline, read), None
-    except TimeoutError:
-        return None, 'confluence_timeout'
-    except transport.ConnectorError as error:
-        return None, str(error)
-    except OSError:
-        return None, 'connection_profile_io_error'
-    except ValueError as error:
-        return None, str(error) if isinstance(error, contracts.SetupError) else 'confluence_response_invalid'
+    return _overview_calls.call(deadline, read)
+
+
+def _overview_reason(error):
+    if isinstance(error, TimeoutError):
+        return 'confluence_timeout'
+    if isinstance(error, (transport.ConnectorError, contracts.SetupError)):
+        return str(error)
+    if isinstance(error, OSError):
+        return 'connection_profile_io_error'
+    return 'confluence_response_invalid'
 
 
 def _overview_count(destination, label):
@@ -141,43 +153,61 @@ def _overview_count(destination, label):
     return total
 
 
+def _cached_count(key, read):
+    with _lock:
+        cached = _overview_counts.get(key)
+        if cached is not None and monotonic() < cached[0]:
+            return {'total': cached[1]}
+    try:
+        total = read()
+    except Exception as error:
+        return {'reason': _overview_reason(error)}
+    with _lock:
+        _overview_counts[key] = (monotonic() + _overview_count_seconds, total)
+        _overview_counts.move_to_end(key)
+        if len(_overview_counts) > _overview_count_capacity:
+            _overview_counts.popitem(last=False)
+    return {'total': total}
+
+
 @router.get('/overview')
 def overview(owner: Owner):
+    deadline = monotonic() + _overview_read_seconds
+    result = {}
     try:
-        config, _ = profile.configured()
+        return _read_overview(owner, deadline, result)
+    except Exception as error:
+        return result | {'connection': 'error', 'reason': _overview_reason(error)}
+
+
+def _read_overview(owner, deadline, result):
+    try:
+        config, generation = profile.configured()
     except contracts.SetupError as error:
         saved, _ = profile.setup_defaults()
         if saved is None:
             return {'configured': False}
-        reason = str(error)
-        return _overview_summary(saved, setup_error=reason) | {'connection': 'error', 'reason': reason}
+        result.update(_overview_summary(saved, setup_error=str(error)))
+        raise
 
-    result = _overview_summary(config)
+    result.update(_overview_summary(config))
+    result['writing_paused'] = _journal_paused(config, generation)
     target = config.target
     expected = target.binding
-    try:
-        client = profile.profile_client(expected)
-    except transport.ConnectorError as error:
-        return result | {'connection': 'error', 'reason': str(error)}
-    except OSError:
-        return result | {'connection': 'error', 'reason': 'connection_profile_io_error'}
-
-    account, reason = _overview_probe(client, client.account_info)
-    if reason is not None:
-        return result | {'connection': 'error', 'reason': reason}
-    binding, name = account
+    client = _overview_probe(deadline, partial(profile.profile_client, expected))
+    probe = partial(_overview_probe, deadline, client=client)
+    binding, name = probe(client.account_info)
     if binding != expected:
-        return result | {'connection': 'error', 'reason': 'connection_binding_mismatch'}
+        raise transport.ConnectionNeedsAttention('connection_binding_mismatch')
     if isinstance(name, str):
         result['account']['name'] = name.strip()[:255]
 
-    destination, reason = _overview_probe(client, lambda: setup.Destination(client, target))
-    if reason is not None:
-        return result | {'connection': 'error', 'reason': reason}
-    result['space']['name'] = destination.space['name'].strip()
+    destination = probe(partial(setup.Destination, client, target))
+    result['space']['name'] = destination.space_info['name']
+    # Live identity and space checks always precede cache access.
+    scope = (get_hermes_home().resolve(), owner, generation, expected, target.space_id, target.space_key)
     for field, label in [('managed_pages', 'cb-managed'), ('observations', 'type-observation')]:
-        total, reason = _overview_probe(client, lambda: _overview_count(destination, label))
-        result[field] = {'total': total} if reason is None else {'reason': reason}
+        result[field] = _cached_count((*scope, label), partial(probe, partial(_overview_count, destination, label)))
     return result | {'connection': 'connected'}
 
 
@@ -185,13 +215,10 @@ def _overview_summary(config, *, setup_error=None):
     target = config.target
     data = config.to_dict()
     account_type = {'service_account': 'Service account', 'connector': 'Legacy connector'}[target.binding.transport]
-    write_block = None
-    if config.features.auto_write:
-        write_block = setup_error if config.write_enabled else 'service_account_required'
     return {'configured': True, 'site': target.site, 'account': {'name': '', 'type': account_type},
             'space': {'name': '', 'key': target.space_key, 'url': target.site + '/wiki/spaces/' + target.space_key},
             'features': {'recall': config.features.recall, 'auto_write': config.features.auto_write},
-            'auto_write_block_reason': write_block,
+            'auto_write_block_reason': _write_block(config, setup_error), 'writing_paused': False,
             'ranker': data.get('ranker'), 'writer': data.get('writer'),
             'managed_pages': {'reason': 'connection_not_verified'}, 'observations': {'reason': 'connection_not_verified'}}
 
