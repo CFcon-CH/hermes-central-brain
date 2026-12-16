@@ -16,7 +16,7 @@ Central Brain lets Hermes agents recall and share durable work findings in a Con
 
 ## Install and set up
 
-1. Select the intended Hermes profile. Use `hermes config path` to locate its configuration, then copy the package files (`plugin.yaml`, `__init__.py`, `central_brain/`, `dashboard/`, and `desktop/`) into that profile's `plugins/central-brain/` directory. Enable Central Brain for the intended profile in Hermes' plugin settings. In Desktop, also make sure the package's UI is enabled.
+1. Select the intended Hermes profile. Use `hermes config path` to locate its configuration, then copy the package files (`plugin.yaml`, `__init__.py`, `central_brain/`, `dashboard/`, and `desktop/`) into that profile's `plugins/central-brain/` directory. Enable Central Brain for the intended profile in Hermes' plugin settings. The Desktop plugin starts switched on. Auto-Recall and Auto-Write still start off.
 2. In the profile's private `memory.service_accounts` map, provision the desired `codex`, `claude`, or `localai` identity with `credentials_file` and the administrator-confirmed `account_id`. These are service identity labels, not model selections. Use a distinct account and file per identity. Follow the [credential format and OS permission requirements](docs/design/service-accounts.md#local-credentials-and-session). Never paste credentials into the wizard or put them in a repository.
 3. Open **Settings → Plugins → Central Brain**, or run `hermes memory setup central-brain` in an interactive terminal. Use the preselected identity or pick a provisioned one, enter the canonical site, and select **Use service account**. Desktop automatically lists the current spaces the account can view. Filter by name or key; a saved space is preselected if it still matches. Then choose the automation, model routes, and parent-page mapping.
 4. Run **Check**. This verifies the current account, tenant, space, and any mapped pages, and runs a bounded search. It does not create a test page, change labels, or call a model. If the token grant omits its scopes, the wizard probes read access and may show `service_account_write_scopes_unverified`; a successful Check does not prove that a future write will be allowed.
@@ -45,7 +45,7 @@ The counts may overlap and should not be added together. A saved Auto-Write swit
 
 ![Central Brain overview with example data](docs/media/desktop-overview.png)
 
-![Connection and Space steps of the Central Brain setup wizard with example data](docs/media/desktop-setup.png)
+![Connection step of the Central Brain setup wizard with example data](docs/media/desktop-setup.png)
 
 ## Privacy and data flow
 

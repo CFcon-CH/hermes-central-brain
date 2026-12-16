@@ -161,9 +161,9 @@ def desktop(home, fixture, *, service_setup=False):
         header = client.get(prefix + '/header')
         assert header.status_code == 200 and header.headers['cache-control'] == 'no-store'
         assert header.headers['content-type'] == 'application/json'
-        pixels = b64decode(header.json()['png'], validate=True)
-        assert pixels.startswith(b'\x89PNG\r\n\x1a\n')
-        assert pixels == (directory / 'central-brain-header.png').read_bytes()
+        pixels = b64decode(header.json()['webp'], validate=True)
+        assert pixels[:4] == b'RIFF' and pixels[8:12] == b'WEBP'
+        assert pixels == (directory / 'central-brain-banner.webp').read_bytes()
         response = client.get(prefix + '/overview')
         assert response.status_code == 200 and response.headers['cache-control'] == 'no-store'
         overview = response.json()
