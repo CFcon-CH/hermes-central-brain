@@ -110,7 +110,7 @@ class Fixture:
         self.tools.append(tool)
         match tool:
             case 'GET_CURRENT_USER':
-                data = {'type': 'known', 'accountId': 'fixture-account'}
+                data = {'type': 'known', 'accountId': 'fixture-account', 'displayName': 'Fixture Service'}
             case 'GET_SPACES':
                 data = {'results': [self.space]}
             case 'GET_SPACE_BY_ID':
@@ -119,6 +119,8 @@ class Fixture:
             case 'CQL_SEARCH':
                 assert 'space = "' + self.space['key'] + '"' in arguments['cql']
                 rows = [{'content': self.page | {'type': 'page', 'space': self.space}}] if self.mode == 'hits' else []
+                if 'label = "type-observation"' in arguments['cql']:
+                    rows = []
                 data = {'results': rows, 'size': len(rows), 'totalSize': len(rows), 'start': 0}
             case 'GET_PAGE_BY_ID':
                 data = {'42': self.node, '43': self.page}[arguments['id']]
@@ -133,7 +135,7 @@ class Fixture:
                            'data': data | {'_links': {'base': self.site}}}})
 
 
-def desktop(home, fixture):
+def desktop(home, fixture, *, service_setup=False):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from hermes_cli.web_server_dashboard import _mount_one_plugin_api, _plugin_api_mount_lock
@@ -155,9 +157,22 @@ def desktop(home, fixture):
     prefix = '/api/plugins/central-brain/setup'
     with TestClient(app) as client:
         assert client.get(prefix + '/status').status_code == 401
+        assert client.get(prefix + '/overview').status_code == 401
         selection = {'transport': 'connector', 'alias': ALIAS}
         legacy = {'transport': 'connector'}
         client.headers['X-Fixture-Owner'] = 'allowed'
+        response = client.get(prefix + '/overview')
+        assert response.status_code == 200 and response.headers['cache-control'] == 'no-store'
+        overview = response.json()
+        if service_setup:
+            assert overview['connection'] == 'connected', overview.get('reason')
+            assert overview['account'] == {'name': 'Fixture Service', 'type': 'Service account'}
+            assert overview['site'] == fixture.site and overview['space']['key'] == fixture.space['key']
+            assert overview['features'] == {'recall': True, 'auto_write': True}
+            assert overview['auto_write_block_reason'] is None
+            assert overview['managed_pages'] == {'total': 1} and overview['observations'] == {'total': 0}
+            return
+        assert overview == {'configured': False}
         status = client.get(prefix + '/status')
         assert status.status_code == 200 and status.headers['cache-control'] == 'no-store'
         assert status.json()['connection'] == 'service_selection'
@@ -369,6 +384,7 @@ def child(index):
             desktop(home, fixture)
             legacy.reset_mock()
             setup_cli(fixture, home / 'plugins' / 'central-brain', credential, omit_scope=omit_scope)
+            desktop(home, fixture, service_setup=True)
             native_hooks(fixture)
             assert grants
             legacy.assert_not_called()
@@ -376,7 +392,7 @@ def child(index):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
-    print('Disposable profile: legacy Desktop setup, OAuth grant and setup, native recall, writer and mirror passed')
+    print('Disposable profile: legacy Desktop setup, OAuth setup, authenticated overview, native recall, writer and mirror passed')
 
 
 def provision_fixture(directory):

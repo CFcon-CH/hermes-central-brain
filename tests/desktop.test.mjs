@@ -11,7 +11,7 @@ registerHooks({ resolve(specifier, context, next) {
   if (specifier in mocks) return { url: 'data:text/javascript,' + encodeURIComponent(mocks[specifier]), shortCircuit: true };
   return next(specifier, context);
 } });
-const { default: plugin, Settings, steps, change, emptyDraft } = await import('../desktop/plugin.js');
+const { default: plugin, Settings, Wizard, steps, change, emptyDraft } = await import('../desktop/plugin.js');
 
 test('registers a scoped native Settings page with no eager network calls', () => {
   const pages = [];
@@ -38,12 +38,125 @@ test('switches and destination clear only incompatible inputs', () => {
 });
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+const overview = { configured: true, connection: 'connected', account: { name: 'Fixture Service', type: 'Service account' },
+  site: 'https://brain.example', space: { name: 'Fixture', key: 'OBS', url: 'https://brain.example/wiki/spaces/OBS' },
+  features: { recall: true, auto_write: false }, ranker: { provider: 'fixture', model: 'ranking' }, writer: null,
+  managed_pages: { total: 0 }, observations: { total: 19 } };
+
+test('configured profile opens on the overview and launches setup only on request', async () => {
+  const ui = fixture({ overview: () => overview }, Settings);
+  ui.draw();
+  ui.text('Checking connection…');
+  await flush();
+  assert.deepEqual(ui.overviewCalls.map(({ path, options }) => [path, options.body]), [['/setup/overview', undefined]]);
+  assert.deepEqual(ui.calls, []);
+  for (const text of ['Connected', 'Fixture Service (Service account)', 'Fixture (OBS)', 'On', 'Off',
+    'fixture / ranking', 'None', 0, 19]) ui.text(text);
+  assert.equal(ui.row('Auto-Write (saved setting)'), 'Off');
+  await ui.click('Change setup');
+  ui.draw();
+  await flush();
+  ui.text('Step 1 of 6 · Connection');
+  assert.deepEqual(ui.calls.map(({ route }) => route), ['status']);
+});
+
+test('activating Site and Space links uses the Hermes SDK without opening a renderer window', async () => {
+  const opened = [];
+  const ui = fixture({ overview: () => overview }, Settings, {
+    openExternal: async (url) => { opened.push(url); return true; },
+  });
+  ui.draw();
+  await flush();
+  assert.deepEqual(opened, []);
+  for (const [label, url] of [[overview.site, overview.site], ['Fixture (OBS)', overview.space.url]]) {
+    const link = ui.find((el) => el.type === 'a' && el.props.children === label);
+    assert.equal(link.href, url);
+    let prevented = false;
+    await link.onClick({ preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, true);
+  }
+  assert.deepEqual(opened, [overview.site, overview.space.url]);
+});
+
+test('unconfigured profile opens the wizard without user action', async () => {
+  const ui = fixture({}, Settings);
+  ui.draw();
+  await flush();
+  ui.draw();
+  await flush();
+  ui.text('Step 1 of 6 · Connection');
+  assert.deepEqual(ui.calls.map(({ route }) => route), ['status']);
+});
+
+test('overview keeps known settings visible when connection and counts cannot be verified', async () => {
+  const ui = fixture({ overview: () => ({ ...overview, connection: 'error', reason: 'connection_binding_mismatch',
+    account: { ...overview.account, name: '' }, space: { ...overview.space, name: '' },
+    features: { recall: false, auto_write: true }, writer: { provider: 'fixture', model: 'writing' },
+    managed_pages: { reason: 'confluence_timeout' } }) }, Settings);
+  ui.draw();
+  await flush();
+  for (const text of ['Connection status unavailable', 'Reason: connection_binding_mismatch', 'Service account',
+    'OBS', 'On', 'Off', 'fixture / writing', 'Unavailable (confluence_timeout)', 19]) ui.text(text);
+  assert.equal(ui.button('Change setup').disabled, false);
+});
+
+test('overview distinguishes saved Auto-Write from writing blocked by setup', async () => {
+  const reason = 'service_account_check_required';
+  const ui = fixture({ overview: () => ({ ...overview, connection: 'error', reason,
+    features: { recall: false, auto_write: true }, auto_write_block_reason: reason }) }, Settings);
+  ui.draw();
+  await flush();
+  assert.equal(ui.row('Auto-Write (saved setting)'), 'On');
+  ui.find((el) => el.props.role === 'alert' && el.props.children === `Automatic writing is blocked (${reason}).`);
+});
+
+test('overview reports only a safe HTTP status or error class and can retry', async () => {
+  const cases = [
+    [Object.assign(new Error('private'), { statusCode: 401 }), 'HTTP 401'],
+    [new Error('404: private'), 'HTTP 404'],
+    [{ status: 503, message: 'private' }, 'HTTP 503'],
+    [{ statusCode: 399 }, 'Unknown error'],
+    [Object.assign(new Error('private'), { statusCode: 600 }), 'Error'],
+    [new TypeError('private'), 'TypeError'],
+    [null, 'Unknown error'],
+  ];
+  const ui = fixture({ overview: () => {
+    if (!cases.length) return overview;
+    throw cases[0][0];
+  } }, Settings);
+  ui.draw();
+  await flush();
+  for (const [, reason] of [...cases]) {
+    ui.text(`Reason: ${reason}`);
+    if (reason === 'HTTP 404') ui.text('Check that Central Brain is installed, enabled, and up to date for the selected Hermes profile.');
+    assert.ok(!ui.draw().some(({ props }) => String(props.children).includes('private')));
+    cases.shift();
+    await ui.click('Refresh');
+    assert.equal(ui.button('Refresh').disabled, true);
+    await flush();
+  }
+  ui.text('Connected');
+});
+
+test('unmounted overview ignores both late success and late failure', async () => {
+  for (const settle of [(resolve) => resolve(overview), (_, reject) => reject(new Error('late'))]) {
+    let finish;
+    const ui = fixture({ overview: () => new Promise((resolve, reject) => {
+      finish = () => settle(resolve, reject);
+    }) }, Settings);
+    ui.draw();
+    ui.unmount();
+    finish();
+    await flush();
+    ui.text('Checking connection…');
+  }
+});
 const space = { id: '1', name: 'Fixture', key: 'OBS' };
 const status = { connection: 'connected', draft: 'draft-1', revision: 'initial',
   nodes: ['Atlassian', 'Development/General', 'Development/DC Apps', 'Operations'] };
 
-function fixture(overrides = {}) {
-  const calls = [], slots = [], effects = [];
+function fixture(overrides = {}, Page = Wizard, os) {
+  const calls = [], overviewCalls = [], slots = [], effects = [];
   let index = 0;
   globalThis.hooks = {
     effect(callback, deps) {
@@ -73,6 +186,7 @@ function fixture(overrides = {}) {
     }
   }
   const responses = {
+    overview: () => ({ configured: false }),
     status: () => status, spaces: () => ({ ok: true, spaces: [space] }), validate: () => ({ ok: true }),
     check: ({ values }) => ({ ok: true, verification: 'verified', stages: { connection: 'passed' }, summary: {
       target: { space_id: '1', nodes: values.nodes }, features: values,
@@ -80,14 +194,14 @@ function fixture(overrides = {}) {
     } }),
     apply: () => ({ result: 'saved' }), result: () => ({ result: 'saved' }), discard: () => ({ ok: true }), ...overrides,
   };
-  const ctx = { rest: async (path, options) => {
+  const ctx = { os, rest: async (path, options) => {
     const route = path.split('/').at(-1).split('?')[0];
-    calls.push({ route, options, path });
+    (route === 'overview' ? overviewCalls : calls).push({ route, options, path });
     return responses[route](options.body);
   } };
   function draw() {
     index = 0;
-    const tree = [...elements(Settings({ ctx }))];
+    const tree = [...elements(Page({ ctx }))];
     effects.splice(0).forEach((fn) => fn());
     return tree;
   }
@@ -103,8 +217,11 @@ function fixture(overrides = {}) {
     await element.onClick();
   };
   const text = (value) => find((el) => el.props.children === value);
+  const row = (label) => find((el) => el.type === 'div' &&
+    Array.isArray(el.props.children) && el.props.children[0]?.type === 'dt' &&
+    el.props.children[0].props.children === label).children[1].props.children;
   const input = (id, value) => find((el) => el.type === 'input' && el.props.id === id).onChange({ target: { value } });
-  return { draw, button, click, input, find, text, calls, unmount: () => slots.forEach((slot) => slot?.cleanup?.()) };
+  return { draw, button, click, input, find, text, row, calls, overviewCalls, unmount: () => slots.forEach((slot) => slot?.cleanup?.()) };
 }
 
 async function openSpace(ui) {
@@ -192,13 +309,13 @@ test('Cancel confirms discard without saving', async () => {
 test('connection recovery and space retry do not select an arbitrary space', async () => {
   let statuses = 0, lists = 0;
   const ui = fixture({ status: () => {
-    if (statuses++ === 0) throw new Error('Unavailable');
+    if (statuses++ === 0) throw new Error('Error invoking remote method \'hermes:api\': Error: 404: private gateway detail');
     return status;
   }, spaces: () => lists++ === 0 ? { ok: false, stage: 'space', message: 'Listing failed' } : { ok: true, spaces: [] } });
   ui.draw();
   await flush();
   ui.text('Connection status unavailable');
-  ui.text('Reason: status_request_failed');
+  ui.text('Reason: HTTP 404');
   assert.equal(ui.button('Continue').disabled, true);
   await ui.click('Refresh');
   await ui.click('Continue');

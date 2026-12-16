@@ -24,6 +24,16 @@ function actions(ctx) {
     : { method: 'POST', body: payload, timeoutMs: 60000 });
 }
 
+function requestReason(error) {
+  const status = error?.statusCode ?? error?.status;
+  if (Number.isInteger(status) && status >= 400 && status <= 599) return `HTTP ${status}`;
+  // Electron's invoke() can discard custom properties but preserves this message prefix.
+  const code = /^(?:Error invoking remote method 'hermes:api': )?(?:Error: )?([45][0-9]{2}):/.exec(error?.message);
+  if (code) return `HTTP ${code[1]}`;
+  if (['AbortError', 'TimeoutError', 'TypeError'].includes(error?.name)) return error.name;
+  return error instanceof Error ? 'Error' : 'Unknown error';
+}
+
 function button(text, onClick, disabled = false) {
   return jsx(Button, { type: 'button', disabled, onClick, children: text });
 }
@@ -108,7 +118,7 @@ function WriteScopeNotice({ stages }) {
   return stages[code] === 'notice' ? jsx('p', { role: 'status', children: code }) : null;
 }
 
-export function Settings({ ctx }) {
+export function Wizard({ ctx }) {
   const api = actions(ctx);
   const live = useRef(true);
   const inFlight = useRef(false);
@@ -167,9 +177,9 @@ export function Settings({ ctx }) {
           setIdentity(''); setSite(status.site_input);
         }
         setConnection(status.connection);
-      } catch {
+      } catch (error) {
         if (live.current) {
-          active.current = { reason: 'status_request_failed' };
+          active.current = { reason: requestReason(error) };
           setConnection('unavailable');
         }
       }
@@ -322,6 +332,65 @@ export function Settings({ ctx }) {
       jsx('p', { children: 'Terminal alternative: hermes memory setup central-brain' }),
     ] }),
   ] });
+}
+
+function overviewRows(data, ctx) {
+  const link = (url, label) => jsx('a', { href: url, target: '_blank', rel: 'noreferrer',
+    onClick: (event) => {
+      event.preventDefault();
+      return ctx.os.openExternal(url);
+    },
+    className: 'underline break-all', children: label });
+  const model = (target) => target ? `${target.provider} / ${target.model}` : 'None';
+  const count = (value) => value.total ?? `Unavailable (${value.reason})`;
+  return [
+    ['Account', data.account.name ? `${data.account.name} (${data.account.type})` : data.account.type],
+    ['Site URL', link(data.site, data.site)],
+    ['Space', link(data.space.url, data.space.name ? `${data.space.name} (${data.space.key})` : data.space.key)],
+    ['Auto-Recall', data.features.recall ? 'On' : 'Off'],
+    ['Auto-Write (saved setting)', data.features.auto_write ? 'On' : 'Off'],
+    ['Ranker model', model(data.ranker)], ['Writer model', model(data.writer)],
+    ['Central Brain pages', count(data.managed_pages)], ['Observations', count(data.observations)],
+  ];
+}
+
+export function Settings({ ctx }) {
+  const [data, setData] = useState(null);
+  const [attempt, setAttempt] = useState(0);
+  const [editing, setEditing] = useState(false);
+  useEffect(() => {
+    let current = true;
+    async function load() {
+      try {
+        const summary = await ctx.rest('/setup/overview', { timeoutMs: 12000 });
+        if (current) setData(summary);
+      } catch (error) {
+        if (current) setData({ reason: requestReason(error) });
+      }
+    }
+    void load();
+    return () => { current = false; };
+  }, [ctx, attempt]);
+
+  if (editing || data?.configured === false) return jsx(Wizard, { ctx });
+  const refresh = () => { setData(null); setAttempt(attempt + 1); };
+  const status = data === null ? 'Checking connection…'
+    : data.connection === 'connected' ? 'Connected' : 'Connection status unavailable';
+  return jsx('section', { className: 'h-full overflow-auto', 'aria-busy': data === null, children:
+    jsxs('div', { className: 'mx-auto grid max-w-3xl gap-5 p-4 sm:p-8', children: [
+      jsx('h2', { children: 'Central Brain overview' }),
+      jsx('p', { role: 'status', children: status }),
+      data?.reason && jsx('p', { children: `Reason: ${data.reason}` }),
+      data?.reason === 'HTTP 404' && jsx('p', { children: 'Check that Central Brain is installed, enabled, and up to date for the selected Hermes profile.' }),
+      data?.auto_write_block_reason && jsx('p', { role: 'alert', children: `Automatic writing is blocked (${data.auto_write_block_reason}).` }),
+      data?.configured && jsx('dl', { className: 'grid gap-2', children: overviewRows(data, ctx).map(([title, value]) =>
+        jsxs('div', { children: [jsx('dt', { children: title }), jsx('dd', { children: value, className: 'break-words' })] }, title)) }),
+      jsxs('footer', { className: 'flex flex-wrap gap-2', children: [
+        data?.configured && button('Change setup', () => setEditing(true)),
+        button('Refresh', refresh, data === null),
+      ] }),
+    ] }),
+  });
 }
 
 function ScopedSettings({ ctx }) {
