@@ -22,6 +22,11 @@ test('registers a scoped native Settings page with no eager network calls', () =
   assert.equal(scoped.type(scoped.props).key, 'backend:profile');
 });
 
+test('is on by default after install and describes itself in the plugin list', () => {
+  assert.equal(plugin.defaultEnabled, undefined);
+  assert.equal(plugin.description, 'Overview and setup for the shared Confluence memory.');
+});
+
 test('preselects the provisioned saved identity and loads saved space without Continue', async () => {
   const ui = fixture({ status: (selection) => selection ? {
     connection: 'connected', draft: 'named', account_name: 'Fixture account', defaults: { space_id: '1', space_key: 'OBS' },

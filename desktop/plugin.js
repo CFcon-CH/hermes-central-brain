@@ -544,7 +544,8 @@ function ScopedSettings({ ctx }) {
 }
 
 export default {
-  id: 'central-brain', name: 'Central Brain', defaultEnabled: false,
+  id: 'central-brain', name: 'Central Brain',
+  description: 'Overview and setup for the shared Confluence memory.',
   register(ctx) {
     return ctx.registerSettingsPage({ id: 'setup', title: 'Central Brain', icon: 'database',
       render: () => jsx(ScopedSettings, { ctx }) });
