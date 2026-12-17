@@ -197,16 +197,19 @@ test('overview displays three activity lists, links via the OS, and distinguishe
   }
 });
 
-for (const [scenario, error, tooltip, message] of [
-  ['an unregistered activity RPC', Object.assign(new Error('unknown method: plugin.central-brain.activity'), {
-    name: 'JsonRpcGatewayError', code: -32601,
-  }), 'No agent turn since the gateway started', 'No agent turn since the gateway started'],
-  ['a gateway transport failure', new Error('Gateway disconnected'), 'Unavailable', 'Gateway activity is unavailable'],
-  ['another RPC error', Object.assign(new Error('unknown method: plugin.central-brain.activity'), {
-    name: 'JsonRpcGatewayError', code: 4001,
-  }), 'Unavailable', 'Gateway activity is unavailable'],
+for (const [scenario, error, notStarted] of [
+  ['the method-not-found code alone', { code: -32601 }, true],
+  ['a message-only Electron rejection', new Error("Error invoking remote method 'hermes:rpc': Error: Method not found"), true],
+  ['the code in the message alone', new Error('RPC error -32601'), true],
+  ['an unknown-method message alone', new Error('Unknown method: plugin.central-brain.activity'), true],
+  ['a gateway transport failure', new Error('Gateway disconnected'), false],
+  ['another RPC error', Object.assign(new Error('Activity authorization failed'), { code: 4001 }), false],
+  ['a rejection without an error value', undefined, false],
 ]) {
   test(`${scenario} shows the correct history state without changing the inventory`, async () => {
+    const notStartedMessage = 'No agent turn since the gateway started';
+    const tooltip = notStarted ? notStartedMessage : 'Unavailable';
+    const message = notStarted ? notStartedMessage : 'Gateway activity is unavailable';
     globalThis.gatewayRequest = async () => { throw error; };
     let widget, settings;
     const ui = fixture({ overview: () => overview,

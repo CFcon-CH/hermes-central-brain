@@ -515,6 +515,12 @@ async function loadBanner(ctx) {
   return '';
 }
 
+function isMethodNotFound(error) {
+  // Electron's invoke() can discard the JSON-RPC code but preserve the message.
+  return error?.code === -32601
+    || (typeof error?.message === 'string' && /method not found|-32601|unknown method/i.test(error.message));
+}
+
 async function loadActivity(ctx) {
   const data = await ctx.rest('/setup/activity', { timeoutMs: 12000 });
   if (data.history_binding && data.history.status !== 'available' && !document.hidden) {
@@ -522,8 +528,7 @@ async function loadActivity(ctx) {
       const history = await host.request('plugin.central-brain.activity', { binding: data.history_binding }, 10_000);
       return { ...data, history };
     } catch (error) {
-      // host.request preserves the numeric JSON-RPC error code from the gateway.
-      if (error?.code === -32601) return { ...data, history: { status: 'not_started' } };
+      if (isMethodNotFound(error)) return { ...data, history: { status: 'not_started' } };
     }
   }
   return data;
