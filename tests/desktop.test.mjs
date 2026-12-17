@@ -197,6 +197,41 @@ test('overview displays three activity lists, links via the OS, and distinguishe
   }
 });
 
+for (const [scenario, error, tooltip, message] of [
+  ['an unregistered activity RPC', Object.assign(new Error('unknown method: plugin.central-brain.activity'), {
+    name: 'JsonRpcGatewayError', code: -32601,
+  }), 'No agent turn since the gateway started', 'No agent turn since the gateway started'],
+  ['a gateway transport failure', new Error('Gateway disconnected'), 'Unavailable', 'Gateway activity is unavailable'],
+  ['another RPC error', Object.assign(new Error('unknown method: plugin.central-brain.activity'), {
+    name: 'JsonRpcGatewayError', code: 4001,
+  }), 'Unavailable', 'Gateway activity is unavailable'],
+]) {
+  test(`${scenario} shows the correct history state without changing the inventory`, async () => {
+    globalThis.gatewayRequest = async () => { throw error; };
+    let widget, settings;
+    const ui = fixture({ overview: () => overview,
+      activity: () => ({ ...activityData, history: { status: 'unavailable' } }),
+    }, ({ ctx }) => {
+      if (!widget) plugin.register({ ...ctx, register: (item) => { widget = item; },
+        registerSettingsPage: (page) => { settings = page; } });
+      return [widget.render(), settings.render()];
+    });
+    ui.draw();
+    await flush();
+    ui.draw();
+    await flush();
+    const brain = brainButton(ui);
+    assert.equal(brain.children[1], 'Brain 1 · 19');
+    for (const kind of ['recall', 'write']) assert.ok(brain.title.split('\n').includes(`Last ${kind}: ${tooltip}`));
+    for (const section of ['Recent recalls', 'Recent writes']) {
+      const { children } = ui.find(({ type, props }) => type === 'div' && props.children?.[0]?.props?.children === section);
+      assert.equal(children[1].type, 'p');
+      assert.equal(children[1].props.children, message);
+    }
+    ui.text('Offline observation');
+  });
+}
+
 test('the chip and Settings share a sixty-second poll and refresh when visible again', async (t) => {
   const timers = new Map();
   let next = 0;
