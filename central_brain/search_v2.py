@@ -45,6 +45,11 @@ def current_evidence(page, labels, content):
     return True, next(iter(evidence)) if len(evidence) == 1 else None
 
 
+def _validate_expanded_label_links(data) -> None:
+    """Validate the links object without following a spurious Cloud next link."""
+    obj(data.get('_links', {}))
+
+
 def expanded_labels(page):
     data = obj(page.get('metadata', {})).get('labels')
     if data is None:
@@ -55,8 +60,7 @@ def expanded_labels(page):
             or (limit is not None and (type(limit) is not int or len(rows) >= limit))
             or data.get('totalSize', len(rows)) != len(rows)):
         return None  # Never treat a partial expansion as the full state history.
-    # Cloud sends a next link even for a short, complete label expansion.
-    obj(data.get('_links', {}))  # Validate the links object without following it.
+    _validate_expanded_label_links(data)
     return label_pairs(rows)
 
 
