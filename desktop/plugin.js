@@ -24,6 +24,7 @@ const activityInterval = 60_000;
 const historyUnavailable = 'Gateway activity is unavailable';
 const missingPluginLabel = 'Plugin not available for this agent';
 const historyEmpty = 'No activity since the gateway started';
+const historyNotStarted = 'No agent turn since the gateway started';
 const blankModel = () => ({ provider: '', model: '' });
 export const emptyDraft = () => ({ space_id: '', space_key: '', recall: false, auto_write: false,
   ranker: blankModel(), writer: blankModel(), nodes: {} });
@@ -520,7 +521,10 @@ async function loadActivity(ctx) {
     try {
       const history = await host.request('plugin.central-brain.activity', { binding: data.history_binding }, 10_000);
       return { ...data, history };
-    } catch { /* Keep unavailable history separate from the verified inventory. */ }
+    } catch (error) {
+      // host.request preserves the numeric JSON-RPC error code from the gateway.
+      if (error?.code === -32601) return { ...data, history: { status: 'not_started' } };
+    }
   }
   return data;
 }
@@ -608,9 +612,11 @@ function BrainChip({ ctx, scope }) {
   const data = useActivity(ctx, scope);
   const missing = data?.connection === 'missing';
   const connected = data?.connection === 'connected';
-  const available = data?.history?.status === 'available';
+  const historyStatus = data?.history?.status;
+  const available = historyStatus === 'available';
   const recall = available && data.history.recalls[0];
   const write = available && data.history.writes[0];
+  const empty = historyStatus === 'not_started' ? historyNotStarted : available ? 'None' : 'Unavailable';
   const written = displayCount(data?.managed_pages?.total);
   const observations = data?.observations;
   const observationCount = displayCount(observations?.total);
@@ -620,8 +626,8 @@ function BrainChip({ ctx, scope }) {
   const counts = [`Pages written: ${written ?? 'Unknown'}`, `Observation pages: ${observationCount ?? 'Unknown'}`];
   const title = missing ? 'Central Brain is not enabled for this agent profile'
     : [`Connection: ${connection}`, ...counts, `Newest observation: ${newest}`,
-    `Last recall: ${recall ? `${localActivityTime(recall.time)} · ${recallSummary(recall)}` : available ? 'None' : 'Unavailable'}`,
-    `Last write: ${write ? `${localActivityTime(write.time)} · ${writeSummary(write)}` : available ? 'None' : 'Unavailable'}`].join('\n');
+    `Last recall: ${recall ? `${localActivityTime(recall.time)} · ${recallSummary(recall)}` : empty}`,
+    `Last write: ${write ? `${localActivityTime(write.time)} · ${writeSummary(write)}` : empty}`].join('\n');
   const dotColor = missing ? 'var(--ui-text-quaternary)'
     : !connected ? 'var(--ui-red)' : countsAvailable ? 'var(--ui-success)' : 'var(--ui-status-warning, #d97706)';
   return jsxs('button', { type: 'button', 'aria-label': missing ? title : ['Brain', connection, ...counts].join(', '), title,
@@ -644,9 +650,9 @@ function activityList(title, rows, empty, render) {
 
 function recentActivity(data, ctx) {
   const history = data?.history;
-  const available = history?.status === 'available';
+  const historyStatus = history?.status;
   const observations = data?.observations;
-  const empty = available ? historyEmpty : historyUnavailable;
+  const empty = historyStatus === 'not_started' ? historyNotStarted : historyStatus === 'available' ? historyEmpty : historyUnavailable;
   const pageEmpty = observations?.total === 0 ? 'No observation pages' : 'Observation pages are unavailable';
   return jsxs('section', { className: card, children: [
     jsx('h3', { className: sectionTitle, children: 'Recent activity' }),
