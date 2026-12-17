@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from io import StringIO
 from threading import Event, Thread
+from time import monotonic
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
@@ -395,7 +396,7 @@ async def authority_history(fixture, binding):
     assert not any(value in json.dumps(history) for value in (QUERY, BRIEF, SESSION))
 
 
-def child(index, *, dashboard_binding=None):
+def child(index, *, dashboard_only=False):
     from hermes_constants import get_hermes_home
 
     home = Path(os.environ['HERMES_HOME']).resolve()
@@ -403,9 +404,10 @@ def child(index, *, dashboard_binding=None):
     assert home.parent.parent == PACKAGE and (home / 'plugins' / 'central-brain').is_dir()
     assert get_hermes_home().resolve() == home, 'Hermes resolved a different profile home'
     fixture = Fixture(index)
+    binding_file = home / 'fixture-history-binding'
 
     from hermes_cli.config import load_config, save_config
-    if dashboard_binding is None:
+    if not dashboard_only:
         config = load_config()
         credential = Path(os.environ.pop('FIXTURE_CREDENTIAL_FILE'))
         config.setdefault('memory', {})['service_accounts'] = {
@@ -417,9 +419,9 @@ def child(index, *, dashboard_binding=None):
     try:
         with (patch('socket.socket.connect', new=loopback_connect),
               patch.object(OpenerDirector, 'open', opener)):
-            if dashboard_binding is not None:
+            if dashboard_only:
                 dashboard_activity = desktop(home, fixture, service_setup=True)
-                assert dashboard_activity['history_binding'] == dashboard_binding
+                assert dashboard_activity['history_binding'] == binding_file.read_text(encoding='utf-8')
                 assert dashboard_activity['history'] == {'status': 'unavailable'}
                 assert dashboard_activity['observations'] == {'total': 0, 'newest': None, 'pages': []}
                 print('Separate dashboard process: inventory available, gateway history unavailable via REST')
@@ -430,10 +432,9 @@ def child(index, *, dashboard_binding=None):
             native_hooks(fixture, activity['history_binding'])
             fixture.mode = 'hits'
             desktop(home, fixture, service_setup=True, history_status='available')
-            if index == 1:
-                subprocess.run([sys.executable, str(Path(__file__).resolve()), str(index), activity['history_binding']],
-                               check=True, timeout=25)
             assert grants
+            if index == 1:
+                binding_file.write_text(activity['history_binding'], encoding='utf-8')
     finally:
         server.shutdown()
         server.server_close()
@@ -455,6 +456,17 @@ def provision_fixture(directory):
     return file
 
 
+def run_child(index, env, cwd, *, dashboard_only=False):
+    args = [sys.executable, str(Path(__file__).resolve()), str(index)]
+    label, budget = f'Profile {index}', 60
+    if dashboard_only:
+        args.append('--dashboard-only')
+        label, budget = 'Separate dashboard', 25
+    started = monotonic()
+    subprocess.run(args, check=True, env=env, cwd=cwd, timeout=budget)
+    print(f'{label} finished in {monotonic() - started:.2f}s (budget: {budget}s)', flush=True)
+
+
 def main():
     with (TemporaryDirectory(prefix='.hermes-smoke-', dir=PACKAGE) as temp,
           TemporaryDirectory(prefix='central-brain-fixture-', dir=os.environ.get('RUNNER_TEMP')) as provisioning,
@@ -470,11 +482,17 @@ def main():
                        APPDATA=str(home), LOCALAPPDATA=str(home), PYTHONDONTWRITEBYTECODE='1', PYTHONUTF8='1',
                        TEMP=temp, TMP=temp,
                        FIXTURE_CREDENTIAL_FILE=str(provision_fixture(Path(provisioning))))
-            futures.append(pool.submit(subprocess.run, [sys.executable, str(Path(__file__).resolve()), str(index)],
-                                       check=True, env=env, cwd=temp, timeout=60))
+            futures.append(pool.submit(run_child, index, env, temp))
+            if index == 1:
+                dashboard_env = {key: value for key, value in env.items() if key != 'FIXTURE_CREDENTIAL_FILE'}
         for future in futures:
             future.result()
+        # Reuse profile 1's saved setup, not its process or its time budget.
+        run_child(1, dashboard_env, temp, dashboard_only=True)
 
 
 if __name__ == '__main__':
-    child(int(sys.argv[1]), dashboard_binding=sys.argv[2] if len(sys.argv) == 3 else None) if len(sys.argv) > 1 else main()
+    if len(sys.argv) > 1:
+        child(int(sys.argv[1]), dashboard_only=sys.argv[2:] == ['--dashboard-only'])
+    else:
+        main()

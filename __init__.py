@@ -36,14 +36,6 @@ MIRROR_QUEUE_LIMIT = 16
 logger = logging.getLogger(__name__)
 
 
-def _log_writer_failure(source, error):
-    code = str(error) if isinstance(error, (ObservationError, SearchFailure)) else type(error).__name__
-    if code == 'privacy_skip':
-        _log_privacy_skip(source)
-    else:
-        logger.warning('Central Brain %s: writer_unavailable: %s', source, code)
-
-
 def _log_privacy_skip(source):
     logger.info('Central Brain %s: privacy_skip', source)
 
@@ -130,7 +122,11 @@ class CentralBrain(MemoryProvider):
         try:
             receipt = _observe(config, *args, self._writer_complete, self._ranker_complete, alive=self._active, **kwargs)
         except Exception as error:
-            _log_writer_failure('memory mirror' if source == 'mirror' else source, error)
+            if isinstance(error, ObservationError) and str(error) == 'privacy_skip':
+                self._private_write(source)
+                return
+            code = str(error) if isinstance(error, (ObservationError, SearchFailure)) else type(error).__name__
+            logger.warning('Central Brain %s: writer_unavailable: %s', 'memory mirror' if source == 'mirror' else source, code)
             reason = {ObservationError: 'observation_rejected', SearchFailure: 'related_search_unavailable',
                       ConnectionNeedsAttention: 'connection_needs_attention'}.get(type(error), 'writer_unavailable')
             record('failed', reason)
