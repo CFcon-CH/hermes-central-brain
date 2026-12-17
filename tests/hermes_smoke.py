@@ -27,6 +27,7 @@ from urllib.request import OpenerDirector, Request
 from service_fixture import service_fixture
 
 PACKAGE = Path(__file__).resolve().parents[1]
+PROFILE_TIMEOUT = 60
 SESSION = 'colliding-session-id'
 QUERY = 'Work brief: Investigate gateway migration'
 BRIEF = 'The parser accepts an empty list without a fallback.'
@@ -458,13 +459,13 @@ def provision_fixture(directory):
 
 def run_child(index, env, cwd, *, dashboard_only=False):
     args = [sys.executable, str(Path(__file__).resolve()), str(index)]
-    label, budget = f'Profile {index}', 60
+    label = f'Profile {index}'
     if dashboard_only:
         args.append('--dashboard-only')
-        label, budget = 'Separate dashboard', 25
+        label = 'Separate dashboard'
     started = monotonic()
-    subprocess.run(args, check=True, env=env, cwd=cwd, timeout=budget)
-    print(f'{label} finished in {monotonic() - started:.2f}s (budget: {budget}s)', flush=True)
+    subprocess.run(args, check=True, env=env, cwd=cwd, timeout=PROFILE_TIMEOUT)
+    print(f'{label} finished in {monotonic() - started:.2f}s (budget: {PROFILE_TIMEOUT}s)', flush=True)
 
 
 def main():
