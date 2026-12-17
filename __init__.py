@@ -358,7 +358,12 @@ def _activity_rpc(params, *, session_id, **_kwargs):
     except Exception:
         # Hermes includes raised RPC exception text in its wire error.
         return activity.snapshot()
-    return activity.snapshot(key if params.get('binding') == key else None)
+    if params.get('binding') != key:
+        return activity.snapshot()
+    history = activity.snapshot(key)
+    if history['status'] == 'unavailable':
+        return {'status': 'available', 'recalls': [], 'writes': []}
+    return history
 
 
 def register(ctx):
