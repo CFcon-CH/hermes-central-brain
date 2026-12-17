@@ -648,6 +648,13 @@ class SearchV2Tests(unittest.TestCase):
                 expected = {('global', row['name']) for row in rows} if complete else None
                 self.assertEqual(expanded_labels({'metadata': {'labels': labels}}), expected)
 
+    def test_complete_expansion_rejects_non_object_links(self):
+        label = {'prefix': 'global', 'name': 'fixture'}
+        data = {'results': [label], 'start': 0, 'size': 1}
+        self.assertEqual(expanded_labels({'metadata': {'labels': data}}), {('global', 'fixture')})
+        with self.assertRaisesRegex(SetupError, 'Invalid Confluence response object'):
+            expanded_labels({'metadata': {'labels': data | {'_links': None}}})
+
     def test_full_expansion_without_next_or_total_is_not_complete(self):
         label = {'prefix': 'global', 'name': 'cb-state-1-assumed'}
         data = {'results': [label], 'start': 0, 'size': 1, 'limit': 1}

@@ -590,7 +590,7 @@ function localActivityTime(timestamp) {
 }
 
 function connectionLabel(data) {
-  const labels = { connected: 'Connected', unconfigured: 'Setup required', error: 'Unavailable', missing: missingPluginLabel };
+  const labels = { connected: 'Connected', unconfigured: 'Setup required', error: 'Unavailable' };
   return data === null ? 'Checking connection' : labels[data.connection];
 }
 
@@ -606,6 +606,7 @@ function chipCount(value) {
 
 function BrainChip({ ctx, scope }) {
   const data = useActivity(ctx, scope);
+  const missing = data?.connection === 'missing';
   const connected = data?.connection === 'connected';
   const available = data?.history?.status === 'available';
   const recall = available && data.history.recalls[0];
@@ -617,18 +618,19 @@ function BrainChip({ ctx, scope }) {
   const newest = observationCount === 0 ? 'None' : observations?.newest ? localActivityTime(observations.newest) : 'Unknown';
   const connection = connectionLabel(data);
   const counts = [`Pages written: ${written ?? 'Unknown'}`, `Observation pages: ${observationCount ?? 'Unknown'}`];
-  const title = [`Connection: ${connection}`, ...counts, `Newest observation: ${newest}`,
+  const title = missing ? 'Central Brain is not enabled for this agent profile'
+    : [`Connection: ${connection}`, ...counts, `Newest observation: ${newest}`,
     `Last recall: ${recall ? `${localActivityTime(recall.time)} · ${recallSummary(recall)}` : available ? 'None' : 'Unavailable'}`,
     `Last write: ${write ? `${localActivityTime(write.time)} · ${writeSummary(write)}` : available ? 'None' : 'Unavailable'}`].join('\n');
-  const dotColor = data?.connection === 'missing' ? 'var(--ui-text-quaternary)'
-    : !connected ? 'var(--ui-red)' : countsAvailable ? 'var(--ui-success)' : 'var(--ui-status-warning)';
-  return jsxs('button', { type: 'button', 'aria-label': ['Brain', connection, ...counts].join(', '), title,
+  const dotColor = missing ? 'var(--ui-text-quaternary)'
+    : !connected ? 'var(--ui-red)' : countsAvailable ? 'var(--ui-success)' : 'var(--ui-status-warning, #d97706)';
+  return jsxs('button', { type: 'button', 'aria-label': missing ? title : ['Brain', connection, ...counts].join(', '), title,
     'data-connection': connected ? 'connected' : 'unavailable',
     className: 'whitespace-nowrap rounded px-1.5 text-xs font-medium',
     onClick: () => host.navigate(pluginSettingsHref('central-brain', 'setup')), children: [
       jsx('span', { 'aria-hidden': true, style: { display: 'inline-block', width: 8, height: 8, borderRadius: '50%',
         marginInlineEnd: 6, verticalAlign: 'middle', backgroundColor: dotColor } }),
-      `Brain ${chipCount(written)} · ${chipCount(observationCount)}`,
+      missing ? 'Brain' : `Brain ${chipCount(written)} · ${chipCount(observationCount)}`,
     ] });
 }
 

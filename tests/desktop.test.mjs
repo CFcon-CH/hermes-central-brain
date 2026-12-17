@@ -137,11 +137,11 @@ test('the status chip shows connection and activity, opens the setup page, and f
 test('the status chip compacts large counts and warns when a connected count is unknown', async () => {
   globalThis.gatewayRequest = async () => activeHistory;
   for (const [written, observations, label, fullCounts, color] of [
-    [4, 8900, '4 · 8.9k', [4, 8900], '--ui-success'],
-    [0, 1200000, '0 · 1.2M', [0, 1200000], '--ui-success'],
-    [undefined, 19, '? · 19', ['Unknown', 19], '--ui-status-warning'],
-    [1, null, '1 · ?', [1, 'Unknown'], '--ui-status-warning'],
-    [-1, 19, '? · 19', ['Unknown', 19], '--ui-status-warning'],
+    [4, 8900, '4 · 8.9k', [4, 8900], 'var(--ui-success)'],
+    [0, 1200000, '0 · 1.2M', [0, 1200000], 'var(--ui-success)'],
+    [undefined, 19, '? · 19', ['Unknown', 19], 'var(--ui-status-warning, #d97706)'],
+    [1, null, '1 · ?', [1, 'Unknown'], 'var(--ui-status-warning, #d97706)'],
+    [-1, 19, '? · 19', ['Unknown', 19], 'var(--ui-status-warning, #d97706)'],
   ]) {
     let contribution;
     const chip = fixture({ activity: () => ({ ...activityData, managed_pages: { total: written },
@@ -156,7 +156,7 @@ test('the status chip compacts large counts and warns when a connected count is 
     assert.equal(brain.children[1], `Brain ${label}`);
     const details = [`Pages written: ${fullCounts[0]}`, `Observation pages: ${fullCounts[1]}`];
     assert.equal(brain['aria-label'], `Brain, Connected, ${details.join(', ')}`);
-    assertBrainDot(brain, `var(${color})`);
+    assertBrainDot(brain, color);
     for (const detail of details) assert.ok(brain.title.includes(detail));
     chip.unmount();
   }
@@ -257,10 +257,12 @@ test('the chip and Settings share a sixty-second poll and refresh when visible a
   reply.reject({ status: 404 });
   await flush();
   const missing = brainButton(chip);
-  assert.ok(missing.title.includes('Plugin not available for this agent'));
+  assert.equal(missing.title, 'Central Brain is not enabled for this agent profile');
+  assert.equal(missing['aria-label'], missing.title);
   assertBrainDot(missing, 'var(--ui-text-quaternary)');
-  assert.equal(missing.children[1], 'Brain ? · ?');
-  assert.equal(missing['aria-label'], 'Brain, Plugin not available for this agent, Pages written: Unknown, Observation pages: Unknown');
+  assert.deepEqual(missing.children.slice(1), ['Brain']);
+  missing.onClick();
+  assert.equal(globalThis.navigation, '/settings?tab=plugins&plugin=central-brain&ppage=setup');
   const [[retry]] = timers;
   timers.get(retry)(); timers.delete(retry);
   reply.reject(new Error('private fixture detail'));
