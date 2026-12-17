@@ -120,13 +120,15 @@ class MirrorPublicationTests(unittest.TestCase):
         self.cloud.pages['99'] = self.cloud.pages[page_id] | {'id': '99'}
         self.cloud.tags['99'].update({'cb-digest-' + brief_digest(BRIEF), 'cb-state-1-assumed'})
 
-    def deliver(self, action='add', brief=BRIEF, *, prior=None, home=None, writer=None, search=None, line=False):
+    def deliver(self, action='add', brief=BRIEF, *, prior=None, home=None, writer=None, search=None, line=False,
+                on_privacy_skip=None):
         home = home or self.home
         config = self.cloud.config
         scope = Scope.bind(home, config.target)
         journal = Journal(home)
         current = lambda: not journal.suspended(self.generation)
-        event = None if line else admit_memory_write('session', action, brief, PROVENANCE | {'previous_content': prior})
+        event = None if line else admit_memory_write('session', action, brief, PROVENANCE | {'previous_content': prior},
+                                                     on_privacy_skip=on_privacy_skip)
         assert line or event is not None
         evidence = TurnEvidence(scope, journal.instance_id(self.deadline), 'session',
                                 str(uuid4()) if event is None else event.turn_id,
@@ -682,14 +684,46 @@ class MirrorPublicationTests(unittest.TestCase):
         self.assertEqual(published.page_id, page)
         self.assertIn(REVISED, self.cloud.pages[page]['body']['storage']['value'])
 
-    def test_replace_admits_previous_long_identifier_but_requires_its_binding(self):
-        prior = 'The fixture uses memory.central_brain_mirror_opt_in.'
+    def test_bound_replacement_updates_existing_page_and_transfers_binding(self):
+        page = self.deliver().page_id
+        prior = BRIEF
+        self.assertEqual(self.deliver('replace', REVISED, prior=prior).page_id, page)
+        self.assertEqual(self.cloud.pages[page]['version']['number'], 2)
+        self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
+        self.assertEqual([args['id'] for args in self.cloud.mutations('UPDATE_PAGE')], [page])
+        journal = FactJournal(Journal(self.home), Scope.bind(self.home, self.cloud.config.target))
+        self.assertEqual(journal.lookup(brief_digest(prior), self.deadline).state, 'superseded')
+        self.assertEqual(journal.lookup(brief_digest(REVISED), self.deadline).page_id, page)
 
+    def test_unbound_replace_publishes_only_the_new_brief_as_an_add(self):
+        for prior in (FILTERED, 'The fixture uses memory.central_brain_mirror_opt_in.'):
+            with self.subTest(prior=prior):
+                self.cloud = CloudFixture()
+                self.home = self.new_home()
+                writer = model({'findings': [{'quote': REVISED, 'node': 'Operations'}]})
+                receipt = self.deliver('replace', REVISED, prior=prior, writer=writer)
+                payload = json.loads(writer.call_args.kwargs['messages'][1]['content'])
+                self.assertEqual(payload['evidence'], REVISED)
+                self.assertEqual(payload['related_pages'], [])
+                self.assertNotIn(prior, str(payload))
+                self.assertNotIn(prior, str(self.cloud.calls))
+                self.assertEqual(managed_content(self.cloud.pages[receipt.page_id])[1], 'Finding: ' + REVISED)
+                self.assertTrue(self.deliver('replace', REVISED, prior=prior).duplicate)
+                self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
+                self.assertFalse(self.cloud.mutations('UPDATE_PAGE'))
+
+    def test_filtered_replace_without_binding_skips_without_withdrawal(self):
+        skip = Mock()
+        writer = Mock(side_effect=AssertionError('A skipped replacement must not call the writer'))
+        self.assertIsNone(self.deliver('replace', FILTERED, prior=BRIEF, writer=writer, on_privacy_skip=skip))
+        skip.assert_called_once_with()
+        writer.assert_not_called()
+        self.assertEqual([op for op, _ in self.cloud.calls], ['GET_SPACE_BY_ID'])
+
+    def test_remove_without_binding_still_fails_closed(self):
         with self.assertRaisesRegex(ObservationError, '^memory_binding_missing$'):
-            self.deliver('replace', REVISED, prior=prior)
-
-        self.assertFalse(self.cloud.pages)
-        self.assertFalse(self.cloud.mutations('CREATE_PAGE'))
+            self.deliver('remove', '', prior=BRIEF)
+        self.assertEqual([op for op, _ in self.cloud.calls], ['GET_SPACE_BY_ID'])
 
     def test_privacy_rejected_replacement_only_withdraws_the_bound_fact(self):
         self.deliver()
@@ -834,6 +868,13 @@ class MirrorPublicationTests(unittest.TestCase):
                 self.assertEqual(journal.lookup(brief_digest(BRIEF), self.deadline).state, historical)
                 self.assertEqual(journal.lookup(brief_digest(REVISED), self.deadline).state, 'withdrawn')
 
+    def test_unbound_replace_does_not_revive_a_historical_digest(self):
+        self.deliver()
+        self.deliver('remove', '', prior=BRIEF)
+        self.cloud.calls.clear()
+        self.assertIsNone(self.deliver('replace', BRIEF, prior=REVISED))
+        self.assertLessEqual({op for op, _ in self.cloud.calls}, {'GET_SPACE_BY_ID'})
+
     def test_revert_does_not_claim_a_withdrawal_from_a_different_event(self):
         self.deliver()
         self.deliver('replace', REVISED, prior=BRIEF)
@@ -903,9 +944,7 @@ class MirrorPublicationTests(unittest.TestCase):
         self.assertEqual(len(self.cloud.mutations('UPDATE_PAGE')), 1)
         self.assertEqual(len(self.cloud.mutations('CREATE_PAGE')), 1)
 
-    def test_replace_rejects_unknown_or_stale_previous_binding(self):
-        with self.assertRaisesRegex(ObservationError, 'memory_binding_missing'):
-            self.deliver('replace', REVISED, prior=BRIEF)
+    def test_replace_rejects_a_stale_previous_binding(self):
         self.deliver()
         self.cloud.pages['100']['version']['number'] += 1
         with self.assertRaisesRegex(ObservationError, 'memory_binding_mismatch'):
@@ -1235,12 +1274,21 @@ class FactJournalTests(unittest.TestCase):
 
 
 class MemoryAdmissionTests(unittest.TestCase):
-    def test_replace_rejects_credential_shaped_previous_entry(self):
+    def test_private_previous_entry_has_no_effect_on_add_identity(self):
         skip = Mock()
         prior = 'The fixture value is ghp_' + 'Ab3' * 12 + '.'
-        event = admit_memory_write('session', 'replace', REVISED, PROVENANCE | {'previous_content': prior},
-                                   on_privacy_skip=skip)
-        self.assertIsNone(event)
+        with patch('central_brain.memory_mirror.brief_digest', wraps=brief_digest) as digest:
+            event = admit_memory_write('session', 'replace', REVISED, PROVENANCE | {'previous_content': prior},
+                                       on_privacy_skip=skip)
+        self.assertEqual(event, admit_memory_write('session', 'add', REVISED, PROVENANCE))
+        digest.assert_called_once_with(REVISED)
+        skip.assert_not_called()
+
+    def test_private_previous_and_unsafe_replacement_skip_at_admission(self):
+        skip = Mock()
+        self.assertIsNone(admit_memory_write('session', 'replace', FILTERED,
+                                            PROVENANCE | {'previous_content': FILTERED + ' Fixture only.'},
+                                            on_privacy_skip=skip))
         skip.assert_called_once_with()
 
     def test_invalid_or_unqualified_entries_never_become_events(self):

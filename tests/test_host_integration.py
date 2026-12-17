@@ -772,7 +772,7 @@ class HostTests(unittest.TestCase):
         with self.assertLogs(plugin.logger, 'INFO') as logs:
             brain.on_memory_write('add', 'memory', brief, metadata=FOREGROUND_MEMORY)
             prior = 'The fixture value is sk-' + 'Ab3' * 12 + '.'
-            brain.on_memory_write('replace', 'memory', BRIEF,
+            brain.on_memory_write('replace', 'memory', brief,
                                   metadata=FOREGROUND_MEMORY | {'previous_content': prior})
             brain.sync_turn('Work brief: investigate parser migration', 'Central Brain observation: ' + brief,
                             session_id='session')
