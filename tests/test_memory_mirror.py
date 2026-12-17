@@ -1291,6 +1291,12 @@ class MemoryAdmissionTests(unittest.TestCase):
                                             on_privacy_skip=skip))
         skip.assert_called_once_with()
 
+    def test_replace_without_a_valid_previous_payload_is_not_admitted(self):
+        for prior in ({}, {'previous_content': None}, {'previous_content': ''},
+                      {'previous_content': ' \t'}, {'previous_content': [BRIEF]}):
+            with self.subTest(prior=prior):
+                self.assertIsNone(admit_memory_write('session', 'replace', REVISED, PROVENANCE | prior))
+
     def test_invalid_or_unqualified_entries_never_become_events(self):
         for action, brief, metadata in (
             ('list', BRIEF, PROVENANCE), ('add', FILTERED, PROVENANCE), ('remove', '', PROVENANCE),
