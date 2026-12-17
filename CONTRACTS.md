@@ -14,6 +14,10 @@
 
 Automatic recall records ranking order and fallback reason as turn-local diagnostics, separate from result status and prompt context. The activity mirror may also persist the coarse reason `timeout` or `search_unavailable` without ranking details or error text. Lexical fallback uses verified titles with at least one matching query word; failure to find such a match cannot prove the search empty. Profile scope rejection cannot be downgraded to a lexical result.
 
+## Auto-Observe prototype
+
+`admit(user, reply)` returns either a fixed skip reason or a tuple of validated provenance and brief pairs. It does not take history or tool output. Its outbox hashes the local binding and session to isolate deliveries and hands off a versioned JSON object with only `version` and `findings`. The Kanban adapter checks for the opaque package key inside the board transaction before creating a `brain` card. There is no routing override, production registration, or publication authority in this prototype.
+
 ## Writer and publisher
 
 `extract(TurnEvidence, *, deadline) → tuple[Finding, ...]`. Provide a sanitized brief, configured node names and verified related locators, never a transcript. The model may select a mapped node and related IDs. A replacement ID must come from the related IDs and identify the same fact. Only local code sets evidence and labels or chooses the actual destination.

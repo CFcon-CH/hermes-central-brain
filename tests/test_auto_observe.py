@@ -1,0 +1,85 @@
+from tempfile import TemporaryDirectory
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from central_brain import auto_observe
+
+
+SUBSTANTIAL = 'What did the repeated verification of the reference implementation establish? Unmarked private codename Velvet Umbrella.'
+FINDING = 'Repeated verification gave the same result.'
+
+
+def candidate(text=FINDING):
+    return f'[obs]\nmeasured: {text}\n[/obs]'
+
+
+class AutoObserveTest(unittest.TestCase):
+    def test_only_explicit_final_brief_leaves_transient_turn(self):
+        for user, reply, reason, findings in (
+            (SUBSTANTIAL, f'Answer mentions Velvet Umbrella.\n\n{candidate()}', None, (('measured', FINDING),)),
+            (SUBSTANTIAL, 'Answer mentions Velvet Umbrella.', 'brief_missing', ()),
+            (SUBSTANTIAL, None, 'brief_missing', ()),
+            (SUBSTANTIAL, 'x' * 32769, 'brief_missing', ()),
+            (SUBSTANTIAL, '[obs: none - no durable fact]', 'no_finding', ()),
+            (SUBSTANTIAL, candidate('The password is now available.'), 'privacy_skip', ()),
+            (SUBSTANTIAL, candidate('Never search the release documentation.'), 'privacy_skip', ()),
+            (SUBSTANTIAL, candidate('The local file lives at /var/log/example.'), 'privacy_skip', ()),
+            (SUBSTANTIAL, candidate('A tiny item.'), 'privacy_skip', ()),
+            (FINDING, candidate(), 'privacy_skip', ()),
+            (SUBSTANTIAL, candidate() + '\n' + candidate(), 'brief_invalid', ()),
+            (SUBSTANTIAL, candidate() + '\nordinary trailing prose', 'brief_invalid', ()),
+            (SUBSTANTIAL, '[obs: yes]\nmeasured: ' + FINDING + '\n[/obs]', 'brief_invalid', ()),
+            (SUBSTANTIAL, '[obs]\nmeasured: ' + FINDING + '\n[/obs extra]', 'brief_invalid', ()),
+            (SUBSTANTIAL, '[obs]\n[/obs]', 'brief_invalid', ()),
+            (SUBSTANTIAL, '[obs]\nother: ' + FINDING + '\n[/obs]', 'brief_invalid', ()),
+            ('Thanks!', candidate(), 'trivial_turn', ()),
+            ('/synthetic commands must never produce a durable observation', candidate(), 'trivial_turn', ()),
+            ('Review the database performance after migration.', candidate(), None, (('measured', FINDING),)),
+            ('The password: synthetic.', candidate(), 'privacy_skip', ()),
+        ):
+            with self.subTest(reason=reason, reply=str(reply)[:60]):
+                self.assertEqual(auto_observe.admit(user, reply), (reason, findings))
+
+    def test_rejects_unadmitted_text_at_persistence_boundary(self):
+        with TemporaryDirectory() as root:
+            outbox = auto_observe.Outbox(Path(root))
+            self.assertFalse(outbox.enqueue('binding', 'session', ()))
+            self.assertFalse(outbox.enqueue('binding', 'session', (('unknown', FINDING),)))
+            self.assertFalse(outbox.enqueue('binding', 'session', (('relayed', 'The password is available.'),)))
+            self.assertFalse(outbox.path.exists())
+
+    def test_acknowledged_rows_do_not_starve_pending_capacity(self):
+        with TemporaryDirectory() as root, patch.object(auto_observe, 'MAX_PENDING', 1):
+            outbox = auto_observe.Outbox(Path(root))
+            first = (('measured', FINDING),)
+            later = (('relayed', 'The later verification had independent results.'),)
+            self.assertTrue(outbox.enqueue('scope', 'session', first))
+            self.assertFalse(outbox.enqueue('scope', 'session', later))
+            self.assertEqual(outbox.flush('scope', 'session', {}.setdefault), 1)
+            self.assertTrue(outbox.enqueue('scope', 'session', later))
+
+    def test_retry_after_external_commit_does_not_recreate_package(self):
+        with TemporaryDirectory() as root:
+            outbox = auto_observe.Outbox(Path(root))
+            _, findings = auto_observe.admit(SUBSTANTIAL, candidate())
+            self.assertTrue(outbox.enqueue('scope-a', 'session-a', findings))
+            self.assertFalse(outbox.enqueue('scope-a', 'session-a', findings))
+            cards = {}
+
+            def create_then_disconnect(key, body):
+                cards.setdefault(key, body)
+                raise OSError('synthetic failure after commit')
+
+            with self.assertRaises(OSError):
+                outbox.flush('scope-a', 'session-a', create_then_disconnect)
+            self.assertEqual(outbox.flush('scope-b', 'session-a', cards.setdefault), 0)
+            self.assertEqual(outbox.flush('scope-a', 'session-b', cards.setdefault), 0)
+            self.assertEqual(auto_observe.Outbox(Path(root)).flush('scope-a', 'session-a', cards.setdefault), 1)
+            self.assertEqual(outbox.flush('scope-a', 'session-a', cards.setdefault), 0)
+            self.assertFalse(outbox.enqueue('scope-a', 'session-a', findings))
+            self.assertEqual(len(cards), 1)
+            body = next(iter(cards.values()))
+            self.assertIn(FINDING, body)
+            self.assertNotIn('Velvet Umbrella', body)
+            self.assertNotIn(b'Velvet Umbrella', outbox.path.read_bytes())

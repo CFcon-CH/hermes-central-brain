@@ -1,5 +1,7 @@
 # Central Brain
 
+The Auto-Observe admission and Kanban hand-off [prototype](OBSERVATION-WRITER.md#auto-observe-hand-off-prototype-not-enabled) is available for offline testing only. It does not enable automatic hand-offs or change the existing publication routes.
+
 ![Central Brain: shared memory for agents on Confluence](assets/banner.png)
 
 Central Brain lets Hermes agents recall and share durable work findings in a Confluence Cloud space you choose. It connects through a profile-bound Atlassian service account. **Auto-Recall and Auto-Write are independent and off by default.** This is a manually installed pilot, not a Hermes Market listing.
