@@ -9,7 +9,8 @@ _SITE = re.compile(r'https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.atlassian\.ne
 _READS = frozenset({'GET_CURRENT_USER', 'GET_SPACES', 'GET_SPACE_BY_ID', 'CQL_SEARCH',
                     'GET_PAGE_BY_ID', 'GET_LABELS_FOR_PAGE'})
 _WRITES = frozenset({'CREATE_PAGE', 'UPDATE_PAGE', 'ADD_CONTENT_LABEL'})
-IDENTITIES = ('codex', 'claude', 'localai')
+BRAIN_IDENTITY = 'ATL_broker'
+IDENTITIES = ('codex', 'claude', 'localai', BRAIN_IDENTITY)
 _ACCOUNT = re.compile(r'[a-zA-Z0-9:_-]{1,256}')
 _CLOUD = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}')
 

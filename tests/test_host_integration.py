@@ -77,6 +77,7 @@ class HostTests(unittest.TestCase):
             'fastapi': module('fastapi', APIRouter=Router, Depends=lambda fn: fn, Request=object, Response=object),
             'hermes_constants': module('hermes_constants', get_hermes_home=self.home_call),
             'hermes_cli': module('hermes_cli', __path__=[]),
+            'hermes_cli.profiles': module('hermes_cli.profiles', current_profile_name=lambda: 'default'),
             'hermes_cli.config': module('hermes_cli.config', _CONFIG_LOCK=nullcontext(), _path_write_lock=lambda *_: nullcontext(),
                                         load_config=self.load_config, save_config=self.save_config, get_config_path=lambda: self.path),
             'hermes_cli.web_server': module('hermes_cli.web_server', _require_token=self.require_token),
@@ -408,7 +409,8 @@ class HostTests(unittest.TestCase):
             work.args[0](*work.kwargs['args'])
         api = self.dashboard()
         result = api.router.routes['/setup/activity'](OWNER)
-        failure, written = result['history']['writes']
+        failure, skipped, written = result['history']['writes']
+        self.assertEqual((skipped['source'], skipped['reason']), ('auto_observe', 'brief_missing'))
         self.assertEqual(failure, {'time': failure['time'], 'source': 'observation', 'result': 'failed',
                                    'reason': 'writer_unavailable'})
         self.assertEqual(written, {'time': written['time'], 'source': 'mirror', 'result': 'written',
@@ -433,8 +435,52 @@ class HostTests(unittest.TestCase):
         history = api.router.routes['/setup/activity'](OWNER)['history']
         self.assertEqual(len(history['writes']), 10)
         self.assertEqual([(entry['source'], entry['result'], entry['reason']) for entry in history['writes']],
-                         [('observation', 'failed', 'writer_start_failed')] + [('mirror', 'skipped', 'writer_busy')] * 9)
+                         [('observation', 'failed', 'writer_start_failed'), ('auto_observe', 'skipped', 'brief_missing')]
+                         + [('mirror', 'skipped', 'writer_busy')] * 8)
         self.assertNotIn(BRIEF, str(history))
+
+    def test_auto_observe_toggle_preserves_setup_confirmation_and_purges_queued_briefs(self):
+        from test_auto_observe import FINDING
+        self.seed()
+        previous = self.read_config()['memory']
+        api = self.dashboard()
+        outbox = self.plugin().auto_observe.Outbox(self.home)
+        self.assertTrue(outbox.enqueue('binding', 'session', (('relayed', FINDING),)))
+        setting = api.router.routes['/setup/auto-observe']
+        for bad in ({}, {'enabled': 'false'}):
+            self.assertEqual(setting(bad, OWNER)['result'], 'rejected')
+        self.assertEqual(setting({'enabled': False}, OWNER), {'result': 'saved', 'enabled': False})
+        after = self.read_config()['memory']
+        for key in ('central_brain_verified_settings', 'central_brain_setup_generation', 'service_accounts'):
+            self.assertEqual(previous[key], after[key])
+        self.assertEqual(outbox.flush('binding', 'session', {}.setdefault), 0)
+        self.assertEqual(setting({'enabled': True}, OWNER), {'result': 'saved', 'enabled': True})
+        with patch.object(self.save_config, 'side_effect', lambda _: None):
+            self.assertEqual(setting({'enabled': False}, OWNER)['result'], 'unknown')
+
+    def test_collection_binding_and_both_boundary_callbacks(self):
+        from test_auto_observe import SUBSTANTIAL, candidate
+        plugin = self.plugin()
+        brain = plugin.CentralBrain()
+        brain.on_pre_compress([])
+        self.seed()
+        brain.initialize('session', hermes_home=self.home, agent_context='primary')
+        self.assertIn('[obs]', brain.system_prompt_block())
+        brain.on_turn_start(1, SUBSTANTIAL, author_is_bot=True)
+        brain.sync_turn(SUBSTANTIAL, candidate(), session_id='session', turn_author={'is_bot': True})
+        self.assertFalse(brain._collection.outbox.path.exists())
+        with patch.object(brain._collection, 'flush') as flush:
+            brain.on_pre_compress([])
+            brain.on_session_end([])
+            self.assertEqual([call.args for call in flush.call_args_list], [('session',), ('session',)])
+        self.home_call.return_value = self.home / 'different'
+        self.assertFalse(brain._collect_enabled())
+        self.home_call.return_value = self.home
+        with patch.object(plugin, 'configured', side_effect=plugin.SetupError('fixture')) as read:
+            self.assertFalse(brain._collect_enabled())
+            read.assert_called_once_with()
+        with patch.object(plugin, 'configured', return_value=(brain.config, 'older-generation')):
+            self.assertFalse(brain._collect_enabled())
 
     def test_overview_is_read_only_and_counts_labeled_pages_and_the_whole_space(self):
         self.seed()
@@ -600,7 +646,7 @@ class HostTests(unittest.TestCase):
                 self.assertEqual(result['connection'], 'connected')
                 self.assertEqual(result['account'], {'name': '', 'type': 'Service account'})
                 self.assertEqual(result['features'], {'recall': CFG.features.recall, 'auto_write': True,
-                                                      'memory_mirror_opt_in': False})
+                                                      'auto_observe': True, 'memory_mirror_opt_in': False})
                 self.assertIsNone(result['auto_write_block_reason'])
                 self.assertEqual(result['writer'], CFG.to_dict()['writer'])
                 self.assertEqual(result['managed_pages'], {'total': 0})
@@ -960,7 +1006,8 @@ class HostTests(unittest.TestCase):
         llm = SimpleNamespace(complete=Mock(return_value='text'))
         self.context.return_value.llm = llm
         for direct in (True, False):
-            ctx = SimpleNamespace(register_auxiliary_task=Mock(), register_memory_provider=Mock())
+            ctx = SimpleNamespace(register_auxiliary_task=Mock(), register_memory_provider=Mock(),
+                                  register_hook=Mock(), register_tool=Mock())
             if direct:
                 vars(ctx)['llm'] = llm
             plugin.register(ctx)

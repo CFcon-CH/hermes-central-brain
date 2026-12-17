@@ -311,11 +311,22 @@ def _overview_summary(config, *, setup_error=None):
     return {'configured': True, 'site': target.site, 'account': {'name': '', 'type': 'Service account'},
             'space': {'name': '', 'key': target.space_key, 'url': target.site + '/wiki/spaces/' + target.space_key},
             'features': {'recall': config.features.recall, 'auto_write': config.features.auto_write,
+                         'auto_observe': config.features.auto_observe,
                          'memory_mirror_opt_in': profile.memory_mirror_opt_in()},
             'auto_write_block_reason': _write_block(config, setup_error), 'writing_paused': False,
             'ranker': data.get('ranker'), 'writer': data.get('writer'),
             'managed_pages': {'reason': 'connection_not_verified'}, 'observations': {'reason': 'connection_not_verified'},
             'space_pages': {'reason': 'connection_not_verified'}}
+
+
+@router.post('/auto-observe')
+def auto_observe_setting(payload: dict, owner: Owner):
+    if payload.keys() != {'enabled'} or type(payload['enabled']) is not bool:
+        return {'result': 'rejected', 'reason': 'invalid_auto_observe_setting'}
+    try:
+        return {'result': 'saved', 'enabled': profile.set_auto_observe(payload['enabled'])}
+    except (contracts.SetupError, OSError):
+        return {'result': 'unknown', 'reason': 'auto_observe_save_unconfirmed'}
 
 
 @router.post('/status')

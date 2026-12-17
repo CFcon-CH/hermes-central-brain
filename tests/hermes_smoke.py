@@ -179,7 +179,8 @@ def desktop(home, fixture, *, service_setup=False, history_status='unavailable')
             assert overview['connection'] == 'connected', overview.get('reason')
             assert overview['account'] == {'name': 'Fixture Service', 'type': 'Service account'}
             assert overview['site'] == fixture.site and overview['space']['key'] == fixture.space['key']
-            assert overview['features'] == {'recall': True, 'auto_write': True, 'memory_mirror_opt_in': True}
+            assert overview['features'] == {'recall': True, 'auto_write': True, 'memory_mirror_opt_in': True,
+                                           'auto_observe': True}
             assert overview['auto_write_block_reason'] is None
             assert overview['managed_pages'] == {'total': 1} and overview['observations'] == {'total': 0}
             assert activity['connection'] == 'connected' and activity['observations']['total'] == 0
@@ -299,7 +300,8 @@ def native_hooks(fixture, binding):
 
     config = load_config()
     assert config['memory']['central-brain']['features'] == {'recall': True, 'auto_write': True}
-    config.setdefault('plugins', {}).setdefault('entries', {})['central-brain'] = {'llm': {
+    config.setdefault('plugins', {}).setdefault('entries', {})['central-brain'] = {
+        'granted_capabilities': ['llm.side_question'], 'llm': {
         'allow_provider_override': True, 'allowed_providers': ['fixture'],
         'allow_model_override': True, 'allowed_models': ['ranking', 'writing'],
     }}
@@ -368,8 +370,46 @@ def native_hooks(fixture, binding):
     assert first != second and second == redelivery
     assert model_calls == ['ranking', 'ranking'] + ['writing'] * 5, model_calls
     assert not ({'CREATE_PAGE', 'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & set(fixture.tools))
+    native_auto_observe(manager, provider)
     asyncio.run(authority_history(fixture, binding))
     manager.shutdown_all()
+
+
+def native_auto_observe(manager, provider):
+    from contextlib import closing
+    from hermes_cli import kanban_db
+    from hermes_cli.kanban_db_connect import connect
+    from hermes_cli.lifecycle import invoke_hook
+    from hermes_constants import get_hermes_home
+    from tools.registry import registry
+
+    db = get_hermes_home() / 'auto-observe-fixture.db'
+    finding = 'Verification gave the same result in both runs.'
+    with patch.dict(os.environ, {'HERMES_KANBAN_DB': str(db)}), patch(
+            'agent.side_question_lease.redeem_side_question', return_value=f'[obs]\nmeasured: {finding}\n[/obs]') as ask:
+        manager.on_turn_start(2, QUERY)
+        assert '[obs]' in provider.system_prompt_block()
+        for _ in range(2):
+            invoke_hook('post_llm_call', session_id=SESSION, user_message=QUERY,
+                        assistant_response='Unmarked private codename Velvet Umbrella.', side_question_token='fixture-lease')
+        assert ask.call_count == 1, 'Expected one leased same-agent nudge'
+        assert manager.on_pre_compress([]) == ''
+        manager.on_session_end([])
+        with closing(connect(db)) as board:
+            card, = board.execute('SELECT id, assignee, status, model_override, provider_override, body FROM tasks')
+            assert tuple(card)[1:5] == ('brain', 'ready', None, None)
+            assert finding in card['body'] and 'Velvet Umbrella' not in card['body']
+            claim = kanban_db.claim_task(board, card['id'], expect_assignee='brain')
+            assert claim is not None
+        assert b'Velvet Umbrella' not in provider._collection.outbox.path.read_bytes()
+        print(f'Native selected provider and post-turn hook: {card["id"]}, brain, ready, no overrides; one card')
+        with patch.dict(os.environ, {'HERMES_PROFILE_NAME': 'brain', 'HERMES_KANBAN_TASK': claim.id,
+                                     'HERMES_KANBAN_RUN_ID': str(claim.current_run_id),
+                                     'HERMES_KANBAN_CLAIM_LOCK': claim.claim_lock}):
+            result = registry.dispatch('central_brain_publish', {'index': 0, 'node': 'Operations'})
+            assert isinstance(result, str), result
+            assert json.loads(result) == {'result': 'failed', 'reason': 'publication_unconfirmed'}, result
+            assert not provider._collect_enabled(), 'The native brain claim must not be collected again'
 
 
 async def read_authority_history(binding):
@@ -397,7 +437,7 @@ def assert_recorded_history(fixture, history):
     assert recall['status'] == 'hits' and recall['count'] == 1
     assert recall['hits'] == [{'id': '43', 'title': 'Gateway migration',
                                'url': fixture.site + '/wiki/pages/viewpage.action?pageId=43'}]
-    assert len(history['writes']) == 6 and history['writes'][0]['result'] == 'skipped'
+    assert len(history['writes']) == 10 and history['writes'][0]['result'] == 'handed_over'
     assert not any(value in json.dumps(history) for value in (QUERY, BRIEF, SESSION))
 
 

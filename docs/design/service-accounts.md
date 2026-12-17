@@ -10,7 +10,7 @@ Use a tagged `target.binding` in schema 3. Keep the existing destination, featur
 
 | Binding | Required local settings | Allowed operations |
 | --- | --- | --- |
-| `service_account` | `identity` (exactly `codex`, `claude` or `localai`), `account_id`, `site`, `cloud_id` | Setup and recall reads; publication reads and mutations only with explicit Auto-Write |
+| `service_account` | `identity` (`codex`, `claude`, `localai`, or `ATL_broker`), `account_id`, `site`, `cloud_id` | Setup and recall reads; publication reads and mutations only with explicit Auto-Write. Brain hand-offs require `ATL_broker`. |
 
 Use `transport` as the tag. Setup preselects the saved identity when provisioned, otherwise the sole provisioned identity when there is one. Store the credential path **only** in the active profile's local configuration, in a private `service_accounts` map keyed by identity. Each provisioned entry contains `credentials_file` and the administrator-confirmed expected `account_id`. Keep the map separate from the checked target, wizard payloads, exports, journal and model context. Require distinct accounts and files for distinct identities; do not derive a path from a name or search other profiles. Reject an unprovisioned choice. Never learn the expected account from the first successful login.
 
