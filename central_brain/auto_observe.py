@@ -143,6 +143,7 @@ def current_task():
 
 
 def collect_here():
+    """False excludes known loop contexts; None means lineage could not be read."""
     from hermes_cli.profiles import current_profile_name
 
     if current_profile_name() == 'brain':
@@ -152,8 +153,10 @@ def collect_here():
     try:
         task = current_task()
     except Exception:
-        return False
-    return (task is not None and task.assignee != 'brain' and task.title != TITLE
+        return None
+    if task is None:
+        return None
+    return (task.assignee != 'brain' and task.title != TITLE
             and not (task.idempotency_key or '').startswith(KEY_PREFIX))
 
 
@@ -234,17 +237,25 @@ class Outbox(Journal):
                 self._prepare(db)
                 db.execute('DELETE FROM packages WHERE payload IS NOT NULL')
 
+    def has_pending(self, scope):
+        with self.transaction() as db:
+            self._prepare(db)
+            return db.execute('SELECT 1 FROM packages WHERE scope=? AND payload IS NOT NULL LIMIT 1',
+                              (scope,)).fetchone() is not None
+
 
 class Collection:
-    def __init__(self, home, scope, state, record, *, destination=None, guard=nullcontext, board=board_path):
+    def __init__(self, home, scope, state, record, *, eligible=lambda: True, destination=None,
+                 guard=nullcontext, board=board_path):
         self.outbox = Outbox(home, partial(record, 'auto_observe', 'failed', 'expired'))
         self.scope, self.state, self.record = scope, state, record
+        self.eligible = eligible
         self.destination = destination
         self.guard = guard
         self.board = board
 
     def enabled(self):
-        return self.state() is True
+        return self.eligible() is True and self.state() is True
 
     def _scope(self, board):
         return _hash((self.scope, os.path.normcase(str(board))))
@@ -275,18 +286,22 @@ class Collection:
 
     def flush(self, create=None):
         try:
+            if not self.outbox.path.exists():
+                return
+            eligible = self.eligible()
+            if eligible is False:
+                return
             with self.guard():
-                if not self.outbox.path.exists():
-                    return
-                state = self.state()
+                state = self.state() if eligible is True else None
                 if state is False:
                     self.outbox.discard_pending()
                     return
-                if state is not True:
-                    self.record('auto_observe', 'failed', 'handoff_deferred')
-                    return
                 board = self.board()
-                if self.outbox.flush(self._scope(board), create or partial(create_card, board=board)):
+                scope = self._scope(board)
+                if state is not True:
+                    if self.outbox.has_pending(scope):
+                        self.record('auto_observe', 'failed', 'handoff_deferred')
+                elif self.outbox.flush(scope, create or partial(create_card, board=board)):
                     self.record('auto_observe', 'handed_over', 'kanban_created')
         except Exception:
             self.record('auto_observe', 'failed', 'handoff_unavailable')

@@ -70,6 +70,21 @@ class CollectionTest(unittest.TestCase):
         self.turn.flush(self.create)
         self.create.assert_called_once()
 
+    def test_deferred_boundary_ignores_acknowledged_and_other_scope_rows(self):
+        self.turn.sync('done', SUBSTANTIAL, candidate())
+        self.turn.flush(self.create)
+        self.enabled = None
+        self.turn.flush(self.create)
+        self.enabled = True
+        original = self.board
+        self.board = self.home / 'other.db'
+        self.turn.sync('other', SUBSTANTIAL, candidate())
+        self.board = original
+        self.enabled = None
+        self.turn.flush(self.create)
+        self.create.assert_called_once()
+        self.record.assert_called_once_with('auto_observe', 'handed_over', 'kanban_created')
+
     def test_pending_expiry_is_reported_without_a_card(self):
         with patch.object(auto, 'time', SimpleNamespace(time=lambda: 100)):
             self.turn.sync('crashed-session', SUBSTANTIAL, candidate())
@@ -176,9 +191,9 @@ class BoardGuardTest(unittest.TestCase):
                     task.return_value = SimpleNamespace(assignee=assignee, title=title, idempotency_key=key)
                     self.assertEqual(auto.collect_here(), expected)
                 task.return_value = None
-                self.assertFalse(auto.collect_here())
+                self.assertIsNone(auto.collect_here())
                 task.side_effect = OSError('fixture')
-                self.assertFalse(auto.collect_here())
+                self.assertIsNone(auto.collect_here())
 
     def test_native_adapter_reuses_even_archived_transaction_row(self):
         path = Path(self.enterContext(TemporaryDirectory())) / 'fixture.db'

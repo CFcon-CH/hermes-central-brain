@@ -516,6 +516,43 @@ class HostTests(unittest.TestCase):
             create.assert_called_once()
             self.assertEqual(create.call_args.kwargs['board'], self.home / 'board.db')
 
+    def test_ineligible_boundaries_do_not_touch_pending_briefs_or_activity(self):
+        from test_auto_observe import SUBSTANTIAL, candidate
+        self.seed()
+        plugin = self.plugin()
+        primary = plugin.CentralBrain()
+        with patch.dict('os.environ', {'HERMES_KANBAN_TASK': ''}), \
+                patch('hermes_cli.profiles.current_profile_name', return_value='source') as profile, \
+                patch.object(plugin.auto_observe, 'current_task') as task, \
+                patch.object(plugin.auto_observe, 'create_card') as create:
+            primary.initialize('source', hermes_home=self.home, agent_context='primary')
+            primary.sync_turn(SUBSTANTIAL, candidate(), session_id='source')
+            primary.on_pre_compress([])
+            primary.sync_turn(SUBSTANTIAL, candidate(), session_id='next')
+            last = plugin.activity.snapshot(primary._activity_key)['writes']
+            self.assertEqual(last[0]['reason'], 'kanban_created')
+            config = self.read_config()
+            config['memory']['central-brain']['features']['auto_observe'] = False
+            self.save_config(config)
+            for context in ('subagent', 'cron'):
+                with self.subTest(context=context):
+                    other = plugin.CentralBrain()
+                    other.initialize(context, hermes_home=self.home, agent_context=context)
+                    other.on_pre_compress([])
+                    self.assertEqual(plugin.activity.snapshot(primary._activity_key)['writes'], last)
+            profile.return_value = 'brain'
+            primary.on_session_end([])
+            profile.return_value = 'source'
+            task.return_value = SimpleNamespace(assignee='other', title=plugin.auto_observe.TITLE, idempotency_key=None)
+            with patch.dict('os.environ', {'HERMES_KANBAN_TASK': 't_handoff'}):
+                primary.on_pre_compress([])
+            self.assertEqual(plugin.activity.snapshot(primary._activity_key)['writes'], last)
+            create.assert_called_once()
+            config['memory']['central-brain']['features']['auto_observe'] = True
+            self.save_config(config)
+            primary.on_session_end([])
+            self.assertEqual(create.call_count, 2)
+
     def test_new_generation_drains_same_binding_abandoned_session(self):
         from test_auto_observe import SUBSTANTIAL, candidate
         self.seed()
