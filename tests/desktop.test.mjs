@@ -95,8 +95,7 @@ function brainButton(view) {
 }
 
 function assertBrainDot(button, color) {
-  const [dot, label] = button.children;
-  assert.equal(label, 'Brain');
+  const [dot] = button.children;
   assert.equal(dot.type, 'span');
   assert.equal(dot.props['aria-hidden'], true);
   const { display, width, height, borderRadius, backgroundColor } = dot.props.style;
@@ -121,6 +120,8 @@ test('the status chip shows connection and activity, opens the setup page, and f
   const shownTime = localTime.format(new Date(activityTime));
   assert.equal(new Date(activityTime).getDate(), 15);
   assertBrainDot(brain, 'var(--ui-success)');
+  assert.equal(brain.children[1], 'Brain 1 · 19');
+  assert.equal(brain['aria-label'], 'Brain, Connected, Pages written: 1, Observation pages: 19');
   for (const detail of ['Connected', 'Pages written: 1', 'Observation pages: 19', `Newest observation: ${shownTime}`,
     `Last recall: ${shownTime}`, `Last write: ${shownTime}`,
     '1 hit', 'written', 'published']) assert.ok(brain.title.includes(detail), detail);
@@ -133,11 +134,18 @@ test('the status chip shows connection and activity, opens the setup page, and f
   chip.unmount();
 });
 
-test('the status chip turns red when either inventory read fails on a connected account', async () => {
+test('the status chip compacts large counts and warns when a connected count is unknown', async () => {
   globalThis.gatewayRequest = async () => activeHistory;
-  for (const [field, count] of [['managed_pages', 'Pages written'], ['observations', 'Observation pages']]) {
+  for (const [written, observations, label, fullCounts, color] of [
+    [4, 8900, '4 · 8.9k', [4, 8900], '--ui-success'],
+    [0, 1200000, '0 · 1.2M', [0, 1200000], '--ui-success'],
+    [undefined, 19, '? · 19', ['Unknown', 19], '--ui-status-warning'],
+    [1, null, '1 · ?', [1, 'Unknown'], '--ui-status-warning'],
+    [-1, 19, '? · 19', ['Unknown', 19], '--ui-status-warning'],
+  ]) {
     let contribution;
-    const chip = fixture({ activity: () => ({ ...activityData, [field]: { reason: 'fixture_read_failed' } }) }, ({ ctx }) => {
+    const chip = fixture({ activity: () => ({ ...activityData, managed_pages: { total: written },
+      observations: { ...activityData.observations, total: observations } }) }, ({ ctx }) => {
       if (!contribution) plugin.register({ ...ctx, registerSettingsPage() {}, register: (item) => { contribution = item; } });
       return contribution.render();
     });
@@ -145,9 +153,11 @@ test('the status chip turns red when either inventory read fails on a connected 
     await flush();
     const brain = brainButton(chip);
     assert.equal(brain['data-connection'], 'connected');
-    assert.equal(brain['aria-label'], 'Brain, Connected, page counts unavailable');
-    assertBrainDot(brain, 'var(--ui-red)');
-    assert.ok(brain.title.includes(`${count}: Unknown`));
+    assert.equal(brain.children[1], `Brain ${label}`);
+    const details = [`Pages written: ${fullCounts[0]}`, `Observation pages: ${fullCounts[1]}`];
+    assert.equal(brain['aria-label'], `Brain, Connected, ${details.join(', ')}`);
+    assertBrainDot(brain, `var(${color})`);
+    for (const detail of details) assert.ok(brain.title.includes(detail));
     chip.unmount();
   }
 });
@@ -249,6 +259,8 @@ test('the chip and Settings share a sixty-second poll and refresh when visible a
   const missing = brainButton(chip);
   assert.ok(missing.title.includes('Plugin not available for this agent'));
   assertBrainDot(missing, 'var(--ui-text-quaternary)');
+  assert.equal(missing.children[1], 'Brain ? · ?');
+  assert.equal(missing['aria-label'], 'Brain, Plugin not available for this agent, Pages written: Unknown, Observation pages: Unknown');
   const [[retry]] = timers;
   timers.get(retry)(); timers.delete(retry);
   reply.reject(new Error('private fixture detail'));
@@ -256,6 +268,8 @@ test('the chip and Settings share a sixty-second poll and refresh when visible a
   const unavailable = brainButton(chip);
   assert.equal(unavailable['data-connection'], 'unavailable');
   assertBrainDot(unavailable, 'var(--ui-red)');
+  assert.equal(unavailable.children[1], 'Brain ? · ?');
+  assert.equal(unavailable['aria-label'], 'Brain, Unavailable, Pages written: Unknown, Observation pages: Unknown');
   assert.ok(unavailable.title.includes('Observation pages: Unknown'));
   assert.ok(!unavailable.title.includes('private fixture detail'));
   chip.unmount();

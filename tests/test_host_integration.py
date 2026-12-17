@@ -149,10 +149,12 @@ class HostTests(unittest.TestCase):
             if name.endswith('__CQL_SEARCH') and 'type-observation' in params['cql']:
                 reads.append(params)
                 modified = '2026-12-16T12:30:00Z'
+                labels = [{'name': name, 'prefix': 'global'} for name in
+                          ['cb-managed', *(f'fixture-{i}' for i in range(7))]]
                 content = {'id': '42', 'type': 'page', 'status': 'current', 'space': SPACE,
                            'title': 'Offline observation', 'history': {'createdDate': '2026-12-15T12:30:00Z'},
-                           'metadata': {'labels': {'results': [{'name': 'cb-managed', 'prefix': 'global'}],
-                                                   'start': 0, 'size': 1, 'limit': 10}}}
+                           'metadata': {'labels': {'results': labels, 'start': 0, 'size': 8, 'limit': 200,
+                                                   '_links': {'next': '/rest/api/content/42/label?next=true&limit=200&start=200'}}}}
                 return reply({'totalSize': 1, 'results': [{'content': content, 'lastModified': modified,
                                                           'excerpt': 'Unretained fixture text'}],
                               'size': 1, 'start': 0, '_links': {'base': CFG.target.site}})

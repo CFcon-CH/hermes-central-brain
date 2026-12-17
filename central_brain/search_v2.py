@@ -53,8 +53,10 @@ def expanded_labels(page):
     limit = data.get('limit')
     if (data.get('start') != 0 or data.get('size') != len(rows)
             or (limit is not None and (type(limit) is not int or len(rows) >= limit))
-            or data.get('totalSize', len(rows)) != len(rows) or obj(data.get('_links', {})).get('next') is not None):
+            or data.get('totalSize', len(rows)) != len(rows)):
         return None  # Never treat a partial expansion as the full state history.
+    # Cloud sends a next link even for a short, complete label expansion.
+    obj(data.get('_links', {}))  # Validate the links object without following it.
     return label_pairs(rows)
 
 
