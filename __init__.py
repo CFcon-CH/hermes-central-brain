@@ -84,6 +84,7 @@ class CentralBrain(MemoryProvider):
         self._agent_context = kwargs.get('agent_context')
         queue_binding = activity.binding_key(scope, config.target, None)
         self._collection = auto_observe.Collection(home, queue_binding, self._collection_state, self._record_collection,
+                                                   eligible=self._collection_eligible,
                                                    destination=auto_observe.destination_key(config.target),
                                                    guard=config_edit_lock)
         self._mirror_opted_in = memory_mirror_opt_in()
@@ -287,23 +288,27 @@ class CentralBrain(MemoryProvider):
             self._collection.flush()
 
     def _collect_enabled(self):
-        return self._collection_state() is True
+        return self._collection is not None and self._collection.enabled()
+
+    def _collection_eligible(self):
+        if self._agent_context != 'primary' or not self._active():
+            return False
+        assert self.scope is not None
+        if get_hermes_home().resolve() != Path(self.scope.profile_home):
+            return False
+        return auto_observe.collect_here()
 
     def _collection_state(self):
         """False is an explicit opt-out; None defers without dropping any briefs."""
-        scope, bound = self.scope, self.config
-        if self._agent_context != 'primary' or not self._active():
-            return None
-        assert scope is not None and bound is not None
-        if get_hermes_home().resolve() != Path(scope.profile_home):
-            return None
+        bound = self.config
+        assert bound is not None
         try:
             config, generation = configured()
         except (SetupError, OSError):
             return None
         if config.features.auto_observe is False:
             return False
-        if generation == self._generation and config.target == bound.target and auto_observe.collect_here():
+        if generation == self._generation and config.target == bound.target:
             return True
         return None
 
