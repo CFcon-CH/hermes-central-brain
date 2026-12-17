@@ -594,32 +594,41 @@ function connectionLabel(data) {
   return data === null ? 'Checking connection' : labels[data.connection];
 }
 
+const compactCount = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
+
+function displayCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function chipCount(value) {
+  return value === null ? '?' : compactCount.format(value).replace('K', 'k');
+}
+
 function BrainChip({ ctx, scope }) {
   const data = useActivity(ctx, scope);
   const connected = data?.connection === 'connected';
   const available = data?.history?.status === 'available';
   const recall = available && data.history.recalls[0];
   const write = available && data.history.writes[0];
-  const written = data?.managed_pages?.total;
+  const written = displayCount(data?.managed_pages?.total);
   const observations = data?.observations;
-  const observationCount = observations?.total;
-  const countsAvailable = Number.isSafeInteger(written) && Number.isSafeInteger(observationCount);
+  const observationCount = displayCount(observations?.total);
+  const countsAvailable = written !== null && observationCount !== null;
   const newest = observationCount === 0 ? 'None' : observations?.newest ? localActivityTime(observations.newest) : 'Unknown';
   const connection = connectionLabel(data);
-  const title = [`Connection: ${connection}`, `Pages written: ${written ?? 'Unknown'}`,
-    `Observation pages: ${observationCount ?? 'Unknown'}`, `Newest observation: ${newest}`,
+  const counts = [`Pages written: ${written ?? 'Unknown'}`, `Observation pages: ${observationCount ?? 'Unknown'}`];
+  const title = [`Connection: ${connection}`, ...counts, `Newest observation: ${newest}`,
     `Last recall: ${recall ? `${localActivityTime(recall.time)} · ${recallSummary(recall)}` : available ? 'None' : 'Unavailable'}`,
     `Last write: ${write ? `${localActivityTime(write.time)} · ${writeSummary(write)}` : available ? 'None' : 'Unavailable'}`].join('\n');
-  const countStatus = connected && !countsAvailable ? ', page counts unavailable' : '';
   const dotColor = data?.connection === 'missing' ? 'var(--ui-text-quaternary)'
-    : connected && countsAvailable ? 'var(--ui-success)' : 'var(--ui-red)';
-  return jsxs('button', { type: 'button', 'aria-label': `Brain, ${connection}${countStatus}`, title,
+    : !connected ? 'var(--ui-red)' : countsAvailable ? 'var(--ui-success)' : 'var(--ui-status-warning)';
+  return jsxs('button', { type: 'button', 'aria-label': ['Brain', connection, ...counts].join(', '), title,
     'data-connection': connected ? 'connected' : 'unavailable',
-    className: 'rounded px-1.5 text-xs font-medium',
+    className: 'whitespace-nowrap rounded px-1.5 text-xs font-medium',
     onClick: () => host.navigate(pluginSettingsHref('central-brain', 'setup')), children: [
       jsx('span', { 'aria-hidden': true, style: { display: 'inline-block', width: 8, height: 8, borderRadius: '50%',
         marginInlineEnd: 6, verticalAlign: 'middle', backgroundColor: dotColor } }),
-      'Brain',
+      `Brain ${chipCount(written)} · ${chipCount(observationCount)}`,
     ] });
 }
 

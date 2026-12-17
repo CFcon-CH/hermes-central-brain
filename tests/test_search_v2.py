@@ -637,6 +637,17 @@ class SearchV2Tests(unittest.TestCase):
                 self.assertIn('GET_LABELS_FOR_PAGE', [op for op, _ in fixture.calls])
         self.assertEqual(self.calls, [])
 
+    def test_cloud_expanded_labels_with_next(self):
+        for size, total, complete in ((8, {}, True), (200, {}, False),
+                                      (8, {'totalSize': 8}, True), (8, {'totalSize': 9}, False),
+                                      (8, {'totalSize': 7}, False)):
+            with self.subTest(size=size, total=total):
+                rows = [{'prefix': 'global', 'name': f'fixture-{i}'} for i in range(size)]
+                labels = {'start': 0, 'limit': 200, 'size': size, 'results': rows, **total,
+                          '_links': {'next': '/rest/api/content/42/label?next=true&limit=200&start=200'}}
+                expected = {('global', row['name']) for row in rows} if complete else None
+                self.assertEqual(expanded_labels({'metadata': {'labels': labels}}), expected)
+
     def test_full_expansion_without_next_or_total_is_not_complete(self):
         label = {'prefix': 'global', 'name': 'cb-state-1-assumed'}
         data = {'results': [label], 'start': 0, 'size': 1, 'limit': 1}
