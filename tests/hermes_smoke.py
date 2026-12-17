@@ -389,6 +389,10 @@ async def read_authority_history(binding):
 
 async def authority_history(fixture, binding):
     history = await read_authority_history(binding)
+    assert_recorded_history(fixture, history)
+
+
+def assert_recorded_history(fixture, history):
     recall, = history['recalls']
     assert recall['status'] == 'hits' and recall['count'] == 1
     assert recall['hits'] == [{'id': '43', 'title': 'Gateway migration',
@@ -421,15 +425,17 @@ def child(index, *, dashboard_only=False):
         with (patch('socket.socket.connect', new=loopback_connect),
               patch.object(OpenerDirector, 'open', opener)):
             if dashboard_only:
-                dashboard_activity = desktop(home, fixture, service_setup=True)
+                dashboard_activity = desktop(home, fixture, service_setup=True, history_status='available')
                 assert dashboard_activity['history_binding'] == binding_file.read_text(encoding='utf-8')
-                assert dashboard_activity['history'] == {'status': 'unavailable'}
+                assert_recorded_history(fixture, dashboard_activity['history'])
                 assert dashboard_activity['observations'] == {'total': 0, 'newest': None, 'pages': []}
-                print('Separate dashboard process: inventory available, gateway history unavailable via REST')
+                print('Separate dashboard process: inventory, recall and write history available via REST')
                 return
             desktop(home, fixture)
             setup_cli(fixture, home / 'plugins' / 'central-brain', credential, omit_scope=omit_scope)
-            activity = desktop(home, fixture, service_setup=True)
+            activity = desktop(home, fixture, service_setup=True, history_status='available')
+            assert activity['history'] == {'status': 'available', 'recalls': [], 'writes': [],
+                                           'no_activity_since_setup': True}
             native_hooks(fixture, activity['history_binding'])
             fixture.mode = 'hits'
             desktop(home, fixture, service_setup=True, history_status='available')

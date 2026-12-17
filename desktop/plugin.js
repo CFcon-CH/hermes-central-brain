@@ -23,7 +23,7 @@ const activityFeeds = new WeakMap();
 const activityInterval = 60_000;
 const historyUnavailable = 'Gateway activity is unavailable';
 const missingPluginLabel = 'Plugin not available for this agent';
-const historyEmpty = 'No activity since the gateway started';
+const historyEmpty = 'No activity recorded';
 const historyNotStarted = 'No agent turn since the gateway started';
 const blankModel = () => ({ provider: '', model: '' });
 export const emptyDraft = () => ({ space_id: '', space_key: '', recall: false, auto_write: false,
@@ -523,7 +523,7 @@ function isMethodNotFound(error) {
 
 async function loadActivity(ctx) {
   const data = await ctx.rest('/setup/activity', { timeoutMs: 12000 });
-  if (data.history_binding && data.history.status !== 'available' && !document.hidden) {
+  if (data.history_binding && data.history.status === 'unavailable' && !document.hidden) {
     try {
       const history = await host.request('plugin.central-brain.activity', { binding: data.history_binding }, 10_000);
       return { ...data, history };
@@ -657,7 +657,9 @@ function recentActivity(data, ctx) {
   const history = data?.history;
   const historyStatus = history?.status;
   const observations = data?.observations;
-  const empty = historyStatus === 'not_started' ? historyNotStarted : historyStatus === 'available' ? historyEmpty : historyUnavailable;
+  const empty = historyStatus === 'not_started' ? historyNotStarted
+    : historyStatus !== 'available' ? historyUnavailable
+    : history.no_activity_since_setup ? 'No activity recorded since setup' : historyEmpty;
   const pageEmpty = observations?.total === 0 ? 'No observation pages' : 'Observation pages are unavailable';
   return jsxs('section', { className: card, children: [
     jsx('h3', { className: sectionTitle, children: 'Recent activity' }),

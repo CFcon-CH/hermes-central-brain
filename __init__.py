@@ -79,7 +79,7 @@ class CentralBrain(MemoryProvider):
         scope = Scope.bind(home, config.target)
         self.scope, self.config, self._generation = scope, config, generation
         self._activity_key = activity.binding_key(scope, config.target, generation)
-        activity.attach(self._activity_key)
+        activity.attach(scope.profile_home, self._activity_key)
         self._agent_context = kwargs.get('agent_context')
         self._mirror_opted_in = memory_mirror_opt_in()
         self._mirror_session = session_id
@@ -87,7 +87,7 @@ class CentralBrain(MemoryProvider):
         self._recall = TurnRecall(scope, session_id, build,
                                   enabled=config.features.recall, timeout=config.recall_timeout_seconds,
                                   primary=kwargs.get('agent_context', 'primary') == 'primary', site=config.target.site,
-                                  report=partial(activity.recall, self._activity_key, config.target.site))
+                                  report=partial(activity.recall, scope.profile_home, self._activity_key, config.target.site))
 
     def sync_turn(self, user_content, assistant_content, *, session_id='', turn_author=None, messages=None):
         config, scope = self.config, self.scope
@@ -140,7 +140,7 @@ class CentralBrain(MemoryProvider):
                 record('skipped', 'no_publication')
 
     def _record_write(self, source, result, reason, page_id=None):
-        activity.write(self._activity_key, self.config.target.site, source, result, reason, page_id)
+        activity.write(self.scope.profile_home, self._activity_key, self.config.target.site, source, result, reason, page_id)
 
     def _private_write(self, source):
         _log_privacy_skip('memory mirror' if source == 'mirror' else source)
