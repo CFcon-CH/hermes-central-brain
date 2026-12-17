@@ -22,6 +22,7 @@ const intro = 'Central Brain lets Hermes agents recall and share durable work fi
 const activityFeeds = new WeakMap();
 const activityInterval = 60_000;
 const historyUnavailable = 'Gateway activity is unavailable';
+const missingPluginLabel = 'Plugin not available for this agent';
 const historyEmpty = 'No activity since the gateway started';
 const blankModel = () => ({ provider: '', model: '' });
 export const emptyDraft = () => ({ space_id: '', space_key: '', recall: false, auto_write: false,
@@ -515,11 +516,11 @@ async function loadBanner(ctx) {
 
 async function loadActivity(ctx) {
   const data = await ctx.rest('/setup/activity', { timeoutMs: 12000 });
-  if (data.history_binding && !document.hidden) {
+  if (data.history_binding && data.history.status !== 'available' && !document.hidden) {
     try {
       const history = await host.request('plugin.central-brain.activity', { binding: data.history_binding });
-      if (history.status === 'available') return { ...data, history };
-    } catch { /* The REST host can still report its own history. */ }
+      return { ...data, history };
+    } catch { /* Keep unavailable history separate from the verified inventory. */ }
   }
   return data;
 }
@@ -533,7 +534,7 @@ function createActivityFeed(ctx) {
     if (document.hidden || pending) return;
     pending = true;
     try { data = await loadActivity(ctx); }
-    catch { data = { connection: 'error' }; }
+    catch (error) { data = { connection: requestFailure(error).pluginMissing ? 'missing' : 'error' }; }
     pending = false;
     if (listeners.size) {
       for (const receive of listeners) receive(data);
@@ -588,7 +589,7 @@ function localActivityTime(timestamp) {
 }
 
 function connectionLabel(data) {
-  const labels = { connected: 'Connected', unconfigured: 'Setup required', error: 'Unavailable' };
+  const labels = { connected: 'Connected', unconfigured: 'Setup required', error: 'Unavailable', missing: missingPluginLabel };
   return data === null ? 'Checking connection' : labels[data.connection];
 }
 
@@ -692,7 +693,7 @@ export function Settings({ ctx, scope = '' }) {
   if (data?.configured === false) return jsx(Wizard, { ctx, banner });
   const [status, variant] = data === null ? ['Checking connection…', 'muted']
     : data.connection === 'connected' ? ['Connected', 'success']
-    : data.pluginMissing ? ['Plugin not available for this agent', 'muted'] : ['Connection failed', 'destructive'];
+    : data.pluginMissing ? [missingPluginLabel, 'muted'] : ['Connection failed', 'destructive'];
   return jsx('section', { className: scrollPage, children: jsxs('div', { className: page, children: [
     jsxs('header', { className: compactGrid, children: [
       banner,

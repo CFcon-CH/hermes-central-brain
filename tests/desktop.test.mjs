@@ -110,7 +110,7 @@ test('the status chip shows connection and activity, opens the setup page, and f
   let contribution;
   const rpc = [];
   globalThis.gatewayRequest = async (...args) => { rpc.push(args); return activeHistory; };
-  const chip = fixture({ activity: () => activityData }, ({ ctx }) => {
+  const chip = fixture({ activity: () => ({ ...activityData, history: { status: 'unavailable' } }) }, ({ ctx }) => {
     if (!contribution) plugin.register({ ...ctx, registerSettingsPage() {}, register: (item) => { contribution = item; } });
     return contribution.render();
   });
@@ -239,11 +239,18 @@ test('the chip and Settings share a sixty-second poll and refresh when visible a
   ] }, observations: { total: 0, newest: null, pages: [] } });
   await flush();
   assert.ok(brainButton(chip).title.includes('2 hits'));
-  assert.equal(rpcLoads, 1);
+  assert.equal(rpcLoads, 0, 'verified gateway history needs no second authority');
   const [[timer, trigger]] = timers;
   timers.delete(timer);
   trigger();
   assert.equal(loads, 3);
+  reply.reject({ status: 404 });
+  await flush();
+  const missing = brainButton(chip);
+  assert.ok(missing.title.includes('Plugin not available for this agent'));
+  assertBrainDot(missing, '#c5222f');
+  const [[retry]] = timers;
+  timers.get(retry)(); timers.delete(retry);
   reply.reject(new Error('private fixture detail'));
   await flush();
   const unavailable = brainButton(chip);
@@ -254,7 +261,7 @@ test('the chip and Settings share a sixty-second poll and refresh when visible a
   chip.unmount();
   assert.equal(timers.size, 0);
   visible(true);
-  assert.equal(loads, 3);
+  assert.equal(loads, 4);
 });
 
 test('overview shows recall status and a skipped write without page links or a managed badge', async () => {
