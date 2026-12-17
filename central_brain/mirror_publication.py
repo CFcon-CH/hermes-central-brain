@@ -63,10 +63,13 @@ class TrackedPublication:
         if self.mirror is None or self.mirror.previous is None:
             return None
         previous = self.mirror.previous
-        self.previous_digest = brief_digest(previous)
-        self.prior = self.journal.lookup(self.previous_digest, self.deadline)
+        previous_digest = brief_digest(previous)
+        self.prior = self.journal.lookup(previous_digest, self.deadline)
         if self.prior is None:
-            raise ObservationError('memory_binding_missing')
+            if self.mirror.action == 'remove':
+                raise ObservationError('memory_binding_missing')
+            return None
+        self.previous_digest = previous_digest
         if self.prior.state != 'active':
             raise ObservationError('memory_binding_changed')
         page, body, node, labels = self._page(self.prior.page_id, previous, self.prior.version)
@@ -235,6 +238,8 @@ class TrackedPublication:
         return withdrawal.publish(None, key, withdrawal.prior_page())
 
     def publish(self, finding, key, prior=None):
+        if finding is None and prior is None:
+            return None  # A withdrawal requires a verified prior binding.
         page = None
         page_id = None
         sequence = None
