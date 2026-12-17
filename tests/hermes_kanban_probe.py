@@ -3,6 +3,37 @@ import os
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from central_brain import auto_observe
+
+
+def verify_boundary_lease():
+    from agent import side_question_lease as leases
+
+    class Agent:
+        _cached_system_prompt = 'Synthetic system prompt'
+        _current_turn_id = 'first'
+        session_id = 'fixture-session'
+        tools = []
+
+    agent = Agent()
+    with patch.object(leases, 'runtime_key', return_value='fixture'), \
+         patch.object(leases, '_consented_plugin_loaded', return_value=True), \
+         patch.object(leases, 'time', SimpleNamespace(monotonic=lambda: 100.0)):
+        expires = leases.issue_side_question_token(agent, [], 'first')
+        later = leases.issue_side_question_token(agent, [], 'first', replace_older=False)
+        assert expires and later
+        agent._current_turn_id = 'second'
+        assert leases.take_lease(later, 'Synthetic boundary prompt', plugin_id='central-brain') is None
+        agent._current_turn_id = 'first'
+    with patch.object(leases, 'time', SimpleNamespace(monotonic=lambda: 161.0)):
+        assert leases.take_lease(expires, 'Synthetic boundary prompt', plugin_id='central-brain') is None
+    print('Native same-agent lease rejected after the next turn and after 61 seconds; no model called')
 
 
 def main():
@@ -10,7 +41,7 @@ def main():
     with TemporaryDirectory(prefix='cb-kanban-probe-') as directory:
         home = Path(directory)
         for key in tuple(os.environ):
-            if key.startswith(('HERMES_KANBAN_', 'HERMES_GATEWAY_')):
+            if key.startswith(('HERMES_KANBAN_', 'HERMES_GATEWAY_', 'HERMES_DELEGATED_')):
                 del os.environ[key]
         os.environ.update(HERMES_HOME=directory, HERMES_REAL_HOME=directory)
         from agent.memory_manager import MemoryManager
@@ -20,6 +51,9 @@ def main():
 
         board = home / 'fixture.db'
         ids = []
+        outbox = auto_observe.Outbox(home)
+        private = 'Velvet Umbrella'
+        finding = 'Repeated verification gave the same result.'
 
         class Probe(MemoryProvider):
             name = 'fixture-central-brain'
@@ -34,14 +68,22 @@ def main():
                 return []
 
             def on_pre_compress(self, messages):
-                with closing(connect(board)) as db, kanban_db.write_txn(db):
-                    ids.append(kanban_db.create_task(db, title='Synthetic provider probe',
-                                                    assignee='brain', workspace_kind='scratch',
-                                                    idempotency_key='fixture:provider-probe'))
+                outbox.flush('fixture', 'session', self.create)
                 return ''
+
+            def create(self, key, body):
+                ids.append(auto_observe.create_card(key, body))
+                if len(ids) == 1:
+                    raise OSError('synthetic loss before acknowledgement')
 
         manager = MemoryManager()
         manager.add_provider(Probe())
+        os.environ['HERMES_KANBAN_DB'] = str(board)
+        reason, findings = auto_observe.admit(
+            f'What did the repeated repository test establish? Unmarked codename {private}.',
+            f'Unmarked answer mentions {private}.\n\n[obs]\nmeasured: {finding}\n[/obs]')
+        assert reason is None and outbox.enqueue('fixture', 'session', findings)
+        assert manager.on_pre_compress([]) == ''
         assert manager.on_pre_compress([]) == ''
         assert manager.on_pre_compress([]) == ''
         assert len(ids) == 2 and ids[0] == ids[1], ids
@@ -49,8 +91,12 @@ def main():
             task = kanban_db.get_task(db, ids[0])
             assert task is not None
             assert (task.assignee, task.status, task.model_override, task.provider_override) == ('brain', 'ready', None, None)
+            assert task.body and finding in task.body and private not in task.body
             assert db.execute('select count(*) from tasks').fetchone()[0] == 1
-        print(f'Native MemoryManager callback: {ids[0]}, brain, ready, no override, two calls, one row')
+        assert private.encode() not in outbox.path.read_bytes()
+        print(f'Native MemoryManager callback: {ids[0]}, brain, ready, no overrides, '
+              'one row after external-commit retry; raw text absent')
+        verify_boundary_lease()
 
 
 if __name__ == '__main__':
