@@ -22,6 +22,7 @@ RECALL_POOL_LIMIT = 4
 RECALL_READ_SECONDS = 4.0
 RECALL_CANDIDATE_SECONDS = 6.25
 RECALL_RANK_MIN_SECONDS = 1.5
+RECALL_RANK_MAX_SECONDS = 2.5
 RECALL_RENDER_RESERVE = 0.25
 EXPAND = 'content.space,content.metadata.labels,content.body.storage'
 RECALL_EXPAND = 'content.space,content.metadata.labels'
@@ -172,6 +173,7 @@ class ConnectorSearch(BoundSearch):
     def _recall_rank(self, query, limit, deadline, candidates, incomplete):
         if not candidates:
             return finish((), limit=limit, incomplete=incomplete)
+        deadline = min(deadline, monotonic() + RECALL_RANK_MAX_SECONDS)
         reason = 'budget'
         if deadline - monotonic() >= RECALL_RANK_MIN_SECONDS:
             try:

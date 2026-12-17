@@ -321,6 +321,21 @@ class SearchV2Tests(unittest.TestCase):
             release.set()
             self.assertTrue(done.wait(2))
 
+    def test_cold_ranker_cannot_consume_the_remaining_recall_budget(self):
+        fixture = self.fixture()
+        adapter = ConnectorSearch(fixture.config, fixture.scope, FixtureReader(fixture.dispatch, alias='example'),
+                                  Mock(), automatic=True)
+
+        def timeout(deadline, operation, query, limit, model_deadline, candidates, incomplete):
+            self.assertEqual(model_deadline, deadline)
+            self.assertLessEqual(deadline - time.monotonic(), 2.5)
+            raise TimeoutError
+
+        with patch.object(adapter._ranks, 'call', side_effect=timeout):
+            result = adapter.search(fixture.scope, 'durable observation', limit=3, deadline=time.monotonic() + 7)
+        self.assertEqual([hit.page_id for hit in result.hits], ['12'])
+        self.assertEqual(result.ranking_reason, 'ranker_timeout_or_busy')
+
     def test_automatic_short_budget_uses_lexical_order_and_caps_connector_calls(self):
         fixture = self.fixture()
         fixture.calls.clear()

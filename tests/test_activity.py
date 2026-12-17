@@ -7,6 +7,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from central_brain import activity
+from central_brain.contracts import RecallResult, RecallState
 
 
 class ActivityMirrorTests(unittest.TestCase):
@@ -53,3 +54,17 @@ class ActivityMirrorTests(unittest.TestCase):
             activity.attach(self.home, 'different-binding')
             self.assertEqual(activity.read_mirror(self.home, 'different-binding'),
                              {'status': 'available', 'recalls': [], 'writes': []})
+
+    def test_recall_diagnostics_persist_without_raw_error_details(self):
+        results = (
+            (RecallResult(RecallState.UNAVAILABLE, reason='timeout'), 'timeout'),
+            (RecallResult(RecallState.UNAVAILABLE, reason='fixture private detail'), 'search_unavailable'),
+            (RecallResult(RecallState.HITS, ranking='lexical', ranking_reason='ranker_timeout_or_busy'), 'timeout'),
+            (RecallResult(RecallState.HITS, ranking='lexical', ranking_reason='ranker_unavailable'), 'search_unavailable'),
+            (RecallResult(RecallState.VERIFIED_EMPTY), None),
+        )
+        for result, reason in results:
+            with self.subTest(reason=reason):
+                activity.recall(self.home, self.key, 'https://example.com', result)
+                self.assertEqual(activity.read_mirror(self.home, self.key)['recalls'][0].get('reason'), reason)
+        self.assertNotIn('fixture private detail', self.path.read_text(encoding='utf-8'))

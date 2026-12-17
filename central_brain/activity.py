@@ -19,6 +19,7 @@ from .onboarding import numeric_id
 LIMIT = 10
 _CAPACITY = 128
 _KINDS = ('recalls', 'writes')
+_RECALL_REASONS = ('timeout', 'search_unavailable')
 _logger = logging.getLogger(__name__)
 
 # Hermes imports the provider and dashboard under different module names. Explicitly
@@ -57,7 +58,10 @@ def _bounded_rows(rows):
 def _read_recall(row):
     match row:
         case {'time': str(time), 'status': str(status), 'count': int(count), 'hits': list(hits)}:
-            return {'time': time, 'status': status, 'count': count, 'hits': [_read_hit(hit) for hit in hits]}
+            fields = {'time': time, 'status': status, 'count': count, 'hits': [_read_hit(hit) for hit in hits]}
+            if row.get('reason') in _RECALL_REASONS:
+                fields['reason'] = row['reason']
+            return fields
     raise ValueError('invalid activity recall')
 
 
@@ -155,7 +159,12 @@ def recall(home, key, site, result):
         return
     hits = [{'id': hit.page_id, 'title': hit.title, 'url': page_url(site, hit.page_id)}
             for hit in result.sources]
-    _record(home, key, 'recalls', {'status': result.state.value, 'count': len(hits), 'hits': hits})
+    fields = {'status': result.state.value, 'count': len(hits), 'hits': hits}
+    if result.reason == 'timeout' or result.ranking_reason == 'ranker_timeout_or_busy':
+        fields['reason'] = 'timeout'
+    elif result.state == RecallState.UNAVAILABLE or result.ranking_reason == 'ranker_unavailable':
+        fields['reason'] = 'search_unavailable'
+    _record(home, key, 'recalls', fields)
 
 
 def write(home, key, site, source, result, reason, page_id=None):
