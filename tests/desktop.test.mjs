@@ -5,7 +5,7 @@ import { registerHooks } from 'node:module';
 process.env.TZ = 'America/Los_Angeles';
 
 const mocks = {
-  '@hermes/plugin-sdk': `export const host = {state:{profile:'profile', connectionId:'backend'}, navigate:(url)=>globalThis.navigation=url, request:(...args)=>globalThis.gatewayRequest(...args)}, STATUSBAR_AREAS={right:'statusBar.right'}, pluginSettingsHref=(id,page)=>'/settings?tab=plugins&plugin='+id+(page?'&ppage='+page:''), Button='button', Input='input', Switch='switch', Badge='badge', Select='sdk-select', SelectTrigger='select-trigger', SelectValue='select-value', SelectContent='select-content', SelectItem='select-item', useValue=(atom)=>atom;`,
+  '@hermes/plugin-sdk': `export const host = {state:{profile:'profile', connectionId:'backend'}, navigate:(url)=>globalThis.navigation=url, request:(...args)=>globalThis.gatewayRequest(...args)}, STATUSBAR_AREAS={right:'statusBar.right'}, pluginSettingsHref=(id,page)=>'/settings?tab=plugins&plugin='+id+(page?'&ppage='+page:''), Button='button', Input='input', Switch='switch', Badge='badge', Select='sdk-select', SelectTrigger='select-trigger', SelectValue='select-value', SelectContent='select-content', SelectItem='select-item', useValue=(atom)=>atom, Tip=(props)=>globalThis.sdkTip(props);`,
   react: `export const useEffect=(...args)=>globalThis.hooks.effect(...args), useRef=(...args)=>globalThis.hooks.ref(...args), useState=(...args)=>globalThis.hooks.state(...args);`,
   'react/jsx-runtime': `export const jsx=(type,props,key)=>({type,props,key}), jsxs=jsx;`,
 };
@@ -17,6 +17,13 @@ const { default: plugin, Settings, Wizard, steps, change, emptyDraft } = await i
 
 globalThis.document = Object.assign(new EventTarget(), { hidden: false });
 globalThis.window = { setTimeout() {}, clearTimeout() {} };
+// Model the SDK Tip boundary. Radix supplies focus, Escape and the ARIA ID in Desktop.
+globalThis.sdkTip = ({ children: trigger, open, onOpenChange, label, ...position }) => [
+  { ...trigger, props: { ...trigger.props, 'aria-describedby': open ? 'sdk-tip' : undefined,
+    onFocus: () => onOpenChange(true), onBlur: () => onOpenChange(false),
+    onKeyDown: ({ key }) => { if (key === 'Escape') onOpenChange(false); } } },
+  open && { type: 'div', props: { ...position, id: 'sdk-tip', role: 'tooltip', children: label } },
+];
 const mountedFixtures = new Set();
 afterEach(() => {
   for (const unmount of mountedFixtures) unmount();
@@ -94,6 +101,64 @@ function brainButton(view) {
   return view.find((el) => el.type === 'button' && Object.hasOwn(el.props, 'data-connection'));
 }
 
+function chipFixture(activity) {
+  let contribution;
+  return fixture({ activity }, ({ ctx }) => {
+    if (!contribution) plugin.register({ ...ctx, registerSettingsPage() {}, register: (item) => { contribution = item; } });
+    return contribution.render();
+  });
+}
+
+test('the SDK tip renders chip details above the bar and dismisses on mouse leave, blur and Escape', async () => {
+  const chip = chipFixture(() => activityData);
+  chip.draw();
+  await flush();
+  const tooltip = () => chip.draw().find(({ props }) => props.role === 'tooltip');
+  const brain = () => brainButton(chip);
+  const fallback = brain().title;
+  assert.equal(tooltip(), undefined);
+  assert.equal(brain()['aria-describedby'], undefined);
+
+  function assertOpen() {
+    const tip = tooltip();
+    assert.ok(tip, 'a visible SDK tooltip is rendered');
+    assert.equal(tip.props.side, 'top');
+    assert.equal(tip.props.boundary, 'viewport');
+    assert.equal(brain()['aria-describedby'], tip.props.id);
+    assert.equal(brain().title, undefined, 'no competing native tooltip while open');
+    assert.deepEqual(tip.props.children.map(({ props }) => props.children), fallback.split('\n'));
+  }
+
+  brain().onMouseEnter();
+  assertOpen();
+  brain().onMouseLeave();
+  assert.equal(tooltip(), undefined);
+  assert.equal(brain().title, fallback);
+
+  brain().onFocus();
+  assertOpen();
+  brain().onBlur();
+  assert.equal(tooltip(), undefined);
+
+  brain().onFocus();
+  assertOpen();
+  brain().onKeyDown({ key: 'Escape' });
+  assert.equal(tooltip(), undefined);
+  assert.equal(brain()['aria-describedby'], undefined);
+});
+
+test('a recorded recall does not obscure an empty write history in the visible tip', async () => {
+  const chip = chipFixture(() => ({ ...activityData, observations: { total: null, newest: null },
+    history: { status: 'available', recalls: [{ time: activityTime, status: 'privacy_skip', hits: [] }], writes: [] } }));
+  chip.draw();
+  await flush();
+  brainButton(chip).onMouseEnter();
+  const lines = chip.find(({ props }) => props.role === 'tooltip').children.map(({ props }) => props.children);
+  assert.deepEqual(lines, ['Connection: Connected', 'Pages written: 1', 'Observation pages: Not loaded',
+    'Newest observation: Not loaded', `Last recall: ${localTime.format(new Date(activityTime))} · privacy_skip`,
+    'Last write: No writes since setup']);
+});
+
 function assertBrainDot(button, color) {
   const [dot] = button.children;
   assert.equal(dot.type, 'span');
@@ -106,13 +171,9 @@ function assertBrainDot(button, color) {
 }
 
 test('the status chip shows connection and activity, opens the setup page, and fetches no artwork', async () => {
-  let contribution;
   const rpc = [];
   globalThis.gatewayRequest = async (...args) => { rpc.push(args); return activeHistory; };
-  const chip = fixture({ activity: () => ({ ...activityData, history: { status: 'unavailable' } }) }, ({ ctx }) => {
-    if (!contribution) plugin.register({ ...ctx, registerSettingsPage() {}, register: (item) => { contribution = item; } });
-    return contribution.render();
-  });
+  const chip = chipFixture(() => ({ ...activityData, history: { status: 'unavailable' } }));
   chip.draw();
   await flush();
   const brain = brainButton(chip);
@@ -134,21 +195,17 @@ test('the status chip shows connection and activity, opens the setup page, and f
   chip.unmount();
 });
 
-test('the status chip compacts large counts and warns when a connected count is unknown', async () => {
+test('the status chip compacts large counts and warns when a connected count is not loaded', async () => {
   globalThis.gatewayRequest = async () => activeHistory;
   for (const [written, observations, label, fullCounts, color] of [
     [4, 8900, '4 · 8.9k', [4, 8900], 'var(--ui-success)'],
     [0, 1200000, '0 · 1.2M', [0, 1200000], 'var(--ui-success)'],
-    [undefined, 19, '? · 19', ['Unknown', 19], 'var(--ui-status-warning, #d97706)'],
-    [1, null, '1 · ?', [1, 'Unknown'], 'var(--ui-status-warning, #d97706)'],
-    [-1, 19, '? · 19', ['Unknown', 19], 'var(--ui-status-warning, #d97706)'],
+    [undefined, 19, '? · 19', ['Not loaded', 19], 'var(--ui-status-warning, #d97706)'],
+    [1, null, '1 · ?', [1, 'Not loaded'], 'var(--ui-status-warning, #d97706)'],
+    [-1, 19, '? · 19', ['Not loaded', 19], 'var(--ui-status-warning, #d97706)'],
   ]) {
-    let contribution;
-    const chip = fixture({ activity: () => ({ ...activityData, managed_pages: { total: written },
-      observations: { ...activityData.observations, total: observations } }) }, ({ ctx }) => {
-      if (!contribution) plugin.register({ ...ctx, registerSettingsPage() {}, register: (item) => { contribution = item; } });
-      return contribution.render();
-    });
+    const chip = chipFixture(() => ({ ...activityData, managed_pages: { total: written },
+      observations: { ...activityData.observations, total: observations } }));
     chip.draw();
     await flush();
     const brain = brainButton(chip);
@@ -277,8 +334,8 @@ test('the chip and Settings share a sixty-second poll and refresh when visible a
   assert.equal(rpcLoads, 0);
   const emptyChip = brainButton(chip);
   assertBrainDot(emptyChip, 'var(--ui-success)');
-  assert.ok(emptyChip.title.includes('Last recall: None'));
-  assert.ok(emptyChip.title.includes('Last write: None'));
+  assert.ok(emptyChip.title.includes('Last recall: No recalls since setup'));
+  assert.ok(emptyChip.title.includes('Last write: No writes since setup'));
   assert.ok(emptyChip.title.includes('Newest observation: None'));
   view.text('No observation pages');
   view.unmount();
@@ -312,8 +369,9 @@ test('the chip and Settings share a sixty-second poll and refresh when visible a
   assert.equal(unavailable['data-connection'], 'unavailable');
   assertBrainDot(unavailable, 'var(--ui-red)');
   assert.equal(unavailable.children[1], 'Brain ? · ?');
-  assert.equal(unavailable['aria-label'], 'Brain, Unavailable, Pages written: Unknown, Observation pages: Unknown');
-  assert.ok(unavailable.title.includes('Observation pages: Unknown'));
+  assert.equal(unavailable['aria-label'], 'Brain, Unavailable, Pages written: Not loaded, Observation pages: Not loaded');
+  assert.ok(unavailable.title.includes('Observation pages: Not loaded'));
+  assert.ok(unavailable.title.includes('Newest observation: Not loaded'));
   assert.ok(!unavailable.title.includes('private fixture detail'));
   chip.unmount();
   assert.equal(timers.size, 0);
