@@ -22,7 +22,7 @@ known_issues:
   - "HTTP 404: The active Hermes Desktop agent does not have a current, enabled Central Brain plugin. Open the agent list, select the agent that uses Central Brain, then press Refresh."
   - "One-shot or other non-interactive CLI runs can exit before the background memory mirror finishes."
 capabilities:
-  provides_tools: []
-  provides_hooks: []
+  provides_tools: [central_brain_publish]
+  provides_hooks: [post_llm_call]
   provides_middleware: []
   requires_env: []

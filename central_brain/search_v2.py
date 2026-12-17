@@ -131,6 +131,12 @@ class ConnectorSearch(BoundSearch):
         self._reads = BoundedCalls(READ_WORKERS)
         self._ranks = BoundedCalls(1)
 
+    def brain_related(self, brief, deadline, limit):
+        candidates, incomplete = self._pool(brief, deadline)
+        if incomplete:
+            raise SearchFailure(INCOMPLETE_SEARCH)
+        return tuple(hit.page_id for hit in _lexical(brief, candidates)[:limit])
+
     def _search(self, query, limit, deadline):
         if self.ranker.target is None:
             raise SearchFailure('ranker_not_configured')

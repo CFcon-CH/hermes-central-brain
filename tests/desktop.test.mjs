@@ -416,6 +416,47 @@ test('a gateway timeout preserves inventory and the next poll recovers history',
   chip.unmount();
 });
 
+test('the overview toggle saves only a confirmed Auto-Observe preference', async () => {
+  let enabled = true;
+  let respond;
+  const ui = fixture({ overview: () => ({ ...overview, features: { ...overview.features, auto_observe: enabled } }),
+    'auto-observe': ({ enabled: next }) => new Promise((resolve) => { respond = () => {
+      enabled = next;
+      resolve({ result: 'saved', enabled });
+    }; }), activity: () => ({ ...activityData, history_binding: undefined, history: { ...activeHistory, writes: [
+      { time: activityTime, source: 'auto_observe', result: 'handed_over', reason: 'kanban_created' },
+    ] } }),
+  }, Settings);
+  ui.draw();
+  await flush();
+  const toggle = () => ui.find((el) => el.props['aria-label'] === 'Auto-Observe');
+  assert.equal(toggle().checked, true);
+  await flush();
+  const saving = toggle().onCheckedChange(false);
+  assert.equal(toggle().disabled, true);
+  assert.deepEqual(ui.calls.find(({ route }) => route === 'auto-observe').options.body, { enabled: false });
+  assert.ok(ui.draw().some(({ props }) => props.children?.[0]?.endsWith?.('auto_observe: handed over (kanban_created)')));
+  respond();
+  await saving;
+  ui.draw();
+  await flush();
+  assert.equal(toggle().checked, false);
+});
+
+for (const reply of [{ result: 'unknown', enabled: false }, { result: 'saved', enabled: true }]) {
+  test(`Auto-Observe rejects unconfirmed save: ${JSON.stringify(reply)}`, async () => {
+    const ui = fixture({ overview: () => ({ ...overview, features: { ...overview.features, auto_observe: true } }),
+      'auto-observe': () => reply }, Settings);
+    ui.draw();
+    await flush();
+    const toggle = () => ui.find((el) => el.props['aria-label'] === 'Auto-Observe');
+    await toggle().onCheckedChange(false);
+    assert.equal(toggle().checked, true);
+    assert.equal(toggle().disabled, false);
+    ui.text('Auto-Observe change could not be confirmed. Refresh or try again.');
+  });
+}
+
 test('overview shows recall status and a skipped write without page links or a managed badge', async () => {
   const response = { ...activityData, history_binding: undefined, history: { status: 'available',
     recalls: [{ time: activityTime, status: 'privacy_skip', count: 0, hits: [] }],

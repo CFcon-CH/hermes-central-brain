@@ -99,10 +99,10 @@ function modelFields(title, value, edit) {
   ] });
 }
 
-function toggle(label, description, checked, onCheckedChange) {
+function toggle(label, description, checked, onCheckedChange, disabled = false) {
   return jsxs('div', { className: 'flex items-center justify-between gap-4', children: [
     jsxs('div', { children: [jsx('div', { className: 'font-medium', children: label }), jsx('p', { className: muted, children: description })] }),
-    jsx(Switch, { 'aria-label': label, checked, onCheckedChange }),
+    jsx(Switch, { 'aria-label': label, checked, onCheckedChange, disabled }),
   ] });
 }
 
@@ -591,7 +591,8 @@ function recallSummary(recall) {
 }
 
 function writeSummary(write) {
-  return `${write.source}: ${write.result} (${write.reason})`;
+  const result = write.result === 'handed_over' ? 'handed over' : write.result;
+  return `${write.source}: ${result} (${write.reason})`;
 }
 
 function localActivityTime(timestamp) {
@@ -685,6 +686,24 @@ function recentActivity(data, ctx) {
   ] });
 }
 
+export function AutoObserveSetting({ ctx, enabled, refresh }) {
+  const [status, setStatus] = useState('');
+  async function save(next) {
+    setStatus('saving');
+    try {
+      const reply = await actions(ctx)('auto-observe', { enabled: next });
+      if (reply.result !== 'saved' || reply.enabled !== next) throw new Error('Save unconfirmed');
+      refresh();
+    } catch {
+      setStatus('failed');
+    }
+  }
+  return jsxs('section', { className: card, children: [
+    toggle('Auto-Observe', 'Send only sanitized findings from this profile to Brain.', enabled, save, status === 'saving'),
+    status === 'failed' && alert('Auto-Observe change could not be confirmed. Refresh or try again.'),
+  ] });
+}
+
 export function Settings({ ctx, scope = '' }) {
   const [data, setData] = useState(null);
   const [header, setHeader] = useState('');
@@ -734,6 +753,9 @@ export function Settings({ ctx, scope = '' }) {
       jsx('p', { className: muted, children: intro }),
     ] }),
     data?.configured && featureCards(data.features),
+    typeof data?.features?.auto_observe === 'boolean' && jsx(AutoObserveSetting, {
+      ctx, enabled: data.features.auto_observe, refresh,
+    }),
     jsxs('section', { className: card, children: [
       jsxs('div', { className: 'flex flex-wrap items-center justify-between gap-2', children: [
         jsx('h3', { className: sectionTitle, children: 'Connection' }),

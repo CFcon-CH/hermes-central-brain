@@ -1,5 +1,6 @@
 """Versioned, add-only publication through the bound Hermes connection."""
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from functools import partial
 import re
 import sys
@@ -7,8 +8,9 @@ from html import escape, unescape
 from pathlib import Path
 
 from .contracts import PublicationReceipt, Scope
-
-from .observation_writer import ObservationError, observation_labels, observation_title, remaining, valid_finding
+from .memory_mirror import brief_digest
+from .observation_writer import (OBSERVATION_LABEL, ObservationError, observation_labels, observation_title,
+                                 remaining, safe_candidate, valid_finding)
 from .onboarding import SetupError, cql_string, numeric_id, obj
 from .service_transport import ServiceConfluence, client_budget
 from .setup_v2 import Destination
@@ -19,6 +21,9 @@ EVIDENCE_STATE_PREFIX = 'Evidence state: '
 OUTDATED_LINE = EVIDENCE_STATE_PREFIX + OUTDATED
 MARKER = 'Central Brain observation v2'
 MANAGED_LABEL = 'cb-managed'
+WIKI_LABEL = 'type-wiki'
+WIKI_FACT = 'Wiki finding: '
+WIKI_TOPIC = re.compile(r'[a-z][a-z0-9]*(?:-[a-z0-9]+)*')
 STATES = ('assumed', 'confirmed', 'reconfirmed', OUTDATED)
 STATE_PREFIX = 'cb-state-'
 MAX_STATE_NUMBER = 999_999_999
@@ -139,6 +144,15 @@ class Publisher:
         with publication_errors(), client_budget(self.client, deadline):
             return publication.run()
 
+    def publish_brain(self, scope, finding, key, deadline, *, topic):
+        if finding.replace_page_id is not None or finding.outdated or finding.reconfirmed:
+            raise ObservationError('invalid_brain_publication')
+        if topic is not None and (len(topic) > 64 or not WIKI_TOPIC.fullmatch(topic)):
+            raise ObservationError('invalid_wiki_topic')
+        publication = self.prepare(scope, finding, key, deadline)
+        with publication_errors(), client_budget(self.client, deadline):
+            return publication.run_brain(topic)
+
     def prepare(self, scope, finding, idempotency_key, deadline):
         target = self.config.target
         if not self.config.features.auto_write or scope != self.scope or scope != Scope.bind(Path(scope.profile_home), target):
@@ -218,11 +232,55 @@ class _Publication:
             destination.page(related)
         return self.commit(destination, page_id)
 
+    def run_brain(self, topic):
+        remaining(self.deadline)
+        destination = Destination(self.owner.client, self.target, publication=True)
+        destination.node(self.finding.node, self.parent)
+        kind = OBSERVATION_LABEL if topic is None else WIKI_LABEL
+        digest = 'cb-digest-' + brief_digest(self.finding.observation)
+        if topic is not None:
+            self.title = 'Central Brain wiki: ' + topic
+        page_id = self.match(destination)
+        if topic is None:
+            rows, more = destination.search(' AND label = ' + cql_string(digest), limit=2)
+            ids = [numeric_id(row['content']['id']) for row in rows]
+            if more or len(ids) > 1 or (page_id is not None and ids and page_id != ids[0]):
+                raise ObservationError('ambiguous_fact')
+            page_id = ids[0] if ids else page_id
+        for related in self.finding.related_page_ids:
+            destination.page(related)
+        labels = (digest,) if topic is None else (WIKI_LABEL,)
+        if page_id is None:
+            return self.commit(destination, None, extra_labels=labels)
+        page = destination.page(page_id)
+        names = global_labels(destination.labels(page_id))
+        previous = managed_content(page)
+        if (previous is None or not {MANAGED_LABEL, kind} <= names or page['title'] != self.title
+                or numeric_id(page.get('parentId')) != self.parent or previous[2] == OUTDATED_LINE
+                or latest_state(names)[1] not in ('confirmed', 'assumed')):
+            raise ObservationError('not_a_current_managed_topic')
+        facts = (previous[1].removeprefix('Finding: '),)
+        if topic is not None:
+            facts += tuple(line[len(WIKI_FACT):] for line in previous[6:] if line.startswith(WIKI_FACT))
+        if self.finding.observation in facts:
+            self._same_revision(destination, page_id, page)
+            return self.owner.receipt(page_id, self.key, True)
+        if topic is None:
+            raise ObservationError('title_conflict')
+        if len(facts) >= 8 or not all(safe_candidate(fact) for fact in facts):
+            raise ObservationError('wiki_merge_unavailable')
+        self.finding = replace(self.finding, replace_page_id=page_id)
+        return self.commit(destination, page_id, expected=page, extra_labels=labels,
+                           body_suffix=tuple(WIKI_FACT + fact for fact in facts))
+
     def commit(self, destination, page_id, *, memory=False, expected=None, sequence=None, extra_labels=(),
-               duplicate_cleanup=False):
+               duplicate_cleanup=False, body_suffix=()):
         if page_id is None and self.state in (OUTDATED, 'reconfirmed'):
             raise ObservationError('evidence_change_has_no_existing_fact')
         lines = content_lines(self.finding, self.state, page_id, memory=memory, duplicate_cleanup=duplicate_cleanup)
+        lines += body_suffix
+        if body_suffix and len(storage(lines)['value']) > 8192:
+            raise ObservationError('wiki_merge_unavailable')
         if sequence is not None:
             lines = (*lines[:6], withdrawal_marker(sequence, page_version(expected) + 1), *lines[6:])
         duplicate = False
@@ -355,6 +413,8 @@ class _Publication:
 
     def add_labels(self, destination, page_id, page, *, extra_labels=(), sequence=None):
         desired = set(observation_labels(self.finding)) | {MANAGED_LABEL, runtime_label(), *extra_labels}
+        if WIKI_LABEL in desired:
+            desired.discard(OBSERVATION_LABEL)
         state = numbered_state(self.state)
         collided = None
         while True:

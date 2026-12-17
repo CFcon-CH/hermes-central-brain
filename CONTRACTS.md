@@ -14,9 +14,13 @@
 
 Automatic recall records ranking order and fallback reason as turn-local diagnostics, separate from result status and prompt context. The activity mirror may also persist the coarse reason `timeout` or `search_unavailable` without ranking details or error text. Lexical fallback uses verified titles with at least one matching query word; failure to find such a match cannot prove the search empty. Profile scope rejection cannot be downgraded to a lexical result.
 
-## Auto-Observe prototype
+## Auto-Observe
 
-`admit(user, reply)` returns either a fixed skip reason or a tuple of validated provenance and brief pairs. It does not take history or tool output. Its outbox hashes the local binding and session to isolate deliveries and hands off a versioned JSON object with only `version` and `findings`. The Kanban adapter checks for the opaque package key inside the board transaction before creating a `brain` card. There is no routing override, production registration, or publication authority in this prototype.
+`features.auto_observe` is an optional strict boolean, default `true`. The authenticated profile-scoped Desktop endpoint `POST /setup/auto-observe` accepts exactly `{"enabled": false}` or `{"enabled": true}` and reports whether persistence was confirmed. It cannot change a checked write binding or grant model consent.
+
+`admit(user, reply)` returns either a fixed skip reason or validated provenance and brief pairs. It does not receive history or tool output. The outbox hashes the binding and session to isolate deliveries and hands off only `version`, an opaque `destination` hash, and `findings`. Kanban checks the package key inside the board transaction before creating a `brain` card. No card model or provider override is set.
+
+`central_brain_publish` accepts a finding index and a mapped node, with an optional topic slug for wiki merge. The tool re-reads the running card, checks profile and destination scope, and revalidates the admitted text before opening the checked `ATL_broker` connection. Neither page IDs nor replacement bodies are accepted from the model. An observation is immutable on this route; wiki merges resolve the verified `replace_page_id` locally and preserve existing facts. Activity events use `skipped`, `handed_over`, `written`, or `failed` and do not include package contents.
 
 ## Writer and publisher
 

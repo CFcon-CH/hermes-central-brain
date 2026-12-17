@@ -3,7 +3,8 @@ import hashlib
 import json
 import logging
 from pathlib import Path
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from contextlib import contextmanager
 import os
 from uuid import uuid4
 
@@ -127,7 +128,9 @@ def write_confirmation(memory, config):
     """Detect accidental edits to a checked binding; trust the local profile owner."""
     try:
         profile = os.path.normcase(str(_home()))
-        value = json.dumps([profile, memory.get(GENERATION), config.to_dict(), memory.get('service_accounts')],
+        settings = config.to_dict()
+        settings['features'].pop('auto_observe', None)  # A collection preference does not authorize writes.
+        value = json.dumps([profile, memory.get(GENERATION), settings, memory.get('service_accounts')],
                            sort_keys=True, allow_nan=False, separators=(',', ':'))
     except (ValueError, TypeError):
         raise SetupError('credentials_invalid') from None
@@ -185,20 +188,49 @@ def revision():
     return hashlib.sha256(raw).hexdigest()
 
 
-def persist(checked_revision, settings, _operation):
-    from hermes_cli.config import _CONFIG_LOCK, _path_write_lock, get_config_path, load_config, save_config
+@contextmanager
+def config_edit_lock():
+    from hermes_cli.config import _CONFIG_LOCK, _path_write_lock, get_config_path
 
     # Use the same lock order and atomic config replacement as Hermes itself.
     with _CONFIG_LOCK, _path_write_lock(get_config_path(), 'config'):
+        yield
+
+
+def persist(checked_revision, settings, _operation):
+    from hermes_cli.config import load_config, save_config
+
+    with config_edit_lock():
         if revision() != checked_revision:
             return 'rejected'
         config = load_config()
         memory = config.get('memory')
         if not isinstance(memory, dict):
             memory = config['memory'] = {}
+        saved, _ = setup_defaults()
+        if saved is not None:
+            settings = replace(settings, features=replace(settings.features, auto_observe=saved.features.auto_observe))
         generation = uuid4().hex
         memory.update({NAME: settings.to_dict(), 'provider': NAME, GENERATION: generation})
         memory[VERIFIED] = write_confirmation(memory, settings)
         save_config(config)
         actual, current_generation = configured()
         return 'saved' if actual == settings and current_generation == generation else 'unknown'
+
+
+def set_auto_observe(enabled):
+    from hermes_cli.config import load_config, save_config
+    from .auto_observe import Outbox
+
+    with config_edit_lock():
+        settings, _ = configured()
+        config = load_config()
+        updated = replace(settings, features=replace(settings.features, auto_observe=enabled))
+        config['memory'][NAME] = updated.to_dict()
+        save_config(config)
+        actual, _ = configured()
+        if actual != updated:
+            raise SetupError('auto_observe_save_unconfirmed')
+        if not enabled:
+            Outbox(_home()).discard_pending()
+    return actual.features.auto_observe

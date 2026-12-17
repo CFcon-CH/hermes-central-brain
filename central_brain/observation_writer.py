@@ -115,6 +115,16 @@ def marked_brief(reply: str, *, on_privacy_skip=None) -> str | None:
     return lines[0] if len(lines) == 1 and safe_brief(lines[0], on_privacy_skip=on_privacy_skip) else None
 
 
+def safe_candidate(text):
+    from .contracts import RecallState
+    from .recall import _input, _plan
+
+    normalized = _input(text)
+    _, blocked = _plan(normalized)
+    return bool(normalized and not re.search(r'[/\\<>\[\]`]|\b[A-Za-z]:\S', normalized) and safe_brief(text)
+                and not (blocked and blocked.state == RecallState.PRIVACY_SKIP))
+
+
 def candidate_ids(value: object) -> bool:
     return (type(value) in (tuple, list) and len(value) <= MAX_CANDIDATES
             and all(isinstance(item, str) and DIGITS.fullmatch(item) for item in value)

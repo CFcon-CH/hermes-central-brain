@@ -37,10 +37,13 @@ class ModelTarget:
 class FeatureFlags:
     recall: bool = False
     auto_write: bool = False
+    auto_observe: bool = True
 
     def __post_init__(self):
         if type(self.recall) is not bool or type(self.auto_write) is not bool:
             raise SetupError('Recall and Auto-Write require boolean flags')
+        if type(self.auto_observe) is not bool:
+            raise SetupError('Auto-Observe requires a boolean flag')
 
 
 @dataclass(frozen=True)
@@ -84,6 +87,8 @@ class ConfigV2:
 
     def to_dict(self):
         data = asdict(self)
+        if self.features.auto_observe:
+            del data['features']['auto_observe']
         data['target']['binding']['transport'] = self.target.binding.transport
         return {key: value for key, value in data.items() if value is not None}
 
@@ -107,7 +112,7 @@ class ConfigV2:
             binding = ServiceBinding(**binding_fields)
             target.setdefault('nodes', {})
             flags = data['features']
-            if flags.keys() != {'recall', 'auto_write'}:
+            if flags.keys() - {'auto_observe'} != {'recall', 'auto_write'}:
                 raise SetupError('Both Central Brain feature flags must be specified')
             ranker = data.get('ranker')
             writer = data.get('writer')

@@ -34,9 +34,12 @@ class AutoObserveTest(unittest.TestCase):
             (SUBSTANTIAL, '[obs]\n[/obs]', 'brief_invalid', ()),
             (SUBSTANTIAL, '[obs]\nother: ' + FINDING + '\n[/obs]', 'brief_invalid', ()),
             ('Thanks!', candidate(), 'trivial_turn', ()),
+            ('Thank you so much for all your help today.', candidate(), 'trivial_turn', ()),
             ('/synthetic commands must never produce a durable observation', candidate(), 'trivial_turn', ()),
             ('Review the database performance after migration.', candidate(), None, (('measured', FINDING),)),
             ('The password: synthetic.', candidate(), 'privacy_skip', ()),
+            ('Please review the migration but do not save these results.', candidate(), 'user_opt_out', ()),
+            (None, candidate(), 'privacy_skip', ()),
         ):
             with self.subTest(reason=reason, reply=str(reply)[:60]):
                 self.assertEqual(auto_observe.admit(user, reply), (reason, findings))

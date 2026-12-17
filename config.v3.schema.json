@@ -15,7 +15,7 @@
           "required": ["transport", "identity", "site", "account_id", "cloud_id"],
           "properties": {
             "transport": {"const": "service_account"},
-            "identity": {"enum": ["codex", "claude", "localai"]},
+            "identity": {"enum": ["codex", "claude", "localai", "ATL_broker"]},
             "site": {"type": "string", "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.atlassian\\.net$"},
             "account_id": {"type": "string", "pattern": "^[A-Za-z0-9:_-]{1,256}$"},
             "cloud_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"}
@@ -34,7 +34,8 @@
       }
     },
     "features": {"type": "object", "additionalProperties": false, "required": ["recall", "auto_write"],
-      "properties": {"recall": {"type": "boolean"}, "auto_write": {"type": "boolean"}}},
+      "properties": {"recall": {"type": "boolean"}, "auto_write": {"type": "boolean"},
+        "auto_observe": {"type": "boolean", "default": true}}},
     "recall_timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 7, "default": 7,
       "description": "Central Brain turn recall deadline in seconds; a shorter host deadline still applies."},
     "ranker": {"$ref": "#/$defs/model"},
