@@ -983,9 +983,11 @@ class HostTests(unittest.TestCase):
         self.seed()
         plugin = self.plugin()
         package = plugin.__package__ + '.central_brain.'
-        for error, level, diagnostic in (
-            (sys.modules[package + 'search'].SearchFailure('timeout'), 'WARNING', 'writer_unavailable: timeout'),
-            (sys.modules[package + 'observation_writer'].ObservationError('privacy_skip'), 'INFO', 'privacy_skip'),
+        for error, level, diagnostic, result, reason in (
+            (sys.modules[package + 'search'].SearchFailure('timeout'), 'WARNING', 'writer_unavailable: timeout',
+             'failed', 'related_search_unavailable'),
+            (sys.modules[package + 'observation_writer'].ObservationError('privacy_skip'), 'INFO', 'privacy_skip',
+             'skipped', 'privacy_skip'),
         ):
             with (self.subTest(diagnostic=diagnostic), patch.object(plugin, '_observe', side_effect=error),
                   self.assertLogs(plugin.logger, level) as logs):
@@ -996,6 +998,8 @@ class HostTests(unittest.TestCase):
             record, = logs.records
             self.assertEqual((record.levelname, record.getMessage(), record.exc_info),
                              (level, 'Central Brain observation: ' + diagnostic, None))
+            write = plugin.activity.snapshot(brain._activity_key)['writes'][0]
+            self.assertEqual((write['source'], write['result'], write['reason']), ('observation', result, reason))
 
     def test_memory_mirror_reports_incomplete_managed_search_before_ranking(self):
         self.seed(central_brain_mirror_opt_in=True)

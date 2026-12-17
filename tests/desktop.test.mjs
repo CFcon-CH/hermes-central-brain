@@ -120,7 +120,7 @@ test('the status chip shows connection and activity, opens the setup page, and f
   assert.equal(brain['data-connection'], 'connected');
   const shownTime = localTime.format(new Date(activityTime));
   assert.equal(new Date(activityTime).getDate(), 15);
-  assertBrainDot(brain, '#16803c');
+  assertBrainDot(brain, 'var(--ui-success)');
   for (const detail of ['Connected', 'Pages written: 1', 'Observation pages: 19', `Newest observation: ${shownTime}`,
     `Last recall: ${shownTime}`, `Last write: ${shownTime}`,
     '1 hit', 'written', 'published']) assert.ok(brain.title.includes(detail), detail);
@@ -129,7 +129,7 @@ test('the status chip shows connection and activity, opens the setup page, and f
   assert.equal(globalThis.navigation, '/settings?tab=plugins&plugin=central-brain&ppage=setup');
   assert.deepEqual(chip.activityCalls.map(({ path }) => path), ['/setup/activity']);
   assert.deepEqual(chip.headerCalls, []);
-  assert.deepEqual(rpc, [['plugin.central-brain.activity', { binding: 'binding' }]]);
+  assert.deepEqual(rpc, [['plugin.central-brain.activity', { binding: 'binding' }, 10_000]]);
   chip.unmount();
 });
 
@@ -146,7 +146,7 @@ test('the status chip turns red when either inventory read fails on a connected 
     const brain = brainButton(chip);
     assert.equal(brain['data-connection'], 'connected');
     assert.equal(brain['aria-label'], 'Brain, Connected, page counts unavailable');
-    assertBrainDot(brain, '#c5222f');
+    assertBrainDot(brain, 'var(--ui-red)');
     assert.ok(brain.title.includes(`${count}: Unknown`));
     chip.unmount();
   }
@@ -225,7 +225,7 @@ test('the chip and Settings share a sixty-second poll and refresh when visible a
   assert.equal(timers.size, 0);
   assert.equal(rpcLoads, 0);
   const emptyChip = brainButton(chip);
-  assertBrainDot(emptyChip, '#16803c');
+  assertBrainDot(emptyChip, 'var(--ui-success)');
   assert.ok(emptyChip.title.includes('Last recall: None'));
   assert.ok(emptyChip.title.includes('Last write: None'));
   assert.ok(emptyChip.title.includes('Newest observation: None'));
@@ -248,20 +248,57 @@ test('the chip and Settings share a sixty-second poll and refresh when visible a
   await flush();
   const missing = brainButton(chip);
   assert.ok(missing.title.includes('Plugin not available for this agent'));
-  assertBrainDot(missing, '#c5222f');
+  assertBrainDot(missing, 'var(--ui-text-quaternary)');
   const [[retry]] = timers;
   timers.get(retry)(); timers.delete(retry);
   reply.reject(new Error('private fixture detail'));
   await flush();
   const unavailable = brainButton(chip);
   assert.equal(unavailable['data-connection'], 'unavailable');
-  assertBrainDot(unavailable, '#c5222f');
+  assertBrainDot(unavailable, 'var(--ui-red)');
   assert.ok(unavailable.title.includes('Observation pages: Unknown'));
   assert.ok(!unavailable.title.includes('private fixture detail'));
   chip.unmount();
   assert.equal(timers.size, 0);
   visible(true);
   assert.equal(loads, 4);
+});
+
+test('a gateway timeout preserves inventory and the next poll recovers history', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(window, 'setTimeout', (callback, ms) => setTimeout(callback, ms));
+  t.mock.method(window, 'clearTimeout', (id) => clearTimeout(id));
+  let requests = 0, widget;
+  globalThis.gatewayRequest = async (method, params, timeoutMs) => {
+    if (++requests === 1) {
+      await new Promise((_, reject) => {
+        if (timeoutMs !== undefined) setTimeout(() => reject(new Error('Gateway timeout')), timeoutMs);
+      });
+    }
+    return activeHistory;
+  };
+  const chip = fixture({ activity: () => ({ ...activityData, history: { status: 'unavailable' } }) }, ({ ctx }) => {
+    if (!widget) plugin.register({ ...ctx, registerSettingsPage() {}, register: (item) => { widget = item; } });
+    return widget.render();
+  });
+  chip.draw();
+  await flush();
+  t.mock.timers.tick(9_999);
+  await flush();
+  assert.match(brainButton(chip).title, /Checking connection/);
+  t.mock.timers.tick(1);
+  await flush();
+  const { title } = brainButton(chip);
+  assert.match(title, /Observation pages: 19/);
+  assert.match(title, /Last recall: Unavailable/);
+  t.mock.timers.tick(60_000);
+  await flush();
+  assert.equal(requests, 2);
+  assert.match(brainButton(chip).title, /1 hit/);
+  document.dispatchEvent(new Event('visibilitychange'));
+  await flush();
+  assert.equal(requests, 3);
+  chip.unmount();
 });
 
 test('overview shows recall status and a skipped write without page links or a managed badge', async () => {
@@ -644,11 +681,22 @@ function fixture(overrides = {}, Page = Wizard, os, appActions) {
     } }),
     apply: () => ({ result: 'saved' }), result: () => ({ result: 'saved' }), discard: () => ({ ok: true }), ...overrides,
   };
-  const ctx = { os, ...appActions, rest: async (path, options) => {
-    const route = path.split('/').at(-1).split('?')[0];
-    ({ overview: overviewCalls, header: headerCalls, activity: activityCalls }[route] ?? calls).push({ route, options, path });
-    return responses[route](options.body);
-  } };
+  const ctx = {
+    os, ...appActions,
+    setTimeout(callback, ms) {
+      const id = window.setTimeout(callback, ms);
+      return () => window.clearTimeout(id);
+    },
+    addEventListener(target, type, listener) {
+      target.addEventListener(type, listener);
+      return () => target.removeEventListener(type, listener);
+    },
+    async rest(path, options) {
+      const route = path.split('/').at(-1).split('?')[0];
+      ({ overview: overviewCalls, header: headerCalls, activity: activityCalls }[route] ?? calls).push({ route, options, path });
+      return responses[route](options.body);
+    },
+  };
   function draw() {
     globalThis.hooks = hooks;
     index = 0;

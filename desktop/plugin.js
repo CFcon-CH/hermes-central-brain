@@ -518,7 +518,7 @@ async function loadActivity(ctx) {
   const data = await ctx.rest('/setup/activity', { timeoutMs: 12000 });
   if (data.history_binding && data.history.status !== 'available' && !document.hidden) {
     try {
-      const history = await host.request('plugin.central-brain.activity', { binding: data.history_binding });
+      const history = await host.request('plugin.central-brain.activity', { binding: data.history_binding }, 10_000);
       return { ...data, history };
     } catch { /* Keep unavailable history separate from the verified inventory. */ }
   }
@@ -528,7 +528,8 @@ async function loadActivity(ctx) {
 function createActivityFeed(ctx) {
   const listeners = new Set();
   let data = null;
-  let timer;
+  let cancelPoll;
+  let removeVisibility;
   let pending = false;
   async function poll() {
     if (document.hidden || pending) return;
@@ -538,25 +539,25 @@ function createActivityFeed(ctx) {
     pending = false;
     if (listeners.size) {
       for (const receive of listeners) receive(data);
-      if (!document.hidden) timer = window.setTimeout(poll, activityInterval);
+      if (!document.hidden) cancelPoll = ctx.setTimeout(poll, activityInterval);
     }
   }
   function visibility() {
-    window.clearTimeout(timer);
+    cancelPoll?.();
     void poll();
   }
   return (receive) => {
     listeners.add(receive);
     receive(data);
     if (listeners.size === 1) {
-      document.addEventListener('visibilitychange', visibility);
+      removeVisibility = ctx.addEventListener(document, 'visibilitychange', visibility);
       void poll();
     }
     return () => {
       listeners.delete(receive);
       if (listeners.size) return false;
-      document.removeEventListener('visibilitychange', visibility);
-      window.clearTimeout(timer);
+      removeVisibility();
+      cancelPoll?.();
       return true;
     };
   };
@@ -610,12 +611,14 @@ function BrainChip({ ctx, scope }) {
     `Last recall: ${recall ? `${localActivityTime(recall.time)} · ${recallSummary(recall)}` : available ? 'None' : 'Unavailable'}`,
     `Last write: ${write ? `${localActivityTime(write.time)} · ${writeSummary(write)}` : available ? 'None' : 'Unavailable'}`].join('\n');
   const countStatus = connected && !countsAvailable ? ', page counts unavailable' : '';
+  const dotColor = data?.connection === 'missing' ? 'var(--ui-text-quaternary)'
+    : connected && countsAvailable ? 'var(--ui-success)' : 'var(--ui-red)';
   return jsxs('button', { type: 'button', 'aria-label': `Brain, ${connection}${countStatus}`, title,
     'data-connection': connected ? 'connected' : 'unavailable',
     className: 'rounded px-1.5 text-xs font-medium',
     onClick: () => host.navigate(pluginSettingsHref('central-brain', 'setup')), children: [
       jsx('span', { 'aria-hidden': true, style: { display: 'inline-block', width: 8, height: 8, borderRadius: '50%',
-        marginInlineEnd: 6, verticalAlign: 'middle', backgroundColor: connected && countsAvailable ? '#16803c' : '#c5222f' } }),
+        marginInlineEnd: 6, verticalAlign: 'middle', backgroundColor: dotColor } }),
       'Brain',
     ] });
 }
