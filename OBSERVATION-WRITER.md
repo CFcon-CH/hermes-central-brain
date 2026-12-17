@@ -1,5 +1,7 @@
 # Central Brain observation writer
 
+Desktop Recent activity keeps up to ten observation-write and memory-mirror outcomes combined, in memory for the current gateway or plugin host and the checked profile binding. Each entry includes the time, source, result, and a reason code. A confirmed write also includes its page ID and link. The activity history contains no evidence briefs, memory text, transcripts, or exception details. It clears when its host restarts. The publication journal described below is independent of this activity history.
+
 Auto-Write is off by default. Enable it for the intended Hermes profile, map at least one existing parent, and choose a ranker and writer provider/model. Check is read-only; use Apply to save the verified setup.
 
 ## Admission and model routes

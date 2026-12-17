@@ -128,6 +128,218 @@ class HostTests(unittest.TestCase):
         self.load_config.assert_not_called()
         self.dispatch.assert_not_called()
 
+    def test_activity_reports_missing_producer_and_verified_empty_observation_inventory(self):
+        self.seed()
+        api = self.dashboard()
+        result = api.router.routes['/setup/activity'](OWNER)
+        self.assertEqual(result['connection'], 'connected')
+        self.assertEqual(result['history'], {'status': 'unavailable'})
+        self.assertEqual(result['managed_pages'], {'total': 0})
+        self.assertEqual(result['observations'], {'total': 0, 'newest': None, 'pages': []})
+        self.save_config.assert_not_called()
+        self.assertEqual(list(self.home.iterdir()), [self.path])
+
+    def test_activity_uses_ordered_bounded_cql_and_caches_metadata_for_sixty_seconds(self):
+        self.seed()
+        api = self.dashboard()
+        base, reads = monotonic(), []
+        clock = [base]
+
+        def read(name, params, request_id):
+            if name.endswith('__CQL_SEARCH') and 'type-observation' in params['cql']:
+                reads.append(params)
+                modified = '2026-12-16T12:30:00Z'
+                content = {'id': '42', 'type': 'page', 'status': 'current', 'space': SPACE,
+                           'title': 'Offline observation', 'history': {'createdDate': '2026-12-15T12:30:00Z'},
+                           'metadata': {'labels': {'results': [{'name': 'cb-managed', 'prefix': 'global'}],
+                                                   'start': 0, 'size': 1, 'limit': 10}}}
+                return reply({'totalSize': 1, 'results': [{'content': content, 'lastModified': modified,
+                                                          'excerpt': 'Unretained fixture text'}],
+                              'size': 1, 'start': 0, '_links': {'base': CFG.target.site}})
+            return self.connector(name, params, request_id)
+
+        self.dispatch.side_effect = read
+        with patch.object(api, 'monotonic', side_effect=lambda: clock[0]):
+            for offset in (0, 59, 60):
+                clock[0] = base + offset
+                result = api.router.routes['/setup/activity'](OWNER)['observations']
+                self.assertEqual(result, {'total': 1, 'newest': '2026-12-16T12:30:00Z', 'pages': [{
+                    'id': '42', 'title': 'Offline observation', 'created': '2026-12-15T12:30:00Z',
+                    'modified': '2026-12-16T12:30:00Z', 'managed': True,
+                    'url': CFG.target.site + '/wiki/pages/viewpage.action?pageId=42'}]})
+        self.assertEqual(len(reads), 2)
+        for params in reads:
+            self.assertEqual(params['cql'], 'type = page AND space = "TEST" AND label = "type-observation" ORDER BY lastmodified DESC')
+            self.assertEqual(params['limit'], '10')
+            self.assertNotIn('body', params['expand'])
+
+    def test_activity_never_reports_zero_for_a_partial_inventory_or_unchecked_binding(self):
+        self.seed()
+        api = self.dashboard()
+        with patch.object(api.setup.Destination, 'search_page', return_value=([], 1, '/page?cursor=fixture')):
+            result = api.router.routes['/setup/activity'](OWNER)
+        self.assertEqual(result['observations'], {'reason': 'confluence_response_invalid'})
+        with patch.object(api.profile, 'profile_client', side_effect=OSError('fixture-private detail')):
+            result = api.router.routes['/setup/activity'](OWNER)
+        self.assertEqual(result['connection'], 'error')
+        self.assertEqual(result['reason'], 'connection_profile_io_error')
+        self.assertEqual(result['history'], {'status': 'unavailable'})
+        self.assertNotIn('fixture-private', str(result))
+
+    def test_activity_handles_unconfigured_saved_and_denied_connections(self):
+        api = self.dashboard()
+        endpoint = api.router.routes['/setup/activity']
+        self.assertEqual(endpoint(OWNER)['connection'], 'unconfigured')
+        self.seed()
+        with patch.object(api.profile, 'profile_client', side_effect=api.transport.ConnectorError('fixture private')):
+            result = endpoint(OWNER)
+        self.assertEqual((result['connection'], result['reason']), ('error', 'confluence_unavailable'))
+        settings = self.read_config()
+        del settings['memory']['central_brain_verified_settings']
+        self.save_config(settings)
+        result = endpoint(OWNER)
+        self.assertEqual((result['connection'], result['reason']), ('error', 'confluence_response_invalid'))
+        self.dispatch.assert_not_called()
+
+    def test_activity_omits_partial_observation_metadata(self):
+        self.seed()
+        api = self.dashboard()
+        page = {'id': '3', 'title': 'Synthetic page', 'history': {'createdDate': '2026-12-16T00:00:00Z'},
+                'metadata': {'labels': {'start': 0, 'size': 0, 'results': []}}}
+        valid_time = '2026-12-16T01:00:00Z'
+        for invalid, timestamp in ((page | {'metadata': {}}, valid_time), (page | {'title': ' '}, valid_time),
+                                   (page, '2026-12-16T01:00:00')):
+            with (self.subTest(invalid=invalid, timestamp=timestamp),
+                  patch.object(api.setup.Destination, 'search_page', side_effect=[([], 0, None), (
+                      [{'content': invalid, 'lastModified': timestamp}], 1, None)])):
+                result = api.router.routes['/setup/activity'](OWNER)
+                self.assertEqual(result['observations'], {'reason': 'confluence_response_invalid'})
+                api._overview_counts.clear()
+
+    def test_activity_history_is_shared_between_loader_namespaces_and_only_matching_rpc_binding(self):
+        self.seed()
+        plugin, api = self.plugin(), self.dashboard()
+        endpoint = api.router.routes['/setup/activity']
+        brain = plugin.CentralBrain()
+        brain.initialize('session', hermes_home=self.home, agent_context='primary')
+        self.assertEqual(endpoint(OWNER)['history'], {'status': 'available', 'recalls': [], 'writes': []})
+        for i in range(11):
+            brain.on_turn_start(i, '[no-recall] private fixture query')
+            brain.prefetch('[no-recall] private fixture query', session_id='session')
+        result = endpoint(OWNER)
+        self.assertEqual(len(result['history']['recalls']), 10)
+        item = result['history']['recalls'][0]
+        self.assertEqual(item, {'time': item['time'], 'status': 'privacy_skip', 'count': 0, 'hits': []})
+        self.assertNotIn('private fixture', str(result))
+        plugin.register(self.context)
+        method, handler = self.context.register_rpc.call_args.args
+        self.assertEqual(method, 'activity')
+        self.assertEqual(handler({'binding': result['history_binding']}, session_id=None), result['history'])
+        self.assertEqual(handler({'binding': 'another binding'}, session_id=None), {'status': 'unavailable'})
+        with patch.object(plugin, 'configured', side_effect=OSError('fixture private')):
+            self.assertEqual(handler({'binding': result['history_binding']}, session_id=None), {'status': 'unavailable'})
+        self.seed(central_brain_setup_generation='b' * 32)
+        self.assertEqual(endpoint(OWNER)['history'], {'status': 'unavailable'})
+        self.assertEqual(handler({'binding': result['history_binding']}, session_id=None), {'status': 'unavailable'})
+
+    def test_activity_history_ignores_irrelevant_provider_turns(self):
+        self.seed()
+        plugin, api = self.plugin(), self.dashboard()
+        endpoint = api.router.routes['/setup/activity']
+        brain = plugin.CentralBrain()
+        brain.initialize('session', hermes_home=self.home, agent_context='primary')
+
+        query = 'Work brief: investigate parser migration'
+        brain.on_turn_start(1, query)
+        brain.prefetch(query, session_id='session')
+        history = endpoint(OWNER)['history']
+        self.assertEqual([row['status'] for row in history['recalls']], ['verified_empty'])
+
+        self.dispatch.reset_mock()
+        message = 'Good morning!'
+        brain.on_turn_start(2, message)
+        self.assertEqual(brain.prefetch(message, session_id='session'), '')
+        self.assertEqual((brain.last_recall.state.value, brain.last_recall.reason), ('disabled', 'irrelevant'))
+        self.dispatch.assert_not_called()
+        self.assertEqual(endpoint(OWNER)['history'], history)
+
+    def test_activity_keeps_canonical_recall_locators_and_isolates_other_profiles(self):
+        self.seed()
+        plugin, api = self.plugin(), self.dashboard()
+        contracts = sys.modules[plugin.__package__ + '.central_brain.contracts']
+
+        def search(scope, query, *, limit, deadline):
+            hit = contracts.Candidate(scope, '42', 'https://example.com/untrusted', 'Synthetic page',
+                                      excerpt='Synthetic excerpt')
+            return contracts.SearchResult(contracts.SearchState.HITS, (hit,))
+
+        with patch.object(plugin, '_search_adapter', return_value=SimpleNamespace(search=search)):
+            brain = plugin.CentralBrain()
+            brain.initialize('session', hermes_home=self.home, agent_context='primary')
+            message = 'Work brief: investigate parser migration'
+            brain.on_turn_start(1, message)
+            first = brain.prefetch(message, session_id='session')
+            self.assertEqual(brain.prefetch(message, session_id='session'), first)
+        result = api.router.routes['/setup/activity'](OWNER)
+        recall, = result['history']['recalls']
+        self.assertEqual(recall['hits'], [{'id': '42', 'title': 'Synthetic page',
+                                           'url': CFG.target.site + '/wiki/pages/viewpage.action?pageId=42'}])
+        for fragment in ('Synthetic excerpt', 'untrusted', message):
+            self.assertNotIn(fragment, str(result))
+        second = self.home / 'other-fixture-profile'
+        second.mkdir()
+        previous = self.read_config()
+        with patch.object(plugin.activity, '_CAPACITY', 1), patch.object(self.home_call, 'return_value', second):
+            self.seed()
+            replacement = plugin.CentralBrain()
+            replacement.initialize('session', hermes_home=second, agent_context='primary')
+            self.assertEqual(api.router.routes['/setup/activity'](OWNER)['history']['recalls'], [])
+        self.save_config(previous)
+        self.assertEqual(api.router.routes['/setup/activity'](OWNER)['history'], {'status': 'unavailable'})
+
+    def test_activity_records_actual_mirror_receipts_and_safe_writer_failures(self):
+        fixture, brain = self.lifecycle_fixture()
+        self.dispatch.side_effect = fixture.dispatch
+        brain.on_turn_start(1, 'Offline fixture turn')
+        brain.on_memory_write('add', 'memory', BRIEF, metadata=FOREGROUND_MEMORY)
+        self.spawn.call_args.args[0]()
+        plugin = sys.modules[type(brain).__module__]
+        self.spawn.reset_mock()
+        brain.sync_turn('Work brief: investigate parser migration', 'Central Brain observation: ' + BRIEF,
+                        session_id='session')
+        work = self.spawn.call_args
+        with patch.object(plugin, '_observe', side_effect=RuntimeError('private fixture exception')):
+            work.args[0](*work.kwargs['args'])
+        api = self.dashboard()
+        result = api.router.routes['/setup/activity'](OWNER)
+        failure, written = result['history']['writes']
+        self.assertEqual(failure, {'time': failure['time'], 'source': 'observation', 'result': 'failed',
+                                   'reason': 'writer_unavailable'})
+        self.assertEqual(written, {'time': written['time'], 'source': 'mirror', 'result': 'written',
+                                   'reason': 'published', 'page_id': fixture.known['id'],
+                                   'url': 'https://example.atlassian.net/wiki/pages/viewpage.action?pageId=' + fixture.known['id']})
+        for fragment in (BRIEF, 'private fixture exception', 'session'):
+            self.assertNotIn(fragment, str(result))
+
+    def test_activity_bounds_skipped_and_failed_write_outcomes(self):
+        plugin, brain = self.foreground_writer()
+        for _ in range(4):
+            self.assertTrue(brain._writer_slots.acquire(blocking=False))
+        for _ in range(11):
+            with self.assertLogs(plugin.logger, 'WARNING'):
+                brain.on_memory_write('add', 'memory', BRIEF, metadata=FOREGROUND_MEMORY)
+        brain._writer_slots.release()
+        self.spawn.return_value.start.side_effect = RuntimeError('synthetic launch error')
+        with self.assertLogs(plugin.logger, 'WARNING'):
+            brain.sync_turn('Work brief: investigate parser migration', 'Central Brain observation: ' + BRIEF,
+                            session_id='session')
+        api = self.dashboard()
+        history = api.router.routes['/setup/activity'](OWNER)['history']
+        self.assertEqual(len(history['writes']), 10)
+        self.assertEqual([(entry['source'], entry['result'], entry['reason']) for entry in history['writes']],
+                         [('observation', 'failed', 'writer_start_failed')] + [('mirror', 'skipped', 'writer_busy')] * 9)
+        self.assertNotIn(BRIEF, str(history))
+
     def test_overview_is_read_only_and_counts_labeled_pages_and_the_whole_space(self):
         self.seed()
         api = self.dashboard()
@@ -714,8 +926,9 @@ class HostTests(unittest.TestCase):
             with (self.subTest(diagnostic=diagnostic), patch.object(plugin, '_observe', side_effect=error),
                   self.assertLogs(plugin.logger, level) as logs):
                 brain = plugin.CentralBrain()
+                brain.initialize('fixture-session', hermes_home=self.home, agent_context='primary')
                 brain._writer_slots.acquire()
-                brain._run_writer(None, None, 'fixture-session', None, BRIEF, 'observed', None)
+                brain._run_writer(brain.config, brain.scope, 'fixture-session', None, BRIEF, 'observed', None)
             record, = logs.records
             self.assertEqual((record.levelname, record.getMessage(), record.exc_info),
                              (level, 'Central Brain observation: ' + diagnostic, None))

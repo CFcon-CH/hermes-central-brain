@@ -1,5 +1,5 @@
-import { Badge, Button, Input, Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
-  Switch, host, useValue } from '@hermes/plugin-sdk';
+import { Badge, Button, Input, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, STATUSBAR_AREAS,
+  Switch, host, pluginSettingsHref, useValue } from '@hermes/plugin-sdk';
 import { useEffect, useRef, useState } from 'react';
 import { jsx, jsxs } from 'react/jsx-runtime';
 
@@ -19,6 +19,10 @@ const tile = 'grid min-w-0 content-start gap-2 rounded-md bg-muted p-4';
 const columns = { gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12rem), 1fr))' };
 const docsRoot = 'https://github.com/CFcon-CH/hermes-central-brain/blob/main/';
 const intro = 'Central Brain lets Hermes agents recall and share durable work findings in a Confluence Cloud space you choose.';
+const activityFeeds = new WeakMap();
+const activityInterval = 60_000;
+const historyUnavailable = 'Gateway activity is unavailable';
+const historyEmpty = 'No activity since the gateway started';
 const blankModel = () => ({ provider: '', model: '' });
 export const emptyDraft = () => ({ space_id: '', space_key: '', recall: false, auto_write: false,
   ranker: blankModel(), writer: blankModel(), nodes: {} });
@@ -509,13 +513,152 @@ async function loadBanner(ctx) {
   return '';
 }
 
-export function Settings({ ctx }) {
+async function loadActivity(ctx) {
+  const data = await ctx.rest('/setup/activity', { timeoutMs: 12000 });
+  if (data.history_binding && !document.hidden) {
+    try {
+      const history = await host.request('plugin.central-brain.activity', { binding: data.history_binding });
+      if (history.status === 'available') return { ...data, history };
+    } catch { /* The REST host can still report its own history. */ }
+  }
+  return data;
+}
+
+function createActivityFeed(ctx) {
+  const listeners = new Set();
+  let data = null;
+  let timer;
+  let pending = false;
+  async function poll() {
+    if (document.hidden || pending) return;
+    pending = true;
+    try { data = await loadActivity(ctx); }
+    catch { data = { connection: 'error' }; }
+    pending = false;
+    if (listeners.size) {
+      for (const receive of listeners) receive(data);
+      if (!document.hidden) timer = window.setTimeout(poll, activityInterval);
+    }
+  }
+  function visibility() {
+    window.clearTimeout(timer);
+    void poll();
+  }
+  return (receive) => {
+    listeners.add(receive);
+    receive(data);
+    if (listeners.size === 1) {
+      document.addEventListener('visibilitychange', visibility);
+      void poll();
+    }
+    return () => {
+      listeners.delete(receive);
+      if (listeners.size) return false;
+      document.removeEventListener('visibilitychange', visibility);
+      window.clearTimeout(timer);
+      return true;
+    };
+  };
+}
+
+function useActivity(ctx, scope, enabled = true) {
+  const [data, setData] = useState(null);
+  useEffect(() => {
+    if (!enabled) return;
+    const feeds = activityFeeds.get(ctx) ?? new Map();
+    activityFeeds.set(ctx, feeds);
+    const subscribe = feeds.get(scope) ?? createActivityFeed(ctx);
+    feeds.set(scope, subscribe);
+    const unsubscribe = subscribe(setData);
+    return () => { if (unsubscribe()) feeds.delete(scope); };
+  }, [ctx, scope, enabled]);
+  return data;
+}
+
+function recallSummary(recall) {
+  return recall.status === 'hits' ? `${recall.count} ${recall.count === 1 ? 'hit' : 'hits'}` : recall.status;
+}
+
+function writeSummary(write) {
+  return `${write.source}: ${write.result} (${write.reason})`;
+}
+
+function localActivityTime(timestamp) {
+  return new Date(timestamp).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+}
+
+function connectionLabel(data) {
+  const labels = { connected: 'Connected', unconfigured: 'Setup required', error: 'Unavailable' };
+  return data === null ? 'Checking connection' : labels[data.connection];
+}
+
+function BrainChip({ ctx, scope }) {
+  const data = useActivity(ctx, scope);
+  const connected = data?.connection === 'connected';
+  const available = data?.history?.status === 'available';
+  const recall = available && data.history.recalls[0];
+  const write = available && data.history.writes[0];
+  const written = data?.managed_pages?.total;
+  const observations = data?.observations;
+  const observationCount = observations?.total;
+  const countsAvailable = Number.isSafeInteger(written) && Number.isSafeInteger(observationCount);
+  const newest = observationCount === 0 ? 'None' : observations?.newest ? localActivityTime(observations.newest) : 'Unknown';
+  const connection = connectionLabel(data);
+  const title = [`Connection: ${connection}`, `Pages written: ${written ?? 'Unknown'}`,
+    `Observation pages: ${observationCount ?? 'Unknown'}`, `Newest observation: ${newest}`,
+    `Last recall: ${recall ? `${localActivityTime(recall.time)} · ${recallSummary(recall)}` : available ? 'None' : 'Unavailable'}`,
+    `Last write: ${write ? `${localActivityTime(write.time)} · ${writeSummary(write)}` : available ? 'None' : 'Unavailable'}`].join('\n');
+  const countStatus = connected && !countsAvailable ? ', page counts unavailable' : '';
+  return jsxs('button', { type: 'button', 'aria-label': `Brain, ${connection}${countStatus}`, title,
+    'data-connection': connected ? 'connected' : 'unavailable',
+    className: 'rounded px-1.5 text-xs font-medium',
+    onClick: () => host.navigate(pluginSettingsHref('central-brain', 'setup')), children: [
+      jsx('span', { 'aria-hidden': true, style: { display: 'inline-block', width: 8, height: 8, borderRadius: '50%',
+        marginInlineEnd: 6, verticalAlign: 'middle', backgroundColor: connected && countsAvailable ? '#16803c' : '#c5222f' } }),
+      'Brain',
+    ] });
+}
+
+function activityList(title, rows, empty, render) {
+  return jsxs('div', { className: compactGrid, children: [
+    jsx('h4', { className: 'font-medium', children: title }),
+    rows.length ? jsx('ul', { className: 'grid gap-2 text-sm', 'aria-label': title, children: rows.map(render) })
+      : jsx('p', { className: muted, children: empty }),
+  ] });
+}
+
+function recentActivity(data, ctx) {
+  const history = data?.history;
+  const available = history?.status === 'available';
+  const observations = data?.observations;
+  const empty = available ? historyEmpty : historyUnavailable;
+  const pageEmpty = observations?.total === 0 ? 'No observation pages' : 'Observation pages are unavailable';
+  return jsxs('section', { className: card, children: [
+    jsx('h3', { className: sectionTitle, children: 'Recent activity' }),
+    activityList('Recent recalls', history?.recalls ?? [], empty, (entry, index) => jsxs('li', { children: [
+      `${localActivityTime(entry.time)} · ${recallSummary(entry)}`,
+      jsx('div', { className: wrap, children: entry.hits.map((hit) => externalLink(ctx, hit.url, hit.title)) }),
+    ] }, index)),
+    activityList('Recent writes', history?.writes ?? [], empty, (entry, index) => jsxs('li', { children: [
+      `${localActivityTime(entry.time)} · ${writeSummary(entry)}`,
+      entry.url && jsx('div', { children: externalLink(ctx, entry.url, `Page ${entry.page_id}`) }),
+    ] }, index)),
+    activityList('Recent observation pages', observations?.pages ?? [], pageEmpty, (entry) => jsxs('li', { children: [
+      jsxs('div', { className: wrap, children: [externalLink(ctx, entry.url, entry.title),
+        entry.managed && jsx(Badge, { variant: 'muted', children: 'by Central Brain' })] }),
+      jsx('div', { className: muted, children: `Page ${entry.id} · Created ${localActivityTime(entry.created)} · Modified ${localActivityTime(entry.modified)}` }),
+    ] }, entry.id)),
+  ] });
+}
+
+export function Settings({ ctx, scope = '' }) {
   const [data, setData] = useState(null);
   const [header, setHeader] = useState('');
   const bannerRequest = useRef(null);
   const [attempt, setAttempt] = useState(0);
   const [editing, setEditing] = useState(false);
   const [cleanupUnconfirmed, setCleanupUnconfirmed] = useState(false);
+  const activity = useActivity(ctx, scope, data?.configured === true && !editing);
   useEffect(() => {
     let current = true;
     bannerRequest.current ??= loadBanner(ctx);
@@ -577,6 +720,7 @@ export function Settings({ ctx }) {
       jsx('h3', { className: sectionTitle, children: 'Page counts' }),
       metrics(data),
     ] }),
+    data?.configured && recentActivity(activity, ctx),
     jsxs('nav', { 'aria-label': 'Documentation', className: card, children: [
       jsx('h3', { className: sectionTitle, children: 'Documentation' }),
       jsx('div', { className: wrap, children: ['README.md', 'RECALL.md', 'OBSERVATION-WRITER.md']
@@ -585,17 +729,20 @@ export function Settings({ ctx }) {
   ] }) });
 }
 
-function ScopedSettings({ ctx }) {
+function ScopedView({ ctx, component }) {
   const profile = useValue(host.state.profile);
   const backend = useValue(host.state.connectionId);
-  return jsx(Settings, { ctx }, `${backend}:${profile}`);
+  const scope = `${backend}:${profile}`;
+  return jsx(component, { ctx, scope }, scope);
 }
 
 export default {
   id: 'central-brain', name: 'Central Brain',
   description: 'Overview and setup for the shared Confluence memory.',
   register(ctx) {
-    return ctx.registerSettingsPage({ id: 'setup', title: 'Central Brain', icon: 'database',
-      render: () => jsx(ScopedSettings, { ctx }) });
+    ctx.register({ id: 'brain', area: STATUSBAR_AREAS.right, order: 120,
+      render: () => jsx(ScopedView, { ctx, component: BrainChip }) });
+    ctx.registerSettingsPage({ id: 'setup', title: 'Central Brain', icon: 'database',
+      render: () => jsx(ScopedView, { ctx, component: Settings }) });
   },
 };

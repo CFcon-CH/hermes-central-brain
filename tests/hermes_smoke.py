@@ -1,4 +1,5 @@
 """Native Hermes setup, recall, writer, memory mirror, and API in two disposable homes."""
+import asyncio
 from base64 import b64decode
 import csv
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -131,7 +132,7 @@ class Fixture:
                            'data': data | {'_links': {'base': self.site}}}})
 
 
-def desktop(home, fixture, *, service_setup=False):
+def desktop(home, fixture, *, service_setup=False, history_status='unavailable'):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from hermes_cli.web_server_dashboard import _mount_one_plugin_api, _plugin_api_mount_lock
@@ -154,6 +155,7 @@ def desktop(home, fixture, *, service_setup=False):
     with TestClient(app) as client:
         assert client.get(prefix + '/status').status_code == 401
         assert client.get(prefix + '/overview').status_code == 401
+        assert client.get(prefix + '/activity').status_code == 401
         assert client.get(prefix + '/header').status_code == 401
         selection = {'transport': 'service_account', 'identity': 'codex', 'site': fixture.site}
         legacy = {'transport': 'connector'}
@@ -167,6 +169,10 @@ def desktop(home, fixture, *, service_setup=False):
         response = client.get(prefix + '/overview')
         assert response.status_code == 200 and response.headers['cache-control'] == 'no-store'
         overview = response.json()
+        response = client.get(prefix + '/activity')
+        assert response.status_code == 200 and response.headers['cache-control'] == 'no-store'
+        activity = response.json()
+        assert activity['history']['status'] == history_status
         if service_setup:
             assert overview['connection'] == 'connected', overview.get('reason')
             assert overview['account'] == {'name': 'Fixture Service', 'type': 'Service account'}
@@ -174,8 +180,10 @@ def desktop(home, fixture, *, service_setup=False):
             assert overview['features'] == {'recall': True, 'auto_write': True, 'memory_mirror_opt_in': True}
             assert overview['auto_write_block_reason'] is None
             assert overview['managed_pages'] == {'total': 1} and overview['observations'] == {'total': 0}
-            return
+            assert activity['connection'] == 'connected' and activity['observations']['total'] == 0
+            return activity
         assert overview == {'configured': False}
+        assert activity['connection'] == 'unconfigured'
         status = client.get(prefix + '/status')
         assert status.status_code == 200 and status.headers['cache-control'] == 'no-store'
         assert status.json()['connection'] == 'service_selection'
@@ -278,7 +286,7 @@ def native_memory_mirror(agent, provider):
         assert (event.session_id, event.brief, event.previous, event.withdraw) == (SESSION, BRIEF, None, False), event
 
 
-def native_hooks(fixture):
+def native_hooks(fixture, binding):
     from agent.memory_manager import MemoryManager
     from agent.message_metadata import stamp_message_uid
     from agent.prompt_builder import steer_user_row
@@ -293,6 +301,7 @@ def native_hooks(fixture):
         'allow_provider_override': True, 'allowed_providers': ['fixture'],
         'allow_model_override': True, 'allowed_models': ['ranking', 'writing'],
     }}
+    config['plugins']['enabled'] = ['central-brain']
     save_config(config)
     provider = load_memory_provider('central-brain')
     assert provider is not None and provider.is_available()
@@ -355,10 +364,31 @@ def native_hooks(fixture):
     assert first != second and second == redelivery
     assert model_calls == ['ranking', 'ranking'] + ['writing'] * 5, model_calls
     assert not ({'CREATE_PAGE', 'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & set(fixture.tools))
+    asyncio.run(authority_history(fixture, binding))
     manager.shutdown_all()
 
 
-def child(index):
+async def authority_history(fixture, binding):
+    from gateway.session_controls import AuthorityConnection
+    from hermes_constants import get_hermes_home
+
+    authority = SimpleNamespace(profile_id='fixture', instance_id='fixture', home=get_hermes_home(), events={})
+    owner = AuthorityConnection(authority, object(), {'user_id': 'fixture-owner'})
+    reader = AuthorityConnection(authority, object(), {'user_id': 'fixture-reader', 'capabilities': ['session:read']})
+    request = {'id': 1, 'method': 'plugin.central-brain.activity', 'params': {'binding': binding}}
+    denied = await reader.dispatch(request)
+    assert denied['error']['data']['reason'] == 'permission_denied'
+    response = await owner.dispatch(request)
+    history = response['result']
+    recall, = history['recalls']
+    assert recall['status'] == 'hits' and recall['count'] == 1
+    assert recall['hits'] == [{'id': '43', 'title': 'Gateway migration',
+                               'url': fixture.site + '/wiki/pages/viewpage.action?pageId=43'}]
+    assert len(history['writes']) == 6 and history['writes'][0]['result'] == 'skipped'
+    assert not any(value in json.dumps(history) for value in (QUERY, BRIEF, SESSION))
+
+
+def child(index, *, dashboard_binding=None):
     from hermes_constants import get_hermes_home
 
     home = Path(os.environ['HERMES_HOME']).resolve()
@@ -368,21 +398,32 @@ def child(index):
     fixture = Fixture(index)
 
     from hermes_cli.config import load_config, save_config
-    config = load_config()
-    credential = Path(os.environ.pop('FIXTURE_CREDENTIAL_FILE'))
-    config.setdefault('memory', {})['service_accounts'] = {
-        'codex': {'credentials_file': str(credential), 'account_id': 'fixture-account'}}
-    config['memory']['central_brain_mirror_opt_in'] = True
-    save_config(config)
+    if dashboard_binding is None:
+        config = load_config()
+        credential = Path(os.environ.pop('FIXTURE_CREDENTIAL_FILE'))
+        config.setdefault('memory', {})['service_accounts'] = {
+            'codex': {'credentials_file': str(credential), 'account_id': 'fixture-account'}}
+        config['memory']['central_brain_mirror_opt_in'] = True
+        save_config(config)
     omit_scope = index == 2
     server, thread, opener, grants = oauth_fixture(fixture, omit_scope=omit_scope)
     try:
         with (patch('socket.socket.connect', new=loopback_connect),
               patch.object(OpenerDirector, 'open', opener)):
+            if dashboard_binding is not None:
+                dashboard_activity = desktop(home, fixture, service_setup=True)
+                assert dashboard_activity['history_binding'] == dashboard_binding
+                print('Separate dashboard process: inventory available, gateway history unavailable via REST')
+                return
             desktop(home, fixture)
             setup_cli(fixture, home / 'plugins' / 'central-brain', credential, omit_scope=omit_scope)
-            desktop(home, fixture, service_setup=True)
-            native_hooks(fixture)
+            activity = desktop(home, fixture, service_setup=True)
+            native_hooks(fixture, activity['history_binding'])
+            fixture.mode = 'hits'
+            desktop(home, fixture, service_setup=True, history_status='available')
+            if index == 1:
+                subprocess.run([sys.executable, str(Path(__file__).resolve()), str(index), activity['history_binding']],
+                               check=True, timeout=25)
             assert grants
     finally:
         server.shutdown()
@@ -427,4 +468,4 @@ def main():
 
 
 if __name__ == '__main__':
-    child(int(sys.argv[1])) if len(sys.argv) == 2 else main()
+    child(int(sys.argv[1]), dashboard_binding=sys.argv[2] if len(sys.argv) == 3 else None) if len(sys.argv) > 1 else main()

@@ -1,5 +1,7 @@
 # Central Brain Auto-Recall
 
+Desktop Recent activity keeps up to ten recall results in memory for the current gateway or plugin host and the checked profile binding. Each entry includes the time, status, hit count, and verified page IDs, titles, and links. Queries, prompt context, excerpts, and exception details are excluded. The history clears when its host restarts. A separate dashboard process may need the authenticated gateway RPC to read it.
+
 Enable **Auto-Recall** in Desktop setup or `hermes memory setup central-brain` if you want current-turn source links from the selected Confluence space. Auto-Write does not have to be enabled. Specify a Hermes ranker provider/model and authorize it through the [Hermes LLM gate](OBSERVATION-WRITER.md#Admission-and-model-routes). Apply, restart any gateway, and start a new session.
 
 Recall reads only through the OAuth service account checked for the profile. Old connector profiles must be set up again before recall runs. It never switches credentials after an authorization, tenant or pagination failure. A publication hold does not by itself block independently verified recall.
