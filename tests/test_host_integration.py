@@ -29,6 +29,12 @@ CFG = replace(WRITER_CFG, target=replace(WRITER_CFG.target, binding=SERVICE))
 SELECTION = {'transport': 'service_account', 'identity': 'codex', 'site': SERVICE.site}
 OWNER = ('owner', None, None, None, None)
 FOREGROUND_MEMORY = {'session_id': 'session', 'write_origin': 'assistant_tool', 'execution_context': 'foreground'}
+
+
+class ConfigBackendUnavailable(SystemExit):
+    pass
+
+
 def module(name, **members):
     result = ModuleType(name)
     vars(result).update(members)
@@ -77,6 +83,8 @@ class HostTests(unittest.TestCase):
             'fastapi': module('fastapi', APIRouter=Router, Depends=lambda fn: fn, Request=object, Response=object),
             'hermes_constants': module('hermes_constants', get_hermes_home=self.home_call),
             'hermes_cli': module('hermes_cli', __path__=[]),
+            'hermes_cli.kanban_db': module('hermes_cli.kanban_db', kanban_db_path=lambda: self.home / 'board.db'),
+            'hermes_cli.config_backend': module('hermes_cli.config_backend', ConfigBackendUnavailable=ConfigBackendUnavailable),
             'hermes_cli.profiles': module('hermes_cli.profiles', current_profile_name=lambda: 'default'),
             'hermes_cli.config': module('hermes_cli.config', _CONFIG_LOCK=nullcontext(), _path_write_lock=lambda *_: nullcontext(),
                                         load_config=self.load_config, save_config=self.save_config, get_config_path=lambda: self.path),
@@ -453,7 +461,7 @@ class HostTests(unittest.TestCase):
         after = self.read_config()['memory']
         for key in ('central_brain_verified_settings', 'central_brain_setup_generation', 'service_accounts'):
             self.assertEqual(previous[key], after[key])
-        self.assertEqual(outbox.flush('binding', 'session', {}.setdefault), 0)
+        self.assertEqual(outbox.flush('binding', {}.setdefault), 0)
         self.assertEqual(setting({'enabled': True}, OWNER), {'result': 'saved', 'enabled': True})
         with patch.object(self.save_config, 'side_effect', lambda _: None):
             self.assertEqual(setting({'enabled': False}, OWNER)['result'], 'unknown')
@@ -472,15 +480,85 @@ class HostTests(unittest.TestCase):
         with patch.object(brain._collection, 'flush') as flush:
             brain.on_pre_compress([])
             brain.on_session_end([])
-            self.assertEqual([call.args for call in flush.call_args_list], [('session',), ('session',)])
+            self.assertEqual([call.args for call in flush.call_args_list], [(), ()])
         self.home_call.return_value = self.home / 'different'
         self.assertFalse(brain._collect_enabled())
+        with patch.object(brain._collection, 'flush') as flush:
+            brain.on_session_end([])
+            flush.assert_not_called()
         self.home_call.return_value = self.home
         with patch.object(plugin, 'configured', side_effect=plugin.SetupError('fixture')) as read:
             self.assertFalse(brain._collect_enabled())
             read.assert_called_once_with()
         with patch.object(plugin, 'configured', return_value=(brain.config, 'older-generation')):
             self.assertFalse(brain._collect_enabled())
+        changed = replace(brain.config, target=replace(brain.config.target, space_id='21'))
+        with patch.object(plugin, 'configured', return_value=(changed, brain._generation)):
+            self.assertFalse(brain._collect_enabled())
+
+    def test_collection_recovers_after_board_read_failure(self):
+        from test_auto_observe import SUBSTANTIAL, candidate
+        self.seed()
+        plugin = self.plugin()
+        brain = plugin.CentralBrain()
+        with patch.dict('os.environ', {'HERMES_KANBAN_TASK': 't_fixture'}), \
+                patch.object(plugin.auto_observe, 'current_task', return_value=SimpleNamespace(
+                    assignee='source', title='Fixture', idempotency_key=None)) as task, \
+                patch.object(plugin.auto_observe, 'create_card') as create:
+            brain.initialize('session', hermes_home=self.home, agent_context='primary')
+            brain.sync_turn(SUBSTANTIAL, candidate(), session_id='session')
+            task.side_effect = sqlite3.OperationalError('database is locked')
+            brain.on_pre_compress([])
+            create.assert_not_called()
+            self.assertEqual(plugin.activity.snapshot(brain._activity_key)['writes'][0]['reason'], 'handoff_deferred')
+            task.side_effect = None
+            brain.on_session_end([])
+            create.assert_called_once()
+            self.assertEqual(create.call_args.kwargs['board'], self.home / 'board.db')
+
+    def test_new_generation_drains_same_binding_abandoned_session(self):
+        from test_auto_observe import SUBSTANTIAL, candidate
+        self.seed()
+        plugin = self.plugin()
+        previous = plugin.CentralBrain()
+        with patch.dict('os.environ', {'HERMES_KANBAN_TASK': ''}), \
+                patch.object(plugin.auto_observe, 'create_card') as create:
+            previous.initialize('abandoned', hermes_home=self.home, agent_context='primary')
+            previous.sync_turn(SUBSTANTIAL, candidate(), session_id='abandoned')
+            self.seed(central_brain_setup_generation='b' * 32)
+            fresh = plugin.CentralBrain()
+            fresh.initialize('next-session', hermes_home=self.home, agent_context='primary')
+            previous.on_session_end([])
+            create.assert_not_called()
+            mirror = plugin.activity.read_mirror(self.home, fresh._activity_key)
+            self.assertEqual(mirror['writes'][0]['reason'], 'handoff_deferred')
+            fresh.on_pre_compress([])
+            fresh.on_session_end([])
+            create.assert_called_once()
+            self.assertEqual(plugin.activity.snapshot(fresh._activity_key)['writes'][0]['reason'], 'kanban_created')
+
+    def test_unreadable_config_preserves_pending_until_explicit_opt_out(self):
+        from test_auto_observe import SUBSTANTIAL, candidate
+        self.seed()
+        plugin = self.plugin()
+        brain = plugin.CentralBrain()
+        with patch.dict('os.environ', {'HERMES_KANBAN_TASK': ''}), \
+                patch.object(plugin.auto_observe, 'create_card') as create:
+            brain.initialize('session', hermes_home=self.home, agent_context='primary')
+            brain.sync_turn(SUBSTANTIAL, candidate(), session_id='session')
+            with patch('hermes_cli.config.load_config', side_effect=ConfigBackendUnavailable('fixture')):
+                brain.on_pre_compress([])
+            mirror = plugin.activity.read_mirror(self.home, brain._activity_key)
+            self.assertEqual(mirror['writes'][0]['reason'], 'handoff_deferred')
+            with closing(sqlite3.connect(brain._collection.outbox.path)) as db:
+                self.assertEqual(db.execute('SELECT count(payload) FROM packages').fetchone(), (1,))
+            config = self.read_config()
+            config['memory']['central-brain']['features']['auto_observe'] = False
+            self.save_config(config)
+            brain.on_session_end([])
+            with closing(sqlite3.connect(brain._collection.outbox.path)) as db:
+                self.assertEqual(db.execute('SELECT count(payload) FROM packages').fetchone(), (0,))
+            create.assert_not_called()
 
     def test_overview_is_read_only_and_counts_labeled_pages_and_the_whole_space(self):
         self.seed()

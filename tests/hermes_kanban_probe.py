@@ -68,7 +68,7 @@ def main():
                 return []
 
             def on_pre_compress(self, messages):
-                outbox.flush('fixture', 'session', self.create)
+                outbox.flush('fixture', self.create)
                 return ''
 
             def create(self, key, body):

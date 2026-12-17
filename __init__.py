@@ -82,7 +82,8 @@ class CentralBrain(MemoryProvider):
         self._activity_key = activity.binding_key(scope, config.target, generation)
         activity.attach(scope.profile_home, self._activity_key)
         self._agent_context = kwargs.get('agent_context')
-        self._collection = auto_observe.Collection(home, self._activity_key, self._collect_enabled, self._record_write,
+        queue_binding = activity.binding_key(scope, config.target, None)
+        self._collection = auto_observe.Collection(home, queue_binding, self._collection_state, self._record_collection,
                                                    destination=auto_observe.destination_key(config.target),
                                                    guard=config_edit_lock)
         self._mirror_opted_in = memory_mirror_opt_in()
@@ -148,6 +149,19 @@ class CentralBrain(MemoryProvider):
 
     def _record_write(self, source, result, reason, page_id=None):
         activity.write(self.scope.profile_home, self._activity_key, self.config.target.site, source, result, reason, page_id)
+
+    def _record_collection(self, source, result, reason):
+        # A stale provider can defer work after Apply. Put this content-free
+        # diagnostic in the current activity view, not the old generation's mirror.
+        try:
+            config, generation = configured()
+        except (SetupError, OSError):
+            self._record_write(source, result, reason)
+            return
+        scope = self.scope
+        assert scope is not None
+        key = activity.binding_key(scope, config.target, generation)
+        activity.write(scope.profile_home, key, config.target.site, source, result, reason)
 
     def _private_write(self, source):
         _log_privacy_skip('memory mirror' if source == 'mirror' else source)
@@ -269,18 +283,29 @@ class CentralBrain(MemoryProvider):
         self._flush_observations()
 
     def _flush_observations(self):
-        if self._collection is not None:
-            self._collection.flush(self._mirror_session)
+        if self._collection is not None and get_hermes_home().resolve() == self._collection.outbox.path.parent:
+            self._collection.flush()
 
     def _collect_enabled(self):
-        if (self._agent_context != 'primary' or not self._active()
-                or get_hermes_home().resolve() != Path(self.scope.profile_home) or not auto_observe.collect_here()):
-            return False
+        return self._collection_state() is True
+
+    def _collection_state(self):
+        """False is an explicit opt-out; None defers without dropping any briefs."""
+        scope, bound = self.scope, self.config
+        if self._agent_context != 'primary' or not self._active():
+            return None
+        assert scope is not None and bound is not None
+        if get_hermes_home().resolve() != Path(scope.profile_home):
+            return None
         try:
             config, generation = configured()
         except (SetupError, OSError):
+            return None
+        if config.features.auto_observe is False:
             return False
-        return generation == self._generation and config.target == self.config.target and config.features.auto_observe
+        if generation == self._generation and config.target == bound.target and auto_observe.collect_here():
+            return True
+        return None
 
     def shutdown(self) -> None:
         self._generation = None

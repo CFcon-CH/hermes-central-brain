@@ -132,7 +132,7 @@ class BrainCardTest(unittest.TestCase):
         self.assertIsNone(reason)
         self.assertTrue(outbox.enqueue('binding', 'session', findings, auto.destination_key(self.target)))
         cards = {}
-        outbox.flush('binding', 'session', cards.setdefault)
+        outbox.flush('binding', cards.setdefault)
         key, body = next(iter(cards.items()))
         self.task = SimpleNamespace(idempotency_key=key, body=body, assignee='brain', title=auto.TITLE, status='running',
                                     model_override=None, provider_override=None, current_run_id=2, claim_lock='test-claim')

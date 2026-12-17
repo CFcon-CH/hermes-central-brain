@@ -20,7 +20,8 @@ class CollectionTest(unittest.TestCase):
         self.home = Path(self.enterContext(TemporaryDirectory()))
         self.enabled = True
         self.record, self.create = Mock(), Mock()
-        self.turn = auto.Collection(self.home, 'binding', lambda: self.enabled, self.record)
+        self.board = self.home / 'board.db'
+        self.turn = auto.Collection(self.home, 'binding', lambda: self.enabled, self.record, board=lambda: self.board)
 
     def post(self, ask, reply='Unmarked private codename Velvet Umbrella.'):
         auto.post_turn(ask, session_id='session', user_message=SUBSTANTIAL,
@@ -33,8 +34,8 @@ class CollectionTest(unittest.TestCase):
         self.post(ask)
         ask.assert_called_once()
         self.create.assert_not_called()
-        self.turn.flush('session', self.create)
-        self.turn.flush('session', self.create)
+        self.turn.flush(self.create)
+        self.turn.flush(self.create)
         self.create.assert_called_once()
         body = self.create.call_args.args[1]
         self.assertIn(FINDING, body)
@@ -45,15 +46,47 @@ class CollectionTest(unittest.TestCase):
     def test_opt_out_discards_pending_candidate(self):
         self.turn.sync('session', SUBSTANTIAL, candidate())
         self.enabled = False
-        self.turn.flush('session', self.create)
+        self.turn.flush(self.create)
         self.enabled = True
-        self.turn.flush('session', self.create)
+        self.turn.flush(self.create)
         self.create.assert_not_called()
 
     def test_opt_out_with_no_queue_does_not_create_a_file(self):
         self.enabled = False
-        self.turn.flush('session', self.create)
+        self.turn.flush(self.create)
         self.assertFalse(self.turn.outbox.path.exists())
+
+    def test_explicit_opt_out_without_outbox_does_not_create_one(self):
+        auto.Outbox(self.home).discard_pending()
+        self.assertFalse(auto.Outbox(self.home).path.exists())
+
+    def test_unreadable_state_defers_without_discarding_pending_candidate(self):
+        self.turn.sync('session', SUBSTANTIAL, candidate())
+        self.enabled = None
+        self.turn.flush(self.create)
+        self.create.assert_not_called()
+        self.record.assert_called_once_with('auto_observe', 'failed', 'handoff_deferred')
+        self.enabled = True
+        self.turn.flush(self.create)
+        self.create.assert_called_once()
+
+    def test_pending_expiry_is_reported_without_a_card(self):
+        with patch.object(auto, 'time', SimpleNamespace(time=lambda: 100)):
+            self.turn.sync('crashed-session', SUBSTANTIAL, candidate())
+        with patch.object(auto, 'time', SimpleNamespace(time=lambda: 101 + auto.TTL)):
+            self.turn.flush(self.create)
+            self.turn.flush(self.create)
+        self.create.assert_not_called()
+        self.record.assert_called_once_with('auto_observe', 'failed', 'expired')
+
+    def test_pending_candidate_cannot_move_to_a_different_board(self):
+        self.turn.sync('crashed-session', SUBSTANTIAL, candidate())
+        original, self.board = self.board, self.home / 'other.db'
+        self.turn.flush(self.create)
+        self.create.assert_not_called()
+        self.board = original
+        self.turn.flush(self.create)
+        self.create.assert_called_once()
 
     def test_bot_context_never_nudges(self):
         ask = Mock()
@@ -114,10 +147,10 @@ class CollectionTest(unittest.TestCase):
             self.turn.sync('session', SUBSTANTIAL, candidate())
         self.record.assert_called_with('auto_observe', 'skipped', 'outbox_unavailable')
         self.create.side_effect = OSError('synthetic')
-        self.turn.flush('session', self.create)
+        self.turn.flush(self.create)
         self.record.assert_called_with('auto_observe', 'failed', 'handoff_unavailable')
         self.create.side_effect = None
-        self.turn.flush('session', self.create)
+        self.turn.flush(self.create)
         self.record.assert_called_with('auto_observe', 'handed_over', 'kanban_created')
 
 
@@ -149,9 +182,9 @@ class BoardGuardTest(unittest.TestCase):
 
     def test_native_adapter_reuses_even_archived_transaction_row(self):
         path = Path(self.enterContext(TemporaryDirectory())) / 'fixture.db'
-        def connect():
-            return sqlite3.connect(path)
-        with closing(connect()) as db:
+        def connect(board):
+            return sqlite3.connect(board)
+        with closing(connect(path)) as db:
             db.execute('CREATE TABLE tasks (id TEXT, idempotency_key TEXT, created_at INT)')
 
         def create(db, **kwargs):
@@ -162,8 +195,8 @@ class BoardGuardTest(unittest.TestCase):
         kb = module('hermes_cli.kanban_db', create_task=creator, write_txn=lambda db: db)
         with patch.dict(sys.modules, {'hermes_cli': module('hermes_cli', kanban_db=kb),
                                       'hermes_cli.kanban_db_connect': module('hermes_cli.kanban_db_connect', connect=connect)}):
-            self.assertEqual(auto.create_card('key', 'approved body'), 't_fixture')
-            self.assertEqual(auto.create_card('key', 'approved body'), 't_fixture')
+            self.assertEqual(auto.create_card('key', 'approved body', board=path), 't_fixture')
+            self.assertEqual(auto.create_card('key', 'approved body', board=path), 't_fixture')
         self.assertEqual(creator.call_args.kwargs, {'title': auto.TITLE, 'body': 'approved body', 'assignee': 'brain',
                                                    'workspace_kind': 'scratch', 'idempotency_key': 'key'})
         creator.assert_called_once()
