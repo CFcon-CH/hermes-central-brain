@@ -94,7 +94,11 @@ def report_connection_failure(reason):
 
 def memory_config():
     from hermes_cli.config import load_config
-    memory = load_config().get('memory')
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    try:
+        memory = load_config().get('memory')
+    except ConfigBackendUnavailable:
+        raise SetupError('profile_config_unavailable') from None
     if not isinstance(memory, dict):
         raise SetupError('Central Brain is not configured')
     return memory

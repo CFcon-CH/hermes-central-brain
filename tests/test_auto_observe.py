@@ -1,5 +1,7 @@
 from tempfile import TemporaryDirectory
 from pathlib import Path
+import sqlite3
+from contextlib import closing
 import unittest
 from unittest.mock import patch
 
@@ -59,7 +61,7 @@ class AutoObserveTest(unittest.TestCase):
             later = (('relayed', 'The later verification had independent results.'),)
             self.assertTrue(outbox.enqueue('scope', 'session', first))
             self.assertFalse(outbox.enqueue('scope', 'session', later))
-            self.assertEqual(outbox.flush('scope', 'session', {}.setdefault), 1)
+            self.assertEqual(outbox.flush('scope', {}.setdefault), 1)
             self.assertTrue(outbox.enqueue('scope', 'session', later))
 
     def test_retry_after_external_commit_does_not_recreate_package(self):
@@ -75,14 +77,29 @@ class AutoObserveTest(unittest.TestCase):
                 raise OSError('synthetic failure after commit')
 
             with self.assertRaises(OSError):
-                outbox.flush('scope-a', 'session-a', create_then_disconnect)
-            self.assertEqual(outbox.flush('scope-b', 'session-a', cards.setdefault), 0)
-            self.assertEqual(outbox.flush('scope-a', 'session-b', cards.setdefault), 0)
-            self.assertEqual(auto_observe.Outbox(Path(root)).flush('scope-a', 'session-a', cards.setdefault), 1)
-            self.assertEqual(outbox.flush('scope-a', 'session-a', cards.setdefault), 0)
+                outbox.flush('scope-a', create_then_disconnect)
+            self.assertEqual(outbox.flush('scope-b', cards.setdefault), 0)
+            self.assertEqual(auto_observe.Outbox(Path(root)).flush('scope-a', cards.setdefault), 1)
+            self.assertEqual(outbox.flush('scope-a', cards.setdefault), 0)
             self.assertFalse(outbox.enqueue('scope-a', 'session-a', findings))
             self.assertEqual(len(cards), 1)
             body = next(iter(cards.values()))
             self.assertIn(FINDING, body)
             self.assertNotIn('Velvet Umbrella', body)
             self.assertNotIn(b'Velvet Umbrella', outbox.path.read_bytes())
+
+    def test_unscoped_preview_rows_are_not_delivered(self):
+        with TemporaryDirectory() as root:
+            outbox = auto_observe.Outbox(Path(root))
+            with closing(sqlite3.connect(outbox.path)) as db, db:
+                db.execute('CREATE TABLE packages (key TEXT PRIMARY KEY, session TEXT NOT NULL, created REAL NOT NULL, payload TEXT)')
+                db.execute('INSERT INTO packages VALUES (?, ?, ?, ?)', ('old', 'session-digest', 100, '{}'))
+            with patch.object(auto_observe.time, 'time', return_value=101):
+                self.assertTrue(outbox.enqueue('scope', 'session', (('measured', FINDING),)))
+                self.assertEqual(outbox.flush('scope', {}.setdefault), 1)
+            with closing(sqlite3.connect(outbox.path)) as db:
+                self.assertEqual(db.execute('SELECT payload FROM packages WHERE key=?', ('old',)).fetchone(), ('{}',))
+            with patch.object(auto_observe.time, 'time', return_value=102 + auto_observe.TTL):
+                self.assertEqual(outbox.flush('scope', {}.setdefault), 0)
+            with closing(sqlite3.connect(outbox.path)) as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM packages').fetchone(), (0,))

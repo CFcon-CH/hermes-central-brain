@@ -7,6 +7,7 @@ import sys
 import time
 from contextlib import closing, nullcontext
 from contextvars import ContextVar
+from functools import partial
 from types import ModuleType
 
 from .observation_runtime import Journal
@@ -156,11 +157,17 @@ def collect_here():
             and not (task.idempotency_key or '').startswith(KEY_PREFIX))
 
 
-def create_card(key, body):
+def board_path():
+    from hermes_cli.kanban_db import kanban_db_path
+
+    return kanban_db_path().resolve()
+
+
+def create_card(key, body, *, board=None):
     from hermes_cli import kanban_db
     from hermes_cli.kanban_db_connect import connect
 
-    with closing(connect()) as db, kanban_db.write_txn(db):
+    with closing(connect(board)) as db, kanban_db.write_txn(db):
         # The native idempotency check excludes archived rows. A retry after a
         # successful external commit must also reuse those, without redispatch.
         row = db.execute('SELECT id FROM tasks WHERE idempotency_key=? ORDER BY created_at, id LIMIT 1',
@@ -172,12 +179,24 @@ def create_card(key, body):
 class Outbox(Journal):
     """One bounded SQLite outbox per profile; acknowledged payloads are gone."""
 
-    def __init__(self, profile):
+    def __init__(self, profile, on_expired=None):
         self._path = profile / 'central-brain-outbox.sqlite3'
+        self.on_expired = on_expired
 
     def _prepare(self, db):
+        db.execute('BEGIN IMMEDIATE')
         db.execute('CREATE TABLE IF NOT EXISTS packages ('
-                   'key TEXT PRIMARY KEY, session TEXT NOT NULL, created REAL NOT NULL, payload TEXT)')
+                   'key TEXT PRIMARY KEY, session TEXT NOT NULL, created REAL NOT NULL, payload TEXT, scope TEXT)')
+        if 'scope' not in {column[1] for column in db.execute('PRAGMA table_info(packages)')}:
+            # Preview rows have no provable binding/board scope. Let them expire rather than rerouting them.
+            db.execute('ALTER TABLE packages ADD COLUMN scope TEXT')
+
+    def _prune(self, db, now):
+        cutoff = (now - TTL,)
+        expired = db.execute('DELETE FROM packages WHERE created < ? AND payload IS NOT NULL', cutoff).rowcount
+        if expired and self.on_expired is not None:
+            self.on_expired()
+        db.execute('DELETE FROM packages WHERE created < ?', cutoff)
 
     def enqueue(self, scope, session, findings, destination=None):
         if not _valid_findings(findings):
@@ -189,19 +208,18 @@ class Outbox(Journal):
         now = time.time()
         with self.transaction() as db:
             self._prepare(db)
-            db.execute('DELETE FROM packages WHERE created < ?', (now - TTL,))
-            changed = db.execute('INSERT OR IGNORE INTO packages SELECT ?, ?, ?, ? '
+            self._prune(db, now)
+            changed = db.execute('INSERT OR IGNORE INTO packages SELECT ?, ?, ?, ?, ? '
                                  'WHERE (SELECT count(*) FROM packages WHERE payload IS NOT NULL) < ?',
-                                 (key, session, now, payload, MAX_PENDING)).rowcount
+                                 (key, session, now, payload, scope, MAX_PENDING)).rowcount
         return changed == 1
 
-    def flush(self, scope, session, create):
-        session = _hash((scope, session))
+    def flush(self, scope, create):
         with self.transaction() as db:
             self._prepare(db)
-            db.execute('DELETE FROM packages WHERE created < ?', (time.time() - TTL,))
-            pending = db.execute('SELECT key, payload FROM packages WHERE session=? AND payload IS NOT NULL '
-                                 'ORDER BY created, key', (session,)).fetchall()
+            self._prune(db, time.time())
+            pending = db.execute('SELECT key, payload FROM packages WHERE scope=? AND payload IS NOT NULL '
+                                 'ORDER BY created, key', (scope,)).fetchall()
         for key, payload in pending:
             create(key, _CARD_INSTRUCTION + payload)
             with self.transaction() as db:
@@ -210,21 +228,26 @@ class Outbox(Journal):
                            'ORDER BY created DESC, key DESC LIMIT -1 OFFSET ?)', (MAX_PENDING,))
         return len(pending)
 
-    def discard_pending(self, *, session=None):
+    def discard_pending(self):
         if self.path.exists():
             with self.transaction() as db:
                 self._prepare(db)
-                if session is None:
-                    db.execute('DELETE FROM packages WHERE payload IS NOT NULL')
-                else:
-                    db.execute('DELETE FROM packages WHERE payload IS NOT NULL AND session=?', (session,))
+                db.execute('DELETE FROM packages WHERE payload IS NOT NULL')
 
 
 class Collection:
-    def __init__(self, home, scope, enabled, record, *, destination=None, guard=nullcontext):
-        self.outbox, self.scope, self.enabled, self.record = Outbox(home), scope, enabled, record
+    def __init__(self, home, scope, state, record, *, destination=None, guard=nullcontext, board=board_path):
+        self.outbox = Outbox(home, partial(record, 'auto_observe', 'failed', 'expired'))
+        self.scope, self.state, self.record = scope, state, record
         self.destination = destination
         self.guard = guard
+        self.board = board
+
+    def enabled(self):
+        return self.state() is True
+
+    def _scope(self, board):
+        return _hash((self.scope, os.path.normcase(str(board))))
 
     def start(self, session, skip):
         _turn_state.turn.set(None if skip else [self, session, False])
@@ -243,20 +266,27 @@ class Collection:
                 if not self.enabled():
                     return
                 if reason is None:
-                    if self.outbox.enqueue(self.scope, session, findings, self.destination):
+                    if self.outbox.enqueue(self._scope(self.board()), session, findings, self.destination):
                         return
                     reason = 'duplicate_or_queue_full'
         except (ObservationError, OSError):
             reason = 'outbox_unavailable'
         self.record('auto_observe', 'skipped', reason)
 
-    def flush(self, session, create=create_card):
+    def flush(self, create=None):
         try:
             with self.guard():
-                if not self.enabled():
-                    self.outbox.discard_pending(session=_hash((self.scope, session)))
+                if not self.outbox.path.exists():
                     return
-                if self.outbox.path.exists() and self.outbox.flush(self.scope, session, create):
+                state = self.state()
+                if state is False:
+                    self.outbox.discard_pending()
+                    return
+                if state is not True:
+                    self.record('auto_observe', 'failed', 'handoff_deferred')
+                    return
+                board = self.board()
+                if self.outbox.flush(self._scope(board), create or partial(create_card, board=board)):
                     self.record('auto_observe', 'handed_over', 'kanban_created')
         except Exception:
             self.record('auto_observe', 'failed', 'handoff_unavailable')

@@ -393,8 +393,10 @@ def native_auto_observe(manager, provider):
             invoke_hook('post_llm_call', session_id=SESSION, user_message=QUERY,
                         assistant_response='Unmarked private codename Velvet Umbrella.', side_question_token='fixture-lease')
         assert ask.call_count == 1, 'Expected one leased same-agent nudge'
+        manager.on_session_switch('fixture-next-session')
         assert manager.on_pre_compress([]) == ''
         manager.on_session_end([])
+        manager.on_session_switch(SESSION)
         with closing(connect(db)) as board:
             card, = board.execute('SELECT id, assignee, status, model_override, provider_override, body FROM tasks')
             assert tuple(card)[1:5] == ('brain', 'ready', None, None)
@@ -402,7 +404,8 @@ def native_auto_observe(manager, provider):
             claim = kanban_db.claim_task(board, card['id'], expect_assignee='brain')
             assert claim is not None
         assert b'Velvet Umbrella' not in provider._collection.outbox.path.read_bytes()
-        print(f'Native selected provider and post-turn hook: {card["id"]}, brain, ready, no overrides; one card')
+        print(f'Native selected provider and post-turn hook: {card["id"]}, brain, ready, no overrides; '
+              'one card delivered after session switch')
         with patch.dict(os.environ, {'HERMES_PROFILE_NAME': 'brain', 'HERMES_KANBAN_TASK': claim.id,
                                      'HERMES_KANBAN_RUN_ID': str(claim.current_run_id),
                                      'HERMES_KANBAN_CLAIM_LOCK': claim.claim_lock}):
