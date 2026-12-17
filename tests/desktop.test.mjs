@@ -164,7 +164,8 @@ test('the status chip compacts large counts and warns when a connected count is 
 
 test('overview displays three activity lists, links via the OS, and distinguishes missing history', async () => {
   const open = [];
-  globalThis.gatewayRequest = async () => { throw new Error('fixture authority unavailable'); };
+  let rpcLoads = 0;
+  globalThis.gatewayRequest = async () => { rpcLoads++; throw new Error('fixture authority unavailable'); };
   const ui = fixture({ overview: () => overview, activity: () => activityData }, Settings,
     { openExternal: async (url) => open.push(url) });
   ui.draw();
@@ -185,7 +186,8 @@ test('overview displays three activity lists, links via the OS, and distinguishe
 
   for (const [history, label] of [
     [{ status: 'unavailable' }, 'Gateway activity is unavailable'],
-    [{ status: 'available', recalls: [], writes: [] }, 'No activity since the gateway started'],
+    [{ status: 'available', recalls: [], writes: [] }, 'No activity recorded'],
+    [{ status: 'available', recalls: [], writes: [], no_activity_since_setup: true }, 'No activity recorded since setup'],
   ]) {
     const view = fixture({ overview: () => overview, activity: () => ({ ...activityData, history }) }, Settings);
     view.draw();
@@ -195,6 +197,7 @@ test('overview displays three activity lists, links via the OS, and distinguishe
     view.text(label);
     view.unmount();
   }
+  assert.equal(rpcLoads, 1, 'only an unavailable route result should trigger RPC');
 });
 
 for (const [scenario, error, notStarted] of [

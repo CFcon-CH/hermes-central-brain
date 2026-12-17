@@ -244,7 +244,7 @@ def _observation_pages(destination):
 @router.get('/activity')
 def activity(owner: Owner):
     deadline = monotonic() + _overview_read_seconds
-    result = {'connection': 'unconfigured', 'history': activity_store.snapshot(),
+    result = {'connection': 'unconfigured', 'history': {'status': 'unavailable'},
               'managed_pages': {'reason': 'connection_not_verified'}, 'observations': {'reason': 'connection_not_verified'}}
     try:
         try:
@@ -264,7 +264,7 @@ def activity(owner: Owner):
         observations = _cached_overview((key, owner, 'activity_observations'),
                                         partial(probe, partial(_observation_pages, destination)), _activity_reason)
         return {'connection': 'connected', 'managed_pages': managed, 'observations': observations,
-                'history_binding': key, 'history': activity_store.snapshot(key)}
+                'history_binding': key, 'history': activity_store.read_mirror(scope.profile_home, key)}
     except Exception as error:
         return result | {'connection': 'error', 'reason': _activity_reason(error)}
 

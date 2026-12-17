@@ -133,7 +133,8 @@ class HostTests(unittest.TestCase):
         api = self.dashboard()
         result = api.router.routes['/setup/activity'](OWNER)
         self.assertEqual(result['connection'], 'connected')
-        self.assertEqual(result['history'], {'status': 'unavailable'})
+        self.assertEqual(result['history'], {'status': 'available', 'recalls': [], 'writes': [],
+                                             'no_activity_since_setup': True})
         self.assertEqual(result['managed_pages'], {'total': 0})
         self.assertEqual(result['observations'], {'total': 0, 'newest': None, 'pages': []})
         self.save_config.assert_not_called()
@@ -245,8 +246,8 @@ class HostTests(unittest.TestCase):
         plugin, api = self.plugin(), self.dashboard()
         endpoint = api.router.routes['/setup/activity']
         dashboard = endpoint(OWNER)
-        unavailable = {'status': 'unavailable'}
-        self.assertEqual(dashboard['history'], unavailable)
+        empty = {'status': 'available', 'recalls': [], 'writes': [], 'no_activity_since_setup': True}
+        self.assertEqual(dashboard['history'], empty)
         plugin.register(self.context)
         _, handler = self.context.register_rpc.call_args.args
         params = {'binding': dashboard['history_binding']}
@@ -259,7 +260,7 @@ class HostTests(unittest.TestCase):
         self.assertEqual(handler(params, session_id=None), {'status': 'available', 'recalls': [], 'writes': []})
         self.dispatch.assert_not_called()
         self.save_config.assert_not_called()
-        self.assertEqual(endpoint(OWNER)['history'], unavailable)
+        self.assertEqual(endpoint(OWNER)['history'], empty)
 
     def test_activity_rpc_requires_the_current_verified_binding_before_a_producer_attaches(self):
         self.seed()
@@ -282,17 +283,23 @@ class HostTests(unittest.TestCase):
         self.save_config(settings)
         self.assertEqual(handler(current_params, session_id=None), unavailable)
 
-    def test_activity_history_is_shared_between_loader_namespaces_and_only_matching_rpc_binding(self):
+    def test_activity_history_is_mirrored_between_loader_namespaces_and_only_matching_rpc_binding(self):
         self.seed()
         plugin, api = self.plugin(), self.dashboard()
         endpoint = api.router.routes['/setup/activity']
         brain = plugin.CentralBrain()
         brain.initialize('session', hermes_home=self.home, agent_context='primary')
+        mirror = self.home / 'central-brain' / 'activity.json'
+        self.assertTrue(mirror.is_file())
         self.assertEqual(endpoint(OWNER)['history'], {'status': 'available', 'recalls': [], 'writes': []})
         for i in range(11):
             brain.on_turn_start(i, '[no-recall] private fixture query')
             brain.prefetch('[no-recall] private fixture query', session_id='session')
         result = endpoint(OWNER)
+        payload = json.loads(mirror.read_text(encoding='utf-8'))
+        self.assertEqual(payload, {'binding': result['history_binding'], 'updated_at': payload['updated_at'],
+                                   'recalls': result['history']['recalls'], 'writes': []})
+        self.assertRegex(payload['updated_at'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')
         self.assertEqual(len(result['history']['recalls']), 10)
         item = result['history']['recalls'][0]
         self.assertEqual(item, {'time': item['time'], 'status': 'privacy_skip', 'count': 0, 'hits': []})
@@ -305,8 +312,29 @@ class HostTests(unittest.TestCase):
         with patch.object(plugin, 'configured', side_effect=OSError('fixture private')):
             self.assertEqual(handler({'binding': result['history_binding']}, session_id=None), {'status': 'unavailable'})
         self.seed(central_brain_setup_generation='b' * 32)
-        self.assertEqual(endpoint(OWNER)['history'], {'status': 'unavailable'})
+        self.assertEqual(endpoint(OWNER)['history'], {'status': 'unavailable', 'reason': 'activity_binding_mismatch'})
         self.assertEqual(handler({'binding': result['history_binding']}, session_id=None), {'status': 'unavailable'})
+
+    def test_activity_reports_corrupt_or_unreadable_mirror_without_exposing_details(self):
+        self.seed()
+        endpoint = self.dashboard().router.routes['/setup/activity']
+        key = endpoint(OWNER)['history_binding']
+        mirror = self.home / 'central-brain' / 'activity.json'
+        mirror.parent.mkdir()
+        expected = {'status': 'unavailable', 'reason': 'activity_mirror_unreadable'}
+        valid = {'binding': key, 'updated_at': '2026-12-16T00:00:00Z', 'recalls': [], 'writes': []}
+        recall = {'time': valid['updated_at'], 'status': 'hits', 'count': 1, 'hits': [None]}
+        write = {'time': valid['updated_at'], 'source': 'mirror', 'result': 'written', 'reason': 'published'}
+        invalid = ({'binding': None}, {'updated_at': None}, {'recalls': [None]}, {'recalls': [recall]},
+                   {'writes': [None]}, {'writes': {}}, {'writes': [write] * 11},
+                   {'writes': [write | {'page_id': '42'}]}, {'writes': [write | {'url': 'https://example.com'}]})
+        for payload in (b'{', b'\xff', b'[]', b'{}', *(json.dumps(valid | fields).encode() for fields in invalid)):
+            with self.subTest(payload=payload):
+                mirror.write_bytes(payload)
+                self.assertEqual(endpoint(OWNER)['history'], expected)
+        mirror.unlink()
+        mirror.mkdir()
+        self.assertEqual(endpoint(OWNER)['history'], expected)
 
     def test_activity_history_ignores_irrelevant_provider_turns(self):
         self.seed()
@@ -360,8 +388,10 @@ class HostTests(unittest.TestCase):
             replacement = plugin.CentralBrain()
             replacement.initialize('session', hermes_home=second, agent_context='primary')
             self.assertEqual(api.router.routes['/setup/activity'](OWNER)['history']['recalls'], [])
+        self.home_call.return_value = self.home
         self.save_config(previous)
-        self.assertEqual(api.router.routes['/setup/activity'](OWNER)['history'], {'status': 'unavailable'})
+        restored = api.router.routes['/setup/activity'](OWNER)
+        self.assertEqual(restored, result)
 
     def test_activity_records_actual_mirror_receipts_and_safe_writer_failures(self):
         fixture, brain = self.lifecycle_fixture()

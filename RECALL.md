@@ -1,6 +1,6 @@
 # Central Brain Auto-Recall
 
-Recent activity keeps only the last ten recall results for the checked profile binding in gateway memory. Each entry includes the time, status, hit count, and verified page IDs, titles, and links. Queries, prompt context, excerpts, and exception details are excluded. Restarting the gateway clears this history. If the dashboard runs in a separate process, Desktop reads recall history through its authenticated gateway connection, not the dashboard REST route.
+Recent activity keeps only the last ten recall results for the checked profile binding in the profile-local activity mirror. Each entry includes the time, status, hit count, and verified page IDs, titles, and links. Queries, prompt context, excerpts, and exception details are excluded. The dashboard REST route reads the same mirror even when the dashboard runs in a separate process. A gateway restart preserves history for the same binding.
 
 Enable **Auto-Recall** in Desktop setup or `hermes memory setup central-brain` if you want current-turn source links from the selected Confluence space. Auto-Write does not have to be enabled. Specify a Hermes ranker provider/model and authorize it through the [Hermes LLM gate](OBSERVATION-WRITER.md#Admission-and-model-routes). Apply, restart any gateway, and start a new session.
 
