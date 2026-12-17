@@ -29,6 +29,8 @@ def admit_memory_write(session, action, content, metadata, *, on_privacy_skip=No
     previous = None
     if action == 'replace':
         previous = metadata.get('previous_content')
+        if not isinstance(previous, str) or not previous.strip():
+            return None  # Without a previous entry, the binding is unknown, not absent.
         if not isinstance(content, str) or not content or content == previous:
             return None  # A missing post-patch payload is not evidence of a privacy-filtered replacement.
         if not safe_brief(previous):
