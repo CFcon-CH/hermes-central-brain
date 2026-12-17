@@ -1,5 +1,5 @@
 import { Badge, Button, Input, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, STATUSBAR_AREAS,
-  Switch, host, pluginSettingsHref, useValue } from '@hermes/plugin-sdk';
+  Switch, Tip, host, pluginSettingsHref, useValue } from '@hermes/plugin-sdk';
 import { useEffect, useRef, useState } from 'react';
 import { jsx, jsxs } from 'react/jsx-runtime';
 
@@ -615,34 +615,40 @@ function chipCount(value) {
 
 function BrainChip({ ctx, scope }) {
   const data = useActivity(ctx, scope);
+  const [open, setOpen] = useState(false);
   const missing = data?.connection === 'missing';
   const connected = data?.connection === 'connected';
   const historyStatus = data?.history?.status;
   const available = historyStatus === 'available';
   const recall = available && data.history.recalls[0];
   const write = available && data.history.writes[0];
-  const empty = historyStatus === 'not_started' ? historyNotStarted : available ? 'None' : 'Unavailable';
+  const noHistory = historyStatus === 'not_started' ? historyNotStarted : 'Unavailable';
   const written = displayCount(data?.managed_pages?.total);
   const observations = data?.observations;
   const observationCount = displayCount(observations?.total);
   const countsAvailable = written !== null && observationCount !== null;
-  const newest = observationCount === 0 ? 'None' : observations?.newest ? localActivityTime(observations.newest) : 'Unknown';
+  const newest = observationCount === 0 ? 'None' : observations?.newest ? localActivityTime(observations.newest) : 'Not loaded';
   const connection = connectionLabel(data);
-  const counts = [`Pages written: ${written ?? 'Unknown'}`, `Observation pages: ${observationCount ?? 'Unknown'}`];
-  const title = missing ? 'Central Brain is not enabled for this agent profile'
+  const counts = [`Pages written: ${written ?? 'Not loaded'}`, `Observation pages: ${observationCount ?? 'Not loaded'}`];
+  const details = missing ? ['Central Brain is not enabled for this agent profile']
     : [`Connection: ${connection}`, ...counts, `Newest observation: ${newest}`,
-    `Last recall: ${recall ? `${localActivityTime(recall.time)} · ${recallSummary(recall)}` : empty}`,
-    `Last write: ${write ? `${localActivityTime(write.time)} · ${writeSummary(write)}` : empty}`].join('\n');
+    `Last recall: ${recall ? `${localActivityTime(recall.time)} · ${recallSummary(recall)}` : available ? 'No recalls since setup' : noHistory}`,
+    `Last write: ${write ? `${localActivityTime(write.time)} · ${writeSummary(write)}` : available ? 'No writes since setup' : noHistory}`];
   const dotColor = missing ? 'var(--ui-text-quaternary)'
     : !connected ? 'var(--ui-red)' : countsAvailable ? 'var(--ui-success)' : 'var(--ui-status-warning, #d97706)';
-  return jsxs('button', { type: 'button', 'aria-label': missing ? title : ['Brain', connection, ...counts].join(', '), title,
-    'data-connection': connected ? 'connected' : 'unavailable',
-    className: 'whitespace-nowrap rounded px-1.5 text-xs font-medium',
-    onClick: () => host.navigate(pluginSettingsHref('central-brain', 'setup')), children: [
-      jsx('span', { 'aria-hidden': true, style: { display: 'inline-block', width: 8, height: 8, borderRadius: '50%',
-        marginInlineEnd: 6, verticalAlign: 'middle', backgroundColor: dotColor } }),
-      missing ? 'Brain' : `Brain ${chipCount(written)} · ${chipCount(observationCount)}`,
-    ] });
+  // Tip portals outside the bar and supplies the tooltip role, ARIA linkage, focus and Escape handling.
+  return jsx(Tip, { side: 'top', boundary: 'viewport', delayDuration: 0, open, onOpenChange: setOpen,
+    'aria-label': details.join('; '), label: details.map((line) => jsx('div', { children: line }, line)),
+    children: jsxs('button', { type: 'button', 'aria-label': missing ? details[0] : ['Brain', connection, ...counts].join(', '),
+      title: open ? undefined : details.join('\n'), 'data-connection': connected ? 'connected' : 'unavailable',
+      className: 'whitespace-nowrap rounded px-1.5 text-xs font-medium',
+      onMouseEnter: () => setOpen(true), onMouseLeave: () => setOpen(false),
+      onClick: () => host.navigate(pluginSettingsHref('central-brain', 'setup')), children: [
+        jsx('span', { 'aria-hidden': true, style: { display: 'inline-block', width: 8, height: 8, borderRadius: '50%',
+          marginInlineEnd: 6, verticalAlign: 'middle', backgroundColor: dotColor } }),
+        missing ? 'Brain' : `Brain ${chipCount(written)} · ${chipCount(observationCount)}`,
+      ] }),
+  });
 }
 
 function activityList(title, rows, empty, render) {
