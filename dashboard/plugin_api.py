@@ -223,9 +223,13 @@ def _observation_pages(destination):
     if len(rows) != min(total, activity_store.LIMIT):
         raise ValueError('Incomplete observation results')
     pages = []
+    seen = set()
     for row in rows:
         content = row['content']
         page_id = contracts.numeric_id(content['id'])
+        if page_id in seen:
+            raise ValueError('Duplicate observation ID')
+        seen.add(page_id)
         labels = search_v2.expanded_labels(content)
         title = ' '.join(content['title'][:255].split())
         if labels is None or not title:

@@ -186,6 +186,28 @@ class HostTests(unittest.TestCase):
         self.assertEqual(result['history'], {'status': 'unavailable'})
         self.assertNotIn('fixture-private', str(result))
 
+    def test_activity_rejects_duplicate_observation_ids(self):
+        self.seed()
+        endpoint = self.dashboard().router.routes['/setup/activity']
+        timestamp = '2026-12-16T12:30:00Z'
+        page = {'id': '42', 'type': 'page', 'status': 'current', 'space': SPACE,
+                'title': 'Offline observation', 'history': {'createdDate': timestamp},
+                'metadata': {'labels': {'start': 0, 'size': 0, 'results': []}}}
+
+        def read(name, params, request_id):
+            if name.endswith('__CQL_SEARCH') and 'type-observation' in params['cql']:
+                rows = [{'content': page, 'lastModified': timestamp},
+                        {'content': page | {'title': 'Duplicate row'}, 'lastModified': timestamp}]
+                return reply({'results': rows, 'size': 2, 'totalSize': 2, 'start': 0,
+                              '_links': {'base': CFG.target.site}})
+            return self.connector(name, params, request_id)
+
+        self.dispatch.side_effect = read
+        result = endpoint(OWNER)
+        self.assertEqual(result['connection'], 'connected')
+        self.assertEqual(result['managed_pages'], {'total': 0})
+        self.assertEqual(result['observations'], {'reason': 'confluence_response_invalid'})
+
     def test_activity_handles_unconfigured_saved_and_denied_connections(self):
         api = self.dashboard()
         endpoint = api.router.routes['/setup/activity']
@@ -215,6 +237,48 @@ class HostTests(unittest.TestCase):
                 result = api.router.routes['/setup/activity'](OWNER)
                 self.assertEqual(result['observations'], {'reason': 'confluence_response_invalid'})
                 api._overview_counts.clear()
+
+    def test_activity_rpc_returns_fresh_empty_history_without_attaching_a_producer(self):
+        self.seed()
+        plugin, api = self.plugin(), self.dashboard()
+        endpoint = api.router.routes['/setup/activity']
+        dashboard = endpoint(OWNER)
+        unavailable = {'status': 'unavailable'}
+        self.assertEqual(dashboard['history'], unavailable)
+        plugin.register(self.context)
+        _, handler = self.context.register_rpc.call_args.args
+        params = {'binding': dashboard['history_binding']}
+
+        self.dispatch.reset_mock()
+        history = handler(params, session_id=None)
+        self.assertEqual(history, {'status': 'available', 'recalls': [], 'writes': []})
+        history['recalls'].append({'status': 'fixture'})
+        history['writes'].append({'result': 'fixture'})
+        self.assertEqual(handler(params, session_id=None), {'status': 'available', 'recalls': [], 'writes': []})
+        self.dispatch.assert_not_called()
+        self.save_config.assert_not_called()
+        self.assertEqual(endpoint(OWNER)['history'], unavailable)
+
+    def test_activity_rpc_requires_the_current_verified_binding_before_a_producer_attaches(self):
+        self.seed()
+        plugin, api = self.plugin(), self.dashboard()
+        endpoint = api.router.routes['/setup/activity']
+        old_params = {'binding': endpoint(OWNER)['history_binding']}
+        plugin.register(self.context)
+        _, handler = self.context.register_rpc.call_args.args
+        unavailable = {'status': 'unavailable'}
+
+        for params in ({}, {'binding': 'different-binding'}):
+            with self.subTest(params=params):
+                self.assertEqual(handler(params, session_id=None), unavailable)
+
+        self.seed(central_brain_setup_generation='b' * 32)
+        self.assertEqual(handler(old_params, session_id=None), unavailable)
+        current_params = {'binding': endpoint(OWNER)['history_binding']}
+        settings = self.read_config()
+        del settings['memory']['central_brain_verified_settings']
+        self.save_config(settings)
+        self.assertEqual(handler(current_params, session_id=None), unavailable)
 
     def test_activity_history_is_shared_between_loader_namespaces_and_only_matching_rpc_binding(self):
         self.seed()

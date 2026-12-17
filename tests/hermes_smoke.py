@@ -303,6 +303,8 @@ def native_hooks(fixture, binding):
     }}
     config['plugins']['enabled'] = ['central-brain']
     save_config(config)
+    history = asyncio.run(read_authority_history(binding))
+    assert history == {'status': 'available', 'recalls': [], 'writes': []}, history
     provider = load_memory_provider('central-brain')
     assert provider is not None and provider.is_available()
     manager = MemoryManager()
@@ -368,7 +370,7 @@ def native_hooks(fixture, binding):
     manager.shutdown_all()
 
 
-async def authority_history(fixture, binding):
+async def read_authority_history(binding):
     from gateway.session_controls import AuthorityConnection
     from hermes_constants import get_hermes_home
 
@@ -379,7 +381,12 @@ async def authority_history(fixture, binding):
     denied = await reader.dispatch(request)
     assert denied['error']['data']['reason'] == 'permission_denied'
     response = await owner.dispatch(request)
-    history = response['result']
+    assert 'result' in response, response
+    return response['result']
+
+
+async def authority_history(fixture, binding):
+    history = await read_authority_history(binding)
     recall, = history['recalls']
     assert recall['status'] == 'hits' and recall['count'] == 1
     assert recall['hits'] == [{'id': '43', 'title': 'Gateway migration',
@@ -413,6 +420,8 @@ def child(index, *, dashboard_binding=None):
             if dashboard_binding is not None:
                 dashboard_activity = desktop(home, fixture, service_setup=True)
                 assert dashboard_activity['history_binding'] == dashboard_binding
+                assert dashboard_activity['history'] == {'status': 'unavailable'}
+                assert dashboard_activity['observations'] == {'total': 0, 'newest': None, 'pages': []}
                 print('Separate dashboard process: inventory available, gateway history unavailable via REST')
                 return
             desktop(home, fixture)
