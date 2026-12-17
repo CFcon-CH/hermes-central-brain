@@ -11,7 +11,8 @@ from threading import BoundedSemaphore, Lock
 from agent.memory_provider import MemoryProvider, RecallStatus, spawn_context_thread
 from hermes_constants import get_hermes_home
 
-from .central_brain.contracts import LEGACY_CONNECTOR_REMOVED, Scope, TurnEvidence, legacy_connector
+from .central_brain import activity
+from .central_brain.contracts import LEGACY_CONNECTOR_REMOVED, PublicationReceipt, Scope, TurnEvidence, legacy_connector
 from .central_brain.fact_journal import FactJournal
 from .central_brain.memory_mirror import admit_memory_write
 from .central_brain.mirror_publication import TrackedPublication
@@ -66,6 +67,7 @@ class CentralBrain(MemoryProvider):
         self._mirror_turn = False
         self._recall_checks = BoundedCalls(1)
         self._recall = None
+        self._activity_key = None
 
     def is_available(self) -> bool:
         try:
@@ -84,13 +86,16 @@ class CentralBrain(MemoryProvider):
         config, generation = configured()
         scope = Scope.bind(home, config.target)
         self.scope, self.config, self._generation = scope, config, generation
+        self._activity_key = activity.binding_key(scope, config.target, generation)
+        activity.attach(self._activity_key)
         self._agent_context = kwargs.get('agent_context')
         self._mirror_opted_in = memory_mirror_opt_in()
         self._mirror_session = session_id
         build = partial(_search_adapter, config, scope, self._ranker_complete, automatic=True)
         self._recall = TurnRecall(scope, session_id, build,
                                   enabled=config.features.recall, timeout=config.recall_timeout_seconds,
-                                  primary=kwargs.get('agent_context', 'primary') == 'primary', site=config.target.site)
+                                  primary=kwargs.get('agent_context', 'primary') == 'primary', site=config.target.site,
+                                  report=partial(activity.recall, self._activity_key, config.target.site))
 
     def sync_turn(self, user_content, assistant_content, *, session_id='', turn_author=None, messages=None):
         config, scope = self.config, self.scope
@@ -98,11 +103,12 @@ class CentralBrain(MemoryProvider):
                 or not isinstance(session_id, str) or not 0 < len(session_id) <= 512):
             return
         evidence = automatic_capture(self._agent_context, session_id, user_content, assistant_content, turn_author,
-                                     messages=messages, on_privacy_skip=partial(_log_privacy_skip, 'observation'))
+                                     messages=messages, on_privacy_skip=partial(self._private_write, 'observation'))
         if evidence is None:
             return
         if not self._writer_slots.acquire(blocking=False):
             logger.warning('Central Brain observation: writer_busy')
+            self._record_write('observation', 'skipped', 'writer_busy')
             return
         try:
             spawn_context_thread(self._run_writer, name='central-brain-writer',
@@ -110,15 +116,39 @@ class CentralBrain(MemoryProvider):
         except Exception:
             self._writer_slots.release()
             logger.warning('Central Brain observation: writer_start_failed')
+            self._record_write('observation', 'failed', 'writer_start_failed')
 
     def _run_writer(self, config, scope, session_id, turn_id, brief, disposition, legacy_turn_id):
         try:
-            _observe(config, scope, self._generation, session_id, turn_id, brief, disposition,
-                     self._writer_complete, self._ranker_complete, legacy_turn_id=legacy_turn_id, alive=self._active)
-        except Exception as error:
-            _log_writer_failure('observation', error)
+            self._publish_with_activity('observation', config, scope, self._generation, session_id, turn_id, brief,
+                                        disposition, legacy_turn_id=legacy_turn_id)
         finally:
             self._writer_slots.release()
+
+    def _publish_with_activity(self, source, config, *args, **kwargs):
+        record = partial(self._record_write, source)
+        try:
+            receipt = _observe(config, *args, self._writer_complete, self._ranker_complete, alive=self._active, **kwargs)
+        except Exception as error:
+            _log_writer_failure('memory mirror' if source == 'mirror' else source, error)
+            reason = {ObservationError: 'observation_rejected', SearchFailure: 'related_search_unavailable',
+                      ConnectionNeedsAttention: 'connection_needs_attention'}.get(type(error), 'writer_unavailable')
+            record('failed', reason)
+        else:
+            if isinstance(receipt, PublicationReceipt):
+                if receipt.duplicate:
+                    record('skipped', 'already_published')
+                else:
+                    record('written', 'published', receipt.page_id)
+            else:
+                record('skipped', 'no_publication')
+
+    def _record_write(self, source, result, reason, page_id=None):
+        activity.write(self._activity_key, self.config.target.site, source, result, reason, page_id)
+
+    def _private_write(self, source):
+        _log_privacy_skip('memory mirror' if source == 'mirror' else source)
+        self._record_write(source, 'skipped', 'privacy_skip')
 
     def system_prompt_block(self) -> str:
         flags = self.config.features if self.config is not None else None
@@ -152,14 +182,16 @@ class CentralBrain(MemoryProvider):
             if not self._mirror_turn:
                 return
             event = admit_memory_write(self._mirror_session, action, content, metadata,
-                                       on_privacy_skip=partial(_log_privacy_skip, 'memory mirror'))
+                                       on_privacy_skip=partial(self._private_write, 'mirror'))
             if event is None:
                 return
             if len(self._mirror_queue) >= MIRROR_QUEUE_LIMIT:
                 logger.warning('Central Brain memory mirror: queue_full')
+                self._record_write('mirror', 'skipped', 'queue_full')
                 return
             if not self._mirror_running and not self._writer_slots.acquire(blocking=False):
                 logger.warning('Central Brain memory mirror: writer_busy')
+                self._record_write('mirror', 'skipped', 'writer_busy')
                 return
             self._mirror_queue.append((copy_context(), event))
             if self._mirror_running:
@@ -172,6 +204,7 @@ class CentralBrain(MemoryProvider):
                 self._mirror_running = False
                 self._writer_slots.release()
                 logger.warning('Central Brain memory mirror: writer_start_failed')
+                self._record_write('mirror', 'failed', 'writer_start_failed')
 
     def _drain_mirror(self):
         with self._mirror_lock:
@@ -180,11 +213,8 @@ class CentralBrain(MemoryProvider):
                     context, event = self._mirror_queue.popleft()
                     self._mirror_lock.release()
                     try:
-                        context.run(_observe, self.config, self.scope, self._generation, event.session_id,
-                                    event.turn_id, event.brief, 'observed', self._writer_complete,
-                                    self._ranker_complete, mirror=event, alive=self._active)
-                    except Exception as error:
-                        _log_writer_failure('memory mirror', error)
+                        context.run(self._publish_with_activity, 'mirror', self.config, self.scope, self._generation,
+                                    event.session_id, event.turn_id, event.brief, 'observed', mirror=event)
                     finally:
                         self._mirror_lock.acquire()
             finally:
@@ -320,6 +350,17 @@ def _observe(config, scope, generation, session_id, turn_id, brief, disposition,
         raise
 
 
+def _activity_rpc(params, *, session_id, **_kwargs):
+    try:
+        config, generation = configured()
+        scope = Scope.bind(get_hermes_home(), config.target)
+        key = activity.binding_key(scope, config.target, generation)
+    except Exception:
+        # Hermes includes raised RPC exception text in its wire error.
+        return activity.snapshot()
+    return activity.snapshot(key if params.get('binding') == key else None)
+
+
 def register(ctx):
     # Some Hermes memory collectors forward registration but do not expose the host LLM facade.
     llm = getattr(ctx, 'llm', None)
@@ -332,3 +373,6 @@ def register(ctx):
                                 description='Order bounded Confluence locators for one recall or search.')
     ctx.register_memory_provider(CentralBrain(partial(llm.complete, task=WRITER_TASK),
                                               partial(llm.complete, task=RANKER_TASK)))
+    register_rpc = getattr(ctx, 'register_rpc', None)
+    if callable(register_rpc):
+        register_rpc('activity', _activity_rpc)

@@ -3,6 +3,7 @@
 from base64 import b64encode
 from collections import OrderedDict
 from contextlib import nullcontext
+from datetime import datetime, timezone
 from functools import partial
 from importlib import import_module
 import json
@@ -31,6 +32,8 @@ models = import_module('.contracts', _package)
 transport = import_module('.transport', _package)
 runtime = import_module('.observation_runtime', _package)
 search = import_module('.search', _package)
+activity_store = import_module('.activity', _package)
+search_v2 = import_module('.search_v2', _package)
 ServiceConfluence = import_module('.service_transport', _package).ServiceConfluence
 
 
@@ -161,20 +164,24 @@ def _overview_count(destination, label):
 
 
 def _cached_count(key, read):
+    return _cached_overview(key, lambda: {'total': read()}, _overview_reason)
+
+
+def _cached_overview(key, read, reason):
     with _lock:
         cached = _overview_counts.get(key)
         if cached is not None and monotonic() < cached[0]:
-            return {'total': cached[1]}
+            return cached[1]
     try:
-        total = read()
+        value = read()
     except Exception as error:
-        return {'reason': _overview_reason(error)}
+        return {'reason': reason(error)}
     with _lock:
-        _overview_counts[key] = (monotonic() + _overview_count_seconds, total)
+        _overview_counts[key] = (monotonic() + _overview_count_seconds, value)
         _overview_counts.move_to_end(key)
         if len(_overview_counts) > _overview_count_capacity:
             _overview_counts.popitem(last=False)
-    return {'total': total}
+    return value
 
 
 @router.get('/overview')
@@ -194,6 +201,83 @@ def header(owner: Owner):
     return {'webp': b64encode(artwork.read_bytes()).decode('ascii')}
 
 
+def _activity_reason(error):
+    if isinstance(error, transport.ConnectorError):
+        return 'confluence_unavailable'
+    if isinstance(error, contracts.SetupError):
+        return 'confluence_response_invalid'
+    return _overview_reason(error)
+
+
+def _activity_time(text):
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        raise ValueError('Missing time zone')
+    return parsed.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
+
+
+def _observation_pages(destination):
+    rows, total, _ = destination.search_page(' AND label = "type-observation" ORDER BY lastmodified DESC',
+                                             limit=activity_store.LIMIT, start=0,
+                                             expand='content.space,content.history,content.metadata.labels')
+    if len(rows) != min(total, activity_store.LIMIT):
+        raise ValueError('Incomplete observation results')
+    pages = []
+    for row in rows:
+        content = row['content']
+        page_id = contracts.numeric_id(content['id'])
+        labels = search_v2.expanded_labels(content)
+        title = ' '.join(content['title'][:255].split())
+        if labels is None or not title:
+            raise ValueError('Incomplete observation metadata')
+        pages.append({'id': page_id, 'title': title, 'created': _activity_time(content['history']['createdDate']),
+                      'modified': _activity_time(row['lastModified']),
+                      'url': activity_store.page_url(destination.target.site, page_id),
+                      'managed': ('global', 'cb-managed') in labels})
+    return {'total': total, 'newest': pages[0]['modified'] if pages else None, 'pages': pages}
+
+
+@router.get('/activity')
+def activity(owner: Owner):
+    deadline = monotonic() + _overview_read_seconds
+    result = {'connection': 'unconfigured', 'history': activity_store.snapshot(),
+              'managed_pages': {'reason': 'connection_not_verified'}, 'observations': {'reason': 'connection_not_verified'}}
+    try:
+        try:
+            config, generation = profile.configured()
+        except contracts.SetupError:
+            saved, _ = profile.setup_defaults()
+            if saved is None:
+                return result
+            raise
+        target = config.target
+        scope = models.Scope.bind(get_hermes_home(), target)
+        probe, destination = _overview_destination(target, deadline)
+        key = activity_store.binding_key(scope, target, generation)
+        managed = _cached_overview((key, owner, 'activity_managed'),
+                                   partial(probe, lambda: {'total': _overview_count(destination, 'cb-managed')}),
+                                   _activity_reason)
+        observations = _cached_overview((key, owner, 'activity_observations'),
+                                        partial(probe, partial(_observation_pages, destination)), _activity_reason)
+        return {'connection': 'connected', 'managed_pages': managed, 'observations': observations,
+                'history_binding': key, 'history': activity_store.snapshot(key)}
+    except Exception as error:
+        return result | {'connection': 'error', 'reason': _activity_reason(error)}
+
+
+def _overview_destination(target, deadline, account=None):
+    expected = target.binding
+    client = _overview_probe(deadline, partial(profile.profile_client, expected))
+    probe = partial(_overview_probe, deadline, client=client)
+    binding, name = probe(client.account_info)
+    if binding != expected:
+        raise transport.ConnectionNeedsAttention('connection_binding_mismatch')
+    if account is not None:
+        account['account']['name'] = _account_name(name, binding)
+        account['verified_identity'] = binding.identity
+    return probe, probe(partial(setup.Destination, client, target))
+
+
 def _read_overview(owner, deadline, result):
     try:
         config, generation = profile.configured()
@@ -208,15 +292,7 @@ def _read_overview(owner, deadline, result):
     result['writing_paused'] = _journal_paused(config, generation)
     target = config.target
     expected = target.binding
-    client = _overview_probe(deadline, partial(profile.profile_client, expected))
-    probe = partial(_overview_probe, deadline, client=client)
-    binding, name = probe(client.account_info)
-    if binding != expected:
-        raise transport.ConnectionNeedsAttention('connection_binding_mismatch')
-    result['account']['name'] = _account_name(name, binding)
-    result['verified_identity'] = binding.identity
-
-    destination = probe(partial(setup.Destination, client, target))
+    probe, destination = _overview_destination(target, deadline, result)
     result['space']['name'] = destination.space_info['name']
     # Live identity and space checks always precede cache access.
     scope = (get_hermes_home().resolve(), owner, generation, expected, target.space_id, target.space_key)

@@ -115,16 +115,19 @@ class _Turn:
     fingerprint: bytes | None
     result: RecallResult | None
     attempted: bool = False
+    reported: bool = False
 
 
 class TurnRecall:
     """One in-memory receipt per provider/session/turn; no shared or durable query cache."""
 
     def __init__(self, scope: Scope, session_id: str, build, *, enabled: bool, primary: bool,
-                 site: str = '', timeout: float = RECALL_TIMEOUT_SECONDS, token_budget: int = TOKEN_BUDGET):
+                 site: str = '', timeout: float = RECALL_TIMEOUT_SECONDS, token_budget: int = TOKEN_BUDGET,
+                 report=lambda _result: None):
         self._scope, self._site = scope, site
         self._session_id = session_id
         self._build = build
+        self._report = report
         self._adapter = None
         self._enabled, self._primary = enabled, primary
         self._timeout, self._budget = timeout, token_budget
@@ -168,9 +171,9 @@ class TurnRecall:
                 return RecallResult(RecallState.DISABLED, reason='no_turn')
             if skip is not None and skip.state == RecallState.PRIVACY_SKIP:
                 turn.result = skip
-                return skip
+                return self._reported(turn)
             if turn.result is not None:
-                return turn.result
+                return self._reported(turn)
             if turn.attempted:
                 return RecallResult(RecallState.UNAVAILABLE, reason='in_flight')
             turn.attempted = True
@@ -179,7 +182,13 @@ class TurnRecall:
             if self._turn is not turn or turn.result is not None:
                 return RecallResult(RecallState.DISABLED, reason='superseded_turn')
             turn.result = result
-        return result
+            return self._reported(turn)
+
+    def _reported(self, turn):
+        if not turn.reported:
+            self._report(turn.result)
+            turn.reported = True
+        return turn.result
 
     def _bounded_search(self, query, deadline):
         if not self._worker.acquire(blocking=False):

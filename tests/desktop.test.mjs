@@ -1,9 +1,11 @@
-import test from 'node:test';
+import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 
+process.env.TZ = 'America/Los_Angeles';
+
 const mocks = {
-  '@hermes/plugin-sdk': `export const host = {state:{profile:'profile', connectionId:'backend'}, navigate:(url)=>globalThis.navigation=url}, Button='button', Input='input', Switch='switch', Badge='badge', Select='sdk-select', SelectTrigger='select-trigger', SelectValue='select-value', SelectContent='select-content', SelectItem='select-item', useValue=(atom)=>atom;`,
+  '@hermes/plugin-sdk': `export const host = {state:{profile:'profile', connectionId:'backend'}, navigate:(url)=>globalThis.navigation=url, request:(...args)=>globalThis.gatewayRequest(...args)}, STATUSBAR_AREAS={right:'statusBar.right'}, pluginSettingsHref=(id,page)=>'/settings?tab=plugins&plugin='+id+(page?'&ppage='+page:''), Button='button', Input='input', Switch='switch', Badge='badge', Select='sdk-select', SelectTrigger='select-trigger', SelectValue='select-value', SelectContent='select-content', SelectItem='select-item', useValue=(atom)=>atom;`,
   react: `export const useEffect=(...args)=>globalThis.hooks.effect(...args), useRef=(...args)=>globalThis.hooks.ref(...args), useState=(...args)=>globalThis.hooks.state(...args);`,
   'react/jsx-runtime': `export const jsx=(type,props,key)=>({type,props,key}), jsxs=jsx;`,
 };
@@ -13,13 +15,22 @@ registerHooks({ resolve(specifier, context, next) {
 } });
 const { default: plugin, Settings, Wizard, steps, change, emptyDraft } = await import('../desktop/plugin.js');
 
+globalThis.document = Object.assign(new EventTarget(), { hidden: false });
+globalThis.window = { setTimeout() {}, clearTimeout() {} };
+const mountedFixtures = new Set();
+afterEach(() => {
+  for (const unmount of mountedFixtures) unmount();
+  delete globalThis.gatewayRequest;
+});
+
 test('registers a scoped native Settings page with no eager network calls', () => {
-  const pages = [];
-  plugin.register({ registerSettingsPage: (page) => pages.push(page) });
+  const pages = [], items = [];
+  plugin.register({ registerSettingsPage: (page) => pages.push(page), register: (item) => items.push(item) });
   assert.equal(pages.length, 1);
   assert.equal(pages[0].title, 'Central Brain');
   const scoped = pages[0].render();
   assert.equal(scoped.type(scoped.props).key, 'backend:profile');
+  assert.deepEqual(items.map(({ id, area }) => [id, area]), [['brain', 'statusBar.right']]);
 });
 
 test('is on by default after install and describes itself in the plugin list', () => {
@@ -67,6 +78,200 @@ const overview = { configured: true, connection: 'connected', account: { name: '
   space: { name: 'Fixture', key: 'OBS', url: 'https://brain.example/wiki/spaces/OBS' },
   features: { recall: true, auto_write: false }, ranker: { provider: 'fixture', model: 'ranking' }, writer: null,
   managed_pages: { total: 0 }, observations: { total: 19 }, space_pages: { total: 200 } };
+
+const activityTime = '2026-12-16T02:30:00Z';
+const observation = { id: '42', title: 'Offline observation', created: '2026-12-15T12:30:00Z',
+  modified: activityTime, url: 'https://example.com/wiki/pages/viewpage.action?pageId=42', managed: true };
+const activeHistory = { status: 'available', recalls: [{ time: activityTime, status: 'hits', count: 1, hits: [observation] }],
+  writes: [{ time: activityTime, source: 'mirror', result: 'written', reason: 'published', page_id: '42', url: observation.url }] };
+const activityData = { connection: 'connected', managed_pages: { total: 1 }, history_binding: 'binding',
+  observations: { total: 19, newest: activityTime, pages: [observation] }, history: activeHistory };
+const localTime = new Intl.DateTimeFormat(undefined, {
+  timeZone: 'America/Los_Angeles', dateStyle: 'medium', timeStyle: 'medium',
+});
+
+function brainButton(view) {
+  return view.find((el) => el.type === 'button' && Object.hasOwn(el.props, 'data-connection'));
+}
+
+function assertBrainDot(button, color) {
+  const [dot, label] = button.children;
+  assert.equal(label, 'Brain');
+  assert.equal(dot.type, 'span');
+  assert.equal(dot.props['aria-hidden'], true);
+  const { display, width, height, borderRadius, backgroundColor } = dot.props.style;
+  assert.equal(display, 'inline-block');
+  assert.ok(width > 0 && width === height);
+  assert.equal(borderRadius, '50%');
+  assert.equal(backgroundColor, color);
+}
+
+test('the status chip shows connection and activity, opens the setup page, and fetches no artwork', async () => {
+  let contribution;
+  const rpc = [];
+  globalThis.gatewayRequest = async (...args) => { rpc.push(args); return activeHistory; };
+  const chip = fixture({ activity: () => activityData }, ({ ctx }) => {
+    if (!contribution) plugin.register({ ...ctx, registerSettingsPage() {}, register: (item) => { contribution = item; } });
+    return contribution.render();
+  });
+  chip.draw();
+  await flush();
+  const brain = brainButton(chip);
+  assert.equal(brain['data-connection'], 'connected');
+  const shownTime = localTime.format(new Date(activityTime));
+  assert.equal(new Date(activityTime).getDate(), 15);
+  assertBrainDot(brain, '#16803c');
+  for (const detail of ['Connected', 'Pages written: 1', 'Observation pages: 19', `Newest observation: ${shownTime}`,
+    `Last recall: ${shownTime}`, `Last write: ${shownTime}`,
+    '1 hit', 'written', 'published']) assert.ok(brain.title.includes(detail), detail);
+  assert.ok(!brain.title.includes(activityTime));
+  brain.onClick();
+  assert.equal(globalThis.navigation, '/settings?tab=plugins&plugin=central-brain&ppage=setup');
+  assert.deepEqual(chip.activityCalls.map(({ path }) => path), ['/setup/activity']);
+  assert.deepEqual(chip.headerCalls, []);
+  assert.deepEqual(rpc, [['plugin.central-brain.activity', { binding: 'binding' }]]);
+  chip.unmount();
+});
+
+test('the status chip turns red when either inventory read fails on a connected account', async () => {
+  globalThis.gatewayRequest = async () => activeHistory;
+  for (const [field, count] of [['managed_pages', 'Pages written'], ['observations', 'Observation pages']]) {
+    let contribution;
+    const chip = fixture({ activity: () => ({ ...activityData, [field]: { reason: 'fixture_read_failed' } }) }, ({ ctx }) => {
+      if (!contribution) plugin.register({ ...ctx, registerSettingsPage() {}, register: (item) => { contribution = item; } });
+      return contribution.render();
+    });
+    chip.draw();
+    await flush();
+    const brain = brainButton(chip);
+    assert.equal(brain['data-connection'], 'connected');
+    assert.equal(brain['aria-label'], 'Brain, Connected, page counts unavailable');
+    assertBrainDot(brain, '#c5222f');
+    assert.ok(brain.title.includes(`${count}: Unknown`));
+    chip.unmount();
+  }
+});
+
+test('overview displays three activity lists, links via the OS, and distinguishes missing history', async () => {
+  const open = [];
+  globalThis.gatewayRequest = async () => { throw new Error('fixture authority unavailable'); };
+  const ui = fixture({ overview: () => overview, activity: () => activityData }, Settings,
+    { openExternal: async (url) => open.push(url) });
+  ui.draw();
+  await flush();
+  ui.draw();
+  await flush();
+  for (const label of ['Recent activity', 'Recent recalls', 'Recent writes', 'Recent observation pages', 'by Central Brain']) ui.text(label);
+  const modified = localTime.format(new Date(observation.modified));
+  const created = localTime.format(new Date(observation.created));
+  ui.text(`Page 42 · Created ${created} · Modified ${modified}`);
+  const activityRows = ui.draw().filter((el) => el.type === 'li').map(({ props }) => props.children[0]);
+  assert.ok(activityRows.includes(`${modified} · 1 hit`));
+  assert.ok(activityRows.includes(`${modified} · mirror: written (published)`));
+  const link = ui.find((el) => el.type === 'a' && el.props.children === 'Offline observation');
+  await link.onClick({ preventDefault() {} });
+  assert.deepEqual(open, [observation.url]);
+  ui.unmount();
+
+  for (const [history, label] of [
+    [{ status: 'unavailable' }, 'Gateway activity is unavailable'],
+    [{ status: 'available', recalls: [], writes: [] }, 'No activity since the gateway started'],
+  ]) {
+    const view = fixture({ overview: () => overview, activity: () => ({ ...activityData, history }) }, Settings);
+    view.draw();
+    await flush();
+    view.draw();
+    await flush();
+    view.text(label);
+    view.unmount();
+  }
+});
+
+test('the chip and Settings share a sixty-second poll and refresh when visible again', async (t) => {
+  const timers = new Map();
+  let next = 0;
+  t.mock.method(window, 'setTimeout', (callback, ms) => { assert.equal(ms, 60_000); timers.set(++next, callback); return next; });
+  t.mock.method(window, 'clearTimeout', (id) => { timers.delete(id); });
+  const visible = (show) => {
+    document.hidden = !show;
+    document.dispatchEvent(new Event('visibilitychange'));
+  };
+  t.after(() => { document.hidden = false; });
+  const empty = { status: 'available', recalls: [], writes: [] };
+  let reply, loads = 0, rpcLoads = 0, widget, settings;
+  globalThis.gatewayRequest = async () => { rpcLoads++; return { status: 'unavailable' }; };
+  const chip = fixture({ overview: () => overview, activity: () => {
+    loads++;
+    return new Promise((resolve, reject) => { reply = { resolve, reject }; });
+  } }, ({ ctx }) => {
+    if (!widget) plugin.register({ ...ctx, register: (item) => { widget = item; },
+      registerSettingsPage: (page) => { settings = page; } });
+    return widget.render();
+  });
+
+  visible(false);
+  chip.draw();
+  assert.equal(loads, 0);
+  const view = fixture({}, () => settings.render());
+  view.draw();
+  await flush();
+  view.draw();
+  visible(true);
+  visible(true);
+  assert.equal(loads, 1);
+  visible(false);
+  reply.resolve({ ...activityData, history: empty, observations: { total: 0, newest: null, pages: [] } });
+  await flush();
+  assert.equal(timers.size, 0);
+  assert.equal(rpcLoads, 0);
+  const emptyChip = brainButton(chip);
+  assertBrainDot(emptyChip, '#16803c');
+  assert.ok(emptyChip.title.includes('Last recall: None'));
+  assert.ok(emptyChip.title.includes('Last write: None'));
+  assert.ok(emptyChip.title.includes('Newest observation: None'));
+  view.text('No observation pages');
+  view.unmount();
+
+  visible(true);
+  assert.equal(loads, 2);
+  reply.resolve({ ...activityData, history: { ...activeHistory, recalls: [
+    { ...activeHistory.recalls[0], count: 2 }, { time: activityTime, status: 'privacy_skip', count: 0, hits: [] },
+  ] }, observations: { total: 0, newest: null, pages: [] } });
+  await flush();
+  assert.ok(brainButton(chip).title.includes('2 hits'));
+  assert.equal(rpcLoads, 1);
+  const [[timer, trigger]] = timers;
+  timers.delete(timer);
+  trigger();
+  assert.equal(loads, 3);
+  reply.reject(new Error('private fixture detail'));
+  await flush();
+  const unavailable = brainButton(chip);
+  assert.equal(unavailable['data-connection'], 'unavailable');
+  assertBrainDot(unavailable, '#c5222f');
+  assert.ok(unavailable.title.includes('Observation pages: Unknown'));
+  assert.ok(!unavailable.title.includes('private fixture detail'));
+  chip.unmount();
+  assert.equal(timers.size, 0);
+  visible(true);
+  assert.equal(loads, 3);
+});
+
+test('overview shows recall status and a skipped write without page links or a managed badge', async () => {
+  const response = { ...activityData, history_binding: undefined, history: { status: 'available',
+    recalls: [{ time: activityTime, status: 'privacy_skip', count: 0, hits: [] }],
+    writes: [{ time: activityTime, source: 'observation', result: 'skipped', reason: 'no_publication' }] },
+    observations: { total: 1, newest: activityTime, pages: [{ ...observation, managed: false }] } };
+  const view = fixture({ overview: () => overview, activity: () => response }, Settings);
+  view.draw();
+  await flush();
+  view.draw();
+  await flush();
+  const time = localTime.format(new Date(activityTime));
+  assert.ok(view.draw().some(({ props }) => props.children?.[0] === `${time} · privacy_skip`));
+  assert.ok(view.draw().some(({ props }) => props.children?.[0] === `${time} · observation: skipped (no_publication)`));
+  assert.ok(!view.draw().some(({ props }) => ['by Central Brain', 'Page 42'].includes(props.children)));
+});
 
 test('overview labels each page count and puts the setup hint below the managed value', async () => {
   const ui = fixture({ overview: () => overview }, Settings);
@@ -392,9 +597,9 @@ const status = { connection: 'connected', draft: 'draft-1', revision: 'initial',
   nodes: ['Atlassian', 'Development/General', 'Development/DC Apps', 'Operations'] };
 
 function fixture(overrides = {}, Page = Wizard, os, appActions) {
-  const calls = [], overviewCalls = [], headerCalls = [], slots = [], effects = [];
+  const calls = [], overviewCalls = [], headerCalls = [], activityCalls = [], slots = [], effects = [];
   let index = 0;
-  globalThis.hooks = {
+  const hooks = {
     effect(callback, deps) {
       const slot = index++;
       if (slots[slot]?.deps.length === deps.length && deps.every((dep, i) => dep === slots[slot].deps[i])) return;
@@ -423,6 +628,7 @@ function fixture(overrides = {}, Page = Wizard, os, appActions) {
   }
   const responses = {
     overview: () => ({ configured: false }),
+    activity: () => ({ connection: 'unconfigured', history: { status: 'unavailable' } }),
     header: () => ({ webp: 'UklGRg==' }),
     status: (body) => body ? status : selectionStatus, spaces: () => ({ ok: true, spaces: [space] }), validate: () => ({ ok: true }),
     check: ({ values }) => ({ ok: true, verification: 'verified', stages: { connection: 'passed' }, summary: {
@@ -433,10 +639,11 @@ function fixture(overrides = {}, Page = Wizard, os, appActions) {
   };
   const ctx = { os, ...appActions, rest: async (path, options) => {
     const route = path.split('/').at(-1).split('?')[0];
-    ({ overview: overviewCalls, header: headerCalls }[route] ?? calls).push({ route, options, path });
+    ({ overview: overviewCalls, header: headerCalls, activity: activityCalls }[route] ?? calls).push({ route, options, path });
     return responses[route](options.body);
   } };
   function draw() {
+    globalThis.hooks = hooks;
     index = 0;
     const tree = [...elements(Page({ ctx }))];
     effects.splice(0).forEach((fn) => fn());
@@ -459,8 +666,12 @@ function fixture(overrides = {}, Page = Wizard, os, appActions) {
     el.props.children[0].props.children === label).children[1].props.children;
   const input = (name, value) => find((el) => el.type === 'input' &&
     el.props.id === `central-brain-${name.replaceAll(' ', '-')}`).onChange({ target: { value } });
-  return { draw, button, click, input, find, text, row, calls, overviewCalls, headerCalls,
-    unmount: () => slots.forEach((slot) => slot?.cleanup?.()) };
+  function unmount() {
+    mountedFixtures.delete(unmount);
+    slots.forEach((slot) => slot?.cleanup?.());
+  }
+  mountedFixtures.add(unmount);
+  return { draw, button, click, input, find, text, row, calls, overviewCalls, headerCalls, activityCalls, unmount };
 }
 
 async function openSpace(ui) {
