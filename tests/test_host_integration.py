@@ -86,12 +86,13 @@ class HostTests(unittest.TestCase):
             'hermes_constants': module('hermes_constants', get_hermes_home=self.home_call),
             'hermes_cli': module('hermes_cli', __path__=[]),
             'hermes_cli.kanban_db': module('hermes_cli.kanban_db', kanban_db_path=lambda: self.home / 'board.db'),
-            'hermes_cli.config_backend': module('hermes_cli.config_backend', ConfigBackendUnavailable=ConfigBackendUnavailable),
+            'hermes_cli.config_backend': module('hermes_cli.config_backend', ConfigBackendUnavailable=ConfigBackendUnavailable,
+                                                _WRITE_LOCK_HOLDERS={}, _WRITE_LOCK_GUARD=Lock()),
             'hermes_cli.profiles': module('hermes_cli.profiles', current_profile_name=lambda: 'default'),
             'hermes_cli.auth': module('hermes_cli.auth', _file_lock=Mock(return_value=nullcontext())),
-            'hermes_cli.auth_store_paths': module('hermes_cli.auth_store_paths', store_lock_path=lambda path, **_: path.with_suffix('.lock')),
+            'hermes_cli.auth_store_paths': module('hermes_cli.auth_store_paths', store_lock_path=lambda path, **_: path.with_suffix('.lock'),
+                                                  _resolved_key=lambda path: str(path.resolve())),
             'hermes_cli.config': module('hermes_cli.config', _CONFIG_LOCK=RLock(), _path_write_lock=lambda *_: nullcontext(),
-                                        _path_write_lock_holder=lambda _: None,
                                         load_config=self.load_config, save_config=self.save_config, get_config_path=lambda: self.path),
             'hermes_cli.web_server': module('hermes_cli.web_server', _require_token=self.require_token),
             'hermes_cli.plugins': module('hermes_cli.plugins', PluginManifest=Mock(), PluginContext=self.context,
@@ -543,6 +544,32 @@ class HostTests(unittest.TestCase):
         if release_early:
             self.assertTrue(outbox.has_pending(brain._collection._scope(self.home / 'board.db')))
         return plugin.activity.snapshot(brain._activity_key)['writes']
+
+    def test_bounded_config_lock_shares_the_host_write_lock_holder(self):
+        from central_brain.profile_setup import config_edit_lock
+
+        native_lock = sys.modules['hermes_cli.auth']._file_lock
+        holders = sys.modules['hermes_cli.config_backend']._WRITE_LOCK_HOLDERS
+        with config_edit_lock(timeout=0.5):
+            pass
+        lock_path = self.path.with_suffix('.lock')
+        holder = holders[str(lock_path.resolve())]
+        native_lock.assert_called_once_with(lock_path, holder, 0.5, 'config_lock_busy')
+        with config_edit_lock(timeout=0.5):
+            pass
+        self.assertIs(native_lock.call_args.args[1], holder)
+
+    def test_bounded_config_lock_takes_the_file_lock_without_host_holders(self):
+        from central_brain.profile_setup import config_edit_lock
+
+        native_lock = sys.modules['hermes_cli.auth']._file_lock
+        with (patch.dict(sys.modules, {'hermes_cli.config_backend': module('hermes_cli.config_backend')}),
+              config_edit_lock(timeout=0.5)):
+            pass
+        path, holder, timeout, message = native_lock.call_args.args
+        self.assertEqual((path, timeout, message), (self.path.with_suffix('.lock'), 0.5, 'config_lock_busy'))
+        self.assertEqual(getattr(holder, 'depth', 0), 0)
+        self.assertFalse(sys.modules['hermes_cli.config_backend']._WRITE_LOCK_HOLDERS)
 
     def test_collection_queues_when_contended_config_process_lock_is_released_in_time(self):
         self.assertEqual(self.contended_enqueue('process', release_early=True), [])
