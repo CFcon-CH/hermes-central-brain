@@ -51,7 +51,7 @@ _TOKEN = re.compile(r'[^\W_]+')
 # Native memory activation and general hook discovery can import the plugin
 # twice. Share only the turn-local rendezvous, never a profile-global session.
 _turn_state = ModuleType('_hermes_central_brain_auto_turn_v2')
-_turn_state.turn = ContextVar('central_brain_auto_turns', default={})
+_turn_state.turn = ContextVar('central_brain_auto_turns', default=None)
 _turn_state = sys.modules.setdefault(_turn_state.__name__, _turn_state)
 _logger = logging.getLogger(__name__)
 
@@ -72,7 +72,7 @@ def best_effort(code, default=None):
 
 @best_effort('post_turn_failed')
 def post_turn(ask, *, session_id, user_message, assistant_response, side_question_token=None):
-    for turn in reversed(_turn_state.turn.get().values()):
+    for turn in reversed((_turn_state.turn.get() or {}).values()):
         collector = turn.owner()
         if collector is not None and turn.session == session_id:
             break
@@ -329,7 +329,7 @@ class Collection:
     def start(self, session, skip):
         # Copy the mapping for nested contexts; copied host callback contexts still
         # share the capture flag for the same turn. Don't keep old providers alive.
-        turns = {key: turn for key, turn in _turn_state.turn.get().items() if turn.owner() is not None}
+        turns = {key: turn for key, turn in (_turn_state.turn.get() or {}).items() if turn.owner() is not None}
         turns.pop(id(self), None)
         if not skip:
             turns[id(self)] = _Turn(ref(self), session)
@@ -339,7 +339,7 @@ class Collection:
     def sync(self, session, user, reply):
         if not self.enabled():
             return
-        turn = _turn_state.turn.get().get(id(self))
+        turn = (_turn_state.turn.get() or {}).get(id(self))
         if turn is not None and turn.owner() is self and turn.session == session and turn.captured:
             return
         self.record_admission(session, *admit(user, reply, self.source_titles(session, user)))
