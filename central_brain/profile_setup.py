@@ -193,26 +193,26 @@ def revision():
 
 
 @contextmanager
-def config_edit_lock(*, wait=True):
+def config_edit_lock(*, timeout=None):
     from hermes_cli.config import _CONFIG_LOCK, _path_write_lock, get_config_path
 
     # Use the same lock order and atomic config replacement as Hermes itself.
-    if wait:
+    if timeout is None:
         with _CONFIG_LOCK, _path_write_lock(get_config_path(), 'config'):
             yield
         return
 
-    # The host path lock normally waits up to 15 seconds. A turn gets one
-    # attempt at both native locks, using the same path and reentrancy holder.
+    # Keep the host's lock path and reentrancy holder, but bound each
+    # acquisition in a turn. The native file lock floors positive waits at 1s.
     from hermes_cli.auth import _file_lock
     from hermes_cli.auth_store_paths import store_lock_path
     from hermes_cli.config import _path_write_lock_holder
 
-    if not _CONFIG_LOCK.acquire(blocking=False):
+    if not _CONFIG_LOCK.acquire(timeout=timeout):
         raise TimeoutError('config_lock_busy')
     try:
         path = store_lock_path(get_config_path(), append_suffix=True)
-        with _file_lock(path, _path_write_lock_holder(path), 0, 'config_lock_busy'):
+        with _file_lock(path, _path_write_lock_holder(path), timeout, 'config_lock_busy'):
             yield
     finally:
         _CONFIG_LOCK.release()
