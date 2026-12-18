@@ -6,6 +6,7 @@ from pathlib import Path
 from dataclasses import dataclass, field, replace
 from contextlib import contextmanager
 import os
+import threading
 from uuid import uuid4
 
 from .contracts import ConfigV2, LEGACY_CONNECTOR_REMOVED, legacy_connector
@@ -206,16 +207,29 @@ def config_edit_lock(*, timeout=None):
     # acquisition in a turn. The native file lock floors positive waits at 1s.
     from hermes_cli.auth import _file_lock
     from hermes_cli.auth_store_paths import store_lock_path
-    from hermes_cli.config import _path_write_lock_holder
 
     if not _CONFIG_LOCK.acquire(timeout=timeout):
         raise TimeoutError('config_lock_busy')
     try:
         path = store_lock_path(get_config_path(), append_suffix=True)
-        with _file_lock(path, _path_write_lock_holder(path), timeout, 'config_lock_busy'):
+        with _file_lock(path, _write_lock_holder(path), timeout, 'config_lock_busy'):
             yield
     finally:
         _CONFIG_LOCK.release()
+
+
+def _write_lock_holder(lock_path):
+    """Return the reentrancy holder Hermes' path_write_lock keeps for this lock file."""
+    try:
+        from hermes_cli.auth_store_paths import _resolved_key
+        from hermes_cli.config_backend import _WRITE_LOCK_GUARD, _WRITE_LOCK_HOLDERS
+    except ImportError:
+        # A host without these internals still gets the same file lock, only without
+        # shared reentrancy; a nested host hold then times out as config_lock_busy.
+        return threading.local()
+    key = _resolved_key(lock_path)
+    with _WRITE_LOCK_GUARD:
+        return _WRITE_LOCK_HOLDERS.setdefault(key, threading.local())
 
 
 def persist(checked_revision, settings, _operation):
