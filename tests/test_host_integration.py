@@ -317,7 +317,8 @@ class HostTests(unittest.TestCase):
         self.assertRegex(payload['updated_at'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')
         self.assertEqual(len(result['history']['recalls']), 10)
         item = result['history']['recalls'][0]
-        self.assertEqual(item, {'time': item['time'], 'status': 'privacy_skip', 'count': 0, 'hits': []})
+        self.assertEqual(item, {'time': item['time'], 'status': 'privacy_skip', 'reason': 'private_input',
+                                'count': 0, 'hits': []})
         self.assertNotIn('private fixture', str(result))
         plugin.register(self.context)
         method, handler = self.context.register_rpc.call_args.args
@@ -351,26 +352,30 @@ class HostTests(unittest.TestCase):
         mirror.mkdir()
         self.assertEqual(endpoint(OWNER)['history'], expected)
 
-    def test_activity_history_ignores_irrelevant_provider_turns(self):
+    def test_activity_history_records_skips_but_not_bot_turns(self):
         self.seed()
         plugin, api = self.plugin(), self.dashboard()
         endpoint = api.router.routes['/setup/activity']
         brain = plugin.CentralBrain()
         brain.initialize('session', hermes_home=self.home, agent_context='primary')
 
-        query = 'Work brief: investigate parser migration'
+        query = 'warum leap?'
         brain.on_turn_start(1, query)
         brain.prefetch(query, session_id='session')
         history = endpoint(OWNER)['history']
         self.assertEqual([row['status'] for row in history['recalls']], ['verified_empty'])
 
         self.dispatch.reset_mock()
-        message = 'Good morning!'
+        message = 'Danke!'
         brain.on_turn_start(2, message)
         self.assertEqual(brain.prefetch(message, session_id='session'), '')
-        self.assertEqual((brain.last_recall.state.value, brain.last_recall.reason), ('disabled', 'irrelevant'))
+        self.assertEqual((brain.last_recall.state.value, brain.last_recall.reason), ('skipped', 'trivial'))
+        brain.on_turn_start(3, '[private] bot fixture', author_is_bot=True)
+        self.assertEqual(brain.prefetch('[private] bot fixture', session_id='session'), '')
         self.dispatch.assert_not_called()
-        self.assertEqual(endpoint(OWNER)['history'], history)
+        skip, previous = endpoint(OWNER)['history']['recalls']
+        self.assertEqual(skip, {'time': skip['time'], 'status': 'skipped', 'reason': 'trivial', 'count': 0, 'hits': []})
+        self.assertEqual(previous, history['recalls'][0])
 
     def test_activity_keeps_canonical_recall_locators_and_isolates_other_profiles(self):
         self.seed()

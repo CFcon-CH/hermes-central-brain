@@ -7,7 +7,8 @@ import json
 import unittest
 
 from central_brain.contracts import Candidate, RecallState, Scope, SearchResult, SearchState
-from central_brain.recall import MAX_INPUT_CHARS, MAX_QUERY_CHARS, TurnRecall
+from central_brain.recall import TurnRecall
+from central_brain.recall_input import MAX_INPUT_CHARS, MAX_QUERY_CHARS
 
 QUERY = 'Implementiere die Migration für den Gateway-Cache'
 SCOPE = Scope('tenant-1', '20', str(Path('profile-1').resolve()))
@@ -38,13 +39,13 @@ class RecallTests(unittest.TestCase):
         self.recall.start(query, **kwargs)
         return self.recall.prefetch(query, 'same-session')
 
-    def test_relevant_work_uses_one_bound_search_in_same_turn(self):
+    def test_work_uses_one_bound_search_in_same_turn(self):
         result = self.turn(QUERY)
         self.assertEqual(result.state, RecallState.HITS)
         self.assertEqual(json.loads(result.context.splitlines()[1])[0]['page_id'], '42')
         self.assertNotIn('untrusted.invalid', result.context)
         self.assertEqual(self.recall.prefetch(QUERY, 'same-session'), result)
-        self.assertEqual(self.search.calls[0][:3], (SCOPE, QUERY, 3))
+        self.assertEqual(self.search.calls[0][:3], (SCOPE, 'implementiere migration gateway cache', 3))
         self.assertEqual(self.builds, 1)
         self.assertEqual(len(self.search.calls), 1)
 
@@ -59,27 +60,59 @@ class RecallTests(unittest.TestCase):
 
     def test_work_brief(self):
         self.assertEqual(self.turn('Arbeitsbrief: Regression bei der Auftragsverarbeitung').state, RecallState.HITS)
-        self.assertEqual(self.search.calls[0][1], 'Regression bei der Auftragsverarbeitung')
+        self.assertEqual(self.search.calls[0][1], 'regression auftragsverarbeitung')
 
-    def test_trivial_or_unrelated_never_constructs_backend(self):
-        for query in ('Hallo!', 'ok', 'Schreib mir bitte ein Gedicht über den Mond', 'What is 2+2?'):
+    def test_questions_without_work_triggers_search_for_content_terms(self):
+        queries = {
+            'warum leap?': 'leap',
+            'What is the capital of France?': 'capital france',
+            'warum entpackt das archiver-Bundle im leap-Image nicht?': 'entpackt archiver bundle leap image',
+            'Danke! Bitte schreib ein Gedicht über den Mond.': 'danke schreib gedicht mond',
+        }
+        for query, expected in queries.items():
             with self.subTest(query=query):
-                self.assertEqual(self.turn(query).reason, 'irrelevant')
+                self.assertEqual(self.turn(query).state, RecallState.HITS)
+                self.assertEqual(self.search.calls[-1][1], expected)
+
+    def test_recordable_skips_never_construct_backend(self):
+        cases = {
+            'ＪＡ, ＯＫ! Alles klar 👍': 'trivial',
+            '': 'trivial',
+            '🙏!': 'trivial',
+            'und warum nicht?': 'trivial',
+            'Work brief: ': 'trivial',
+            '  /help': 'slash_command',
+            ' [kanban task] payload': 'runtime',
+            'Central Brain capture: payload': 'runtime',
+        }
+        for query, reason in cases.items():
+            with self.subTest(query=query):
+                receipt = self.turn(query)
+                self.assertEqual((receipt.state.value, receipt.reason, receipt.context), ('skipped', reason, ''))
         self.assertEqual(self.builds, 0)
 
     def test_privacy_precedes_relevance_and_all_backend_activity(self):
         for query in ('[private] ' + QUERY, QUERY + '\nBitte nicht suchen.', QUERY + '\nAPI_KEY=fake-testing-secret',
                       QUERY + '\n[REDACTED:secret]', QUERY + '\nKontakt a@example.invalid',
-                      'Work brief: private: investigate deployment'):
+                      'Work brief: private: investigate deployment', '/help [private]', '[system] [private]', 'ok\0'):
             with self.subTest(query=query):
                 self.assertEqual(self.turn(query).state, RecallState.PRIVACY_SKIP)
                 self.assertEqual(self.recall.last.context, '')
         self.assertEqual(self.builds, 0)  # Factory is the only way to reach either search or ranker.
         self.assertFalse(self.search.calls)
 
+    def test_prefetch_never_searches_a_runtime_skip_with_equivalent_whitespace(self):
+        message = 'Central Brain capture: payload'
+        self.recall.start(' ' + message)
+        self.assertEqual(self.recall.prefetch(message, 'same-session').reason, 'runtime')
+        self.assertEqual(self.builds, 0)
+
     def test_missing_turn_bot_and_mismatched_query_cannot_reuse_results(self):
         self.assertEqual(self.recall.prefetch(QUERY, 'same-session').reason, 'no_turn')
         self.assertEqual(self.turn(QUERY, bot=True).reason, 'non_primary')
+        with patch.object(self.recall, '_report') as report:
+            self.assertEqual(self.turn('[private] ' + QUERY, bot=True).reason, 'private_input')
+        report.assert_not_called()
         self.recall.start(QUERY)
         self.assertEqual(self.recall.prefetch(QUERY + ' changed', 'same-session').reason, 'no_turn')
         self.assertEqual(self.recall.prefetch(QUERY, 'some-other-session').reason, 'no_turn')
@@ -311,6 +344,12 @@ class RecallTests(unittest.TestCase):
         build.assert_not_called()
         self.assertEqual(self.turn(QUERY).reason, 'search_unavailable')
         self.assertEqual(self.turn(QUERY).state, RecallState.HITS)
+
+    def test_reporting_failure_cannot_break_the_turn(self):
+        with patch.object(self.recall, '_report', side_effect=RuntimeError) as report:
+            self.assertEqual(self.turn(QUERY).state, RecallState.HITS)
+            self.assertEqual(self.recall.prefetch(QUERY, 'same-session').state, RecallState.HITS)
+        report.assert_called_once()
 
     def test_expired_worker_does_not_construct_search_adapter(self):
         with patch('central_brain.recall.monotonic', return_value=10):

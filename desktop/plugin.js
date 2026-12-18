@@ -377,7 +377,7 @@ export function Wizard({ ctx, onClose, overview, banner }) {
     Space: () => jsxs('div', { className: 'grid gap-4', children: [jsx('p', { className: muted, children: label(identity) }),
       !busy && !error && chooseSpace(choices, draft, edit, search, setSearch)] }),
     Automation: () => jsxs('div', { className: 'grid gap-4', children: [
-      toggle('Auto-Recall', 'Add short, source-linked context to relevant primary turns.', draft.recall, (value) => edit('recall', value)),
+      toggle('Auto-Recall', 'Search the selected space on primary user turns and add verified source links when found.', draft.recall, (value) => edit('recall', value)),
       toggle('Auto-Write', 'Search related facts and submit a sanitized brief to the authorized writer.', draft.auto_write,
           (value) => edit('auto_write', value)),
     ] }),
@@ -489,7 +489,7 @@ function metrics(data) {
 
 function featureCards(features) {
   const rows = [
-    ['Auto-Recall', 'Searches the selected space for relevant work and adds verified source links to the current turn.', features.recall],
+    ['Auto-Recall', 'Searches the selected space on primary user turns and adds verified source links when found.', features.recall],
     ['Auto-Write', 'Publishes eligible, validated findings under mapped parent pages and verifies the result.', features.auto_write],
     ['Memory mirror', 'Publishes eligible writes to Hermes built-in memory as managed pages in Confluence. Requires hub opt-in and Auto-Write.',
       features.auto_write === true && features.memory_mirror_opt_in === true],
@@ -587,6 +587,7 @@ function useActivity(ctx, scope, enabled = true) {
 }
 
 function recallSummary(recall) {
+  if (['skipped', 'privacy_skip'].includes(recall.status) && recall.reason) return `skipped (${recall.reason})`;
   return recall.status === 'hits' ? `${recall.count} ${recall.count === 1 ? 'hit' : 'hits'}` : recall.status;
 }
 

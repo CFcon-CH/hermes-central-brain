@@ -18,7 +18,7 @@ from .contracts import SearchState
 from .observation_writer import (MAX_CANDIDATES, ObservationError, ObservationWriter, marked_brief, remaining,
                                  safe_brief)
 from .publisher_v2 import publication_errors
-from .recall import _input, _plan
+from .recall_input import normalize_input, write_input_skip
 
 POST_CREATE_RESERVE = 20.0
 
@@ -27,19 +27,17 @@ def automatic_capture(context, session_id, user, assistant, turn_author, *, mess
     if context != 'primary' or (turn_author is not None and
                                 (not isinstance(turn_author, dict) or turn_author.get('is_bot'))):
         return None
-    normalized = _input(user)
+    normalized = normalize_input(user)
     disposition, brief = 'observed', None
     for prefix, action in (('Central Brain evidence withdrawn: ', 'withdrawn'),
                            ('Central Brain evidence reconfirmed: ', 'reconfirmed')):
         if normalized is not None and normalized.startswith(prefix):
             candidate = normalized[len(prefix):]
-            _, blocked = _plan(normalized)
-            if blocked is None and safe_brief(candidate, on_privacy_skip=on_privacy_skip):
+            if write_input_skip(normalized) is None and safe_brief(candidate, on_privacy_skip=on_privacy_skip):
                 disposition, brief = action, candidate
             break
     else:
-        _, blocked = _plan(normalized)
-        if blocked is None:
+        if write_input_skip(normalized) is None:
             brief = marked_brief(assistant, on_privacy_skip=on_privacy_skip)
     if brief is None:
         return None
@@ -61,7 +59,7 @@ def _directive_uid(messages, normalized):
     row = next((row for row in reversed(messages) if isinstance(row, dict)
                 and row.get('role') == 'user' and row.get('display_kind') != 'steer'), {})
     uid = row.get('message_uid')
-    if _input(row.get('content')) == normalized and isinstance(uid, str) and re.fullmatch('[0-9a-f]{32}', uid):
+    if normalize_input(row.get('content')) == normalized and isinstance(uid, str) and re.fullmatch('[0-9a-f]{32}', uid):
         return uid
     return None
 

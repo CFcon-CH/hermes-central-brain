@@ -149,13 +149,13 @@ test('the SDK tip renders chip details above the bar and dismisses on mouse leav
 
 test('a recorded recall does not obscure an empty write history in the visible tip', async () => {
   const chip = chipFixture(() => ({ ...activityData, observations: { total: null, newest: null },
-    history: { status: 'available', recalls: [{ time: activityTime, status: 'privacy_skip', hits: [] }], writes: [] } }));
+    history: { status: 'available', recalls: [{ time: activityTime, status: 'skipped', reason: 'trivial', hits: [] }], writes: [] } }));
   chip.draw();
   await flush();
   brainButton(chip).onMouseEnter();
   const lines = chip.find(({ props }) => props.role === 'tooltip').children.map(({ props }) => props.children);
   assert.deepEqual(lines, ['Connection: Connected', 'Pages written: 1', 'Observation pages: Not loaded',
-    'Newest observation: Not loaded', `Last recall: ${localTime.format(new Date(activityTime))} · privacy_skip`,
+    'Newest observation: Not loaded', `Last recall: ${localTime.format(new Date(activityTime))} · skipped (trivial)`,
     'Last write: No writes since setup']);
 });
 
@@ -459,7 +459,10 @@ for (const reply of [{ result: 'unknown', enabled: false }, { result: 'saved', e
 
 test('overview shows recall status and a skipped write without page links or a managed badge', async () => {
   const response = { ...activityData, history_binding: undefined, history: { status: 'available',
-    recalls: [{ time: activityTime, status: 'privacy_skip', count: 0, hits: [] }],
+    recalls: [
+      { time: activityTime, status: 'privacy_skip', reason: 'private_input', count: 0, hits: [] },
+      { time: activityTime, status: 'privacy_skip', count: 0, hits: [] },
+    ],
     writes: [{ time: activityTime, source: 'observation', result: 'skipped', reason: 'no_publication' }] },
     observations: { total: 1, newest: activityTime, pages: [{ ...observation, managed: false }] } };
   const view = fixture({ overview: () => overview, activity: () => response }, Settings);
@@ -468,6 +471,7 @@ test('overview shows recall status and a skipped write without page links or a m
   view.draw();
   await flush();
   const time = localTime.format(new Date(activityTime));
+  assert.ok(view.draw().some(({ props }) => props.children?.[0] === `${time} · skipped (private_input)`));
   assert.ok(view.draw().some(({ props }) => props.children?.[0] === `${time} · privacy_skip`));
   assert.ok(view.draw().some(({ props }) => props.children?.[0] === `${time} · observation: skipped (no_publication)`));
   assert.ok(!view.draw().some(({ props }) => ['by Central Brain', 'Page 42'].includes(props.children)));

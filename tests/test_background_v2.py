@@ -24,3 +24,4 @@ class BackgroundV2Tests(unittest.TestCase):
         self.assertEqual(valid, observation_runtime.automatic_capture('primary', 'session', user, reply, None))
         self.assertIsNone(observation_runtime.automatic_capture('primary', 'session', '[private] ' + user, reply, None))
         self.assertIsNone(observation_runtime.automatic_capture('primary', 'session', user, reply, {'is_bot': True}))
+        self.assertIsNone(observation_runtime.automatic_capture('primary', 'session', 'warum leap?', reply, None))

@@ -188,6 +188,7 @@ class RecallState(str, Enum):
     VERIFIED_EMPTY = 'verified_empty'
     UNAVAILABLE = 'unavailable'
     PRIVACY_SKIP = 'privacy_skip'
+    SKIPPED = 'skipped'
     DISABLED = 'disabled'
 
 

@@ -19,7 +19,7 @@ from weakref import ref
 
 from .observation_runtime import Journal
 from .observation_writer import ObservationError, safe_candidate
-from .recall import _input, _plan
+from .recall_input import normalize_input, write_input_skip
 
 TITLE = 'Central Brain observation hand-off'
 KEY_PREFIX = 'central-brain:auto-observe:v1:'
@@ -107,12 +107,12 @@ def _echo(text, references):
 
 def admit(user, reply, source_titles=()):
     """Inspect the original input only locally; return safe reason codes or a final brief."""
-    normalized = _input(user)
-    _, blocked = _plan(normalized)
+    normalized = normalize_input(user)
+    blocked = write_input_skip(normalized)
     if normalized is not None and _OPT_OUT.search(normalized):
         return 'user_opt_out', ()
     if blocked is not None:
-        if blocked.reason == 'private_input':
+        if blocked == 'private_input':
             return 'privacy_skip', ()
         if (len(normalized.split()) < 6 or normalized.lstrip().startswith(('/', '[', '<'))
                 or _SMALL_TALK.fullmatch(' '.join(normalized.split()))):
