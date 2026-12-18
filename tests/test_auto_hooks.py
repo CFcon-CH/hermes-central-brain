@@ -1,5 +1,6 @@
 from pathlib import Path
 from contextlib import closing, contextmanager
+import contextvars
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
@@ -286,6 +287,21 @@ class CollectionTest(unittest.TestCase):
             with self.assertLogs(auto.__name__, 'WARNING') as logs:
                 self.assertIsNone(self.turn.start('session', False))
         self.assertEqual(logs.records[0].getMessage(), 'start_failed')
+
+
+    def test_unset_turn_context_reads_as_empty_and_default_stays_immutable(self):
+        def fresh_context():
+            self.assertIsNone(auto._turn_state.turn.get())
+            ask = Mock(return_value=candidate())
+            self.assertIsNone(self.post(ask))
+            ask.assert_not_called()
+            self.turn.sync('session', SUBSTANTIAL, candidate())
+            self.assertTrue(self.turn.outbox.has_pending(self.turn._scope(self.board)))
+            self.turn.start('session', False)
+            self.assertEqual(list(auto._turn_state.turn.get()), [id(self.turn)])
+
+        contextvars.Context().run(fresh_context)
+        self.assertIsNone(contextvars.Context().run(auto._turn_state.turn.get))
 
 
 class BoardGuardTest(unittest.TestCase):
