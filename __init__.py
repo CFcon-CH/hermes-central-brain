@@ -82,11 +82,6 @@ class CentralBrain(MemoryProvider):
         self._activity_key = activity.binding_key(scope, config.target, generation)
         activity.attach(scope.profile_home, self._activity_key)
         self._agent_context = kwargs.get('agent_context')
-        queue_binding = activity.binding_key(scope, config.target, None)
-        self._collection = auto_observe.Collection(home, queue_binding, self._collection_state, self._record_collection,
-                                                   eligible=self._collection_eligible,
-                                                   destination=auto_observe.destination_key(config.target),
-                                                   guard=config_edit_lock)
         self._mirror_opted_in = memory_mirror_opt_in()
         self._mirror_session = session_id
         build = partial(_search_adapter, config, scope, self._ranker_complete, automatic=True)
@@ -94,6 +89,13 @@ class CentralBrain(MemoryProvider):
                                   enabled=config.features.recall, timeout=config.recall_timeout_seconds,
                                   primary=kwargs.get('agent_context', 'primary') == 'primary', site=config.target.site,
                                   report=partial(activity.recall, scope.profile_home, self._activity_key, config.target.site))
+        queue_binding = activity.binding_key(scope, config.target, None)
+        self._collection = auto_observe.Collection(home, queue_binding, self._collection_state, self._record_collection,
+                                                   eligible=self._collection_eligible,
+                                                   destination=auto_observe.destination_key(config.target),
+                                                   guard=partial(config_edit_lock, wait=False),
+                                                   source_titles=self._recall.source_titles)
+        self._flush_observations(spawn=spawn_context_thread)
 
     def sync_turn(self, user_content, assistant_content, *, session_id='', turn_author=None, messages=None):
         if self._collection is not None and isinstance(session_id, str) and 0 < len(session_id) <= 512:
@@ -185,7 +187,10 @@ class CentralBrain(MemoryProvider):
 
     def on_turn_start(self, turn_number: int, message: str, *, author_is_bot: bool = False) -> None:
         if self._collection is not None:
-            self._collection.start(self._mirror_session, author_is_bot or not self._collect_enabled())
+            skip = author_is_bot or not self._collect_enabled()
+            self._collection.start(self._mirror_session, skip)
+            if not skip:
+                self._flush_observations(spawn=spawn_context_thread)
         if self._recall is not None:
             with self._mirror_lock:
                 self._mirror_turn = author_is_bot is False and bool(self._mirror_session)
@@ -283,10 +288,12 @@ class CentralBrain(MemoryProvider):
     def on_session_end(self, messages):
         self._flush_observations()
 
-    def _flush_observations(self):
+    @auto_observe.best_effort('flush_boundary_failed')
+    def _flush_observations(self, *, spawn=None):
         if self._collection is not None and get_hermes_home().resolve() == self._collection.outbox.path.parent:
-            self._collection.flush()
+            self._collection.flush(spawn=spawn)
 
+    @auto_observe.best_effort('collect_enabled_failed', False)
     def _collect_enabled(self):
         return self._collection is not None and self._collection.enabled()
 

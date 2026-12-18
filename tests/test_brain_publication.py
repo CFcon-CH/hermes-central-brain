@@ -150,6 +150,15 @@ class BrainCardTest(unittest.TestCase):
         self.assertEqual(reply['result'], 'written')
         self.assertIn('type-wiki', self.fixture.labels)
 
+    def test_verified_receipt_survives_activity_failure(self):
+        with patch.object(brain.activity, 'write', side_effect=RuntimeError('private activity payload')):
+            with self.assertLogs(auto.__name__, 'WARNING') as logs:
+                self.assertEqual(json.loads(brain.handle(self.args)),
+                                 {'result': 'written', 'reason': 'published', 'page_id': '12'})
+            self.assertEqual(logs.records[0].getMessage(), 'publication_activity_failed')
+        self.assertEqual(json.loads(brain.handle(self.args))['reason'], 'already_published')
+        self.assertEqual([op for op, _ in self.fixture.calls].count('CREATE_PAGE'), 1)
+
     def test_rejects_wrong_role_provider_binding_selection_and_package(self):
         self.profile = 'default'
         self.assertEqual(json.loads(brain.handle(self.args))['result'], 'rejected')

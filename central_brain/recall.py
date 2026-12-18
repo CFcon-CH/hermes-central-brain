@@ -141,6 +141,15 @@ class TurnRecall:
         with self._lock:
             return self._turn.result if self._turn is not None else None
 
+    def source_titles(self, session_id, text):
+        """Only titles from the matching turn, for the transient observation echo check."""
+        fingerprint = _fingerprint(_input(text))
+        with self._lock:
+            turn = self._turn
+            if session_id != self._session_id or turn is None or turn.fingerprint != fingerprint or turn.result is None:
+                return ()
+            return tuple(source.title for source in turn.result.sources)
+
     def start(self, text, *, bot=False):
         if _active.get():
             return

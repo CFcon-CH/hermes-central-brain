@@ -1,5 +1,5 @@
 from pathlib import Path
-from contextlib import closing
+from contextlib import closing, contextmanager
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
@@ -24,8 +24,8 @@ class CollectionTest(unittest.TestCase):
         self.turn = auto.Collection(self.home, 'binding', lambda: self.enabled, self.record, board=lambda: self.board)
 
     def post(self, ask, reply='Unmarked private codename Velvet Umbrella.'):
-        auto.post_turn(ask, session_id='session', user_message=SUBSTANTIAL,
-                       assistant_response=reply, side_question_token='lease')
+        return auto.post_turn(ask, session_id='session', user_message=SUBSTANTIAL,
+                              assistant_response=reply, side_question_token='lease')
 
     def test_same_agent_nudge_once_and_boundary_hands_over_only_brief(self):
         ask = Mock(return_value=candidate())
@@ -94,6 +94,83 @@ class CollectionTest(unittest.TestCase):
         self.create.assert_not_called()
         self.record.assert_called_once_with('auto_observe', 'failed', 'expired')
 
+    def test_expiry_activity_sees_committed_deletion_even_if_recording_fails(self):
+        with patch.object(auto.time, 'time', return_value=100):
+            self.turn.sync('old', SUBSTANTIAL, candidate())
+        counts = []
+
+        def record(*_args):
+            with closing(sqlite3.connect(self.turn.outbox.path)) as db:
+                counts.append(db.execute('SELECT count(*) FROM packages WHERE created=100').fetchone()[0])
+            raise RuntimeError('private activity payload')
+
+        self.record.side_effect = record
+        with patch.object(auto.time, 'time', return_value=101 + auto.TTL), self.assertLogs(auto.__name__, 'WARNING'):
+            self.turn.sync('new', SUBSTANTIAL, candidate())
+        self.assertEqual(counts, [0])
+        self.record.side_effect = None
+        with patch.object(auto.time, 'time', return_value=102 + auto.TTL):
+            self.turn.flush(self.create)
+        self.create.assert_called_once()
+
+    def test_admission_holds_config_lock_only_for_enqueue_and_never_for_delivery(self):
+        calls = []
+
+        @contextmanager
+        def guard():
+            calls.append('enter')
+            try:
+                yield
+            finally:
+                calls.append('exit')
+
+        self.turn.guard = guard
+        self.turn.board = Mock(side_effect=lambda: self.board if len(calls) % 2 == 0 else self.fail('board under lock'))
+        self.turn.sync('skipped', SUBSTANTIAL, 'No brief')
+        self.assertEqual(calls, [])
+        self.turn.sync('pending', SUBSTANTIAL, candidate())
+        self.assertEqual(calls, ['enter', 'exit'])
+        self.turn.flush(self.create)
+        self.create.assert_called_once()
+        self.assertEqual(calls, ['enter', 'exit'])
+
+    def test_opt_out_during_enqueue_lock_acquisition_vetoes_queue_write(self):
+        @contextmanager
+        def guard():
+            self.enabled = False
+            yield
+
+        self.turn.guard = guard
+        self.turn.sync('pending', SUBSTANTIAL, candidate())
+        self.record.assert_not_called()
+        self.assertFalse(self.turn.outbox.path.exists())
+
+    def test_failed_recovery_thread_launch_releases_drain_slot(self):
+        self.turn.sync('pending', SUBSTANTIAL, candidate())
+        spawn = Mock()
+        spawn.return_value.start.side_effect = RuntimeError('private spawn context')
+        with self.assertLogs(auto.__name__, 'WARNING') as logs:
+            self.turn.flush(self.create, spawn=spawn)
+        self.assertEqual(logs.records[0].getMessage(), 'flush_failed')
+        self.create.assert_not_called()
+        self.turn.flush(self.create)
+        self.create.assert_called_once()
+
+    def test_opt_out_between_packages_stops_delivery(self):
+        self.turn.sync('first', SUBSTANTIAL, candidate())
+        self.turn.sync('second', SUBSTANTIAL, candidate())
+        self.create.side_effect = lambda *_: setattr(self, 'enabled', False)
+        self.turn.flush(self.create)
+        self.create.assert_called_once()
+        self.assertTrue(self.turn.outbox.has_pending(self.turn._scope(self.board)))
+
+    def test_purged_snapshot_is_not_delivered_after_reenable(self):
+        self.turn.sync('first', SUBSTANTIAL, candidate())
+        self.turn.sync('second', SUBSTANTIAL, candidate())
+        self.create.side_effect = lambda *_: self.turn.outbox.discard_pending()
+        self.turn.flush(self.create)
+        self.create.assert_called_once()
+
     def test_pending_candidate_cannot_move_to_a_different_board(self):
         self.turn.sync('crashed-session', SUBSTANTIAL, candidate())
         original, self.board = self.board, self.home / 'other.db'
@@ -109,6 +186,23 @@ class CollectionTest(unittest.TestCase):
         self.post(ask)
         ask.assert_not_called()
         self.assertFalse(auto.Outbox(self.home).path.exists())
+
+    def test_excluded_provider_cannot_clear_primary_turn_with_same_session(self):
+        self.turn.start('session', False)
+        child = auto.Collection(self.home, 'child', lambda: True, Mock())
+        child.start('session', True)
+        ask = Mock(return_value=candidate())
+        self.post(ask)
+        self.turn.sync('session', SUBSTANTIAL, 'No marker')
+        ask.assert_called_once()
+        self.record.assert_not_called()
+
+    def test_interleaved_primary_sessions_keep_separate_turns(self):
+        self.turn.start('session', False)
+        other = auto.Collection(self.home, 'other', lambda: True, Mock())
+        other.start('different', False)
+        self.post(None, candidate())
+        self.assertTrue(self.turn.outbox.has_pending(self.turn._scope(self.board)))
 
     def test_auto_observe_setting_defaults_on_and_is_strict(self):
         config = CFG.to_dict()
@@ -168,6 +262,31 @@ class CollectionTest(unittest.TestCase):
         self.turn.flush(self.create)
         self.record.assert_called_with('auto_observe', 'handed_over', 'kanban_created')
 
+    def test_unexpected_errors_are_contained_at_collection_boundaries(self):
+        self.turn.start('session', False)
+        self.record.side_effect = RuntimeError('private activity payload')
+        for hook, invoke in (
+            ('post_turn', lambda: self.post(None)),
+            ('sync', lambda: self.turn.sync('other', SUBSTANTIAL, 'No brief')),
+        ):
+            with self.subTest(hook=hook), self.assertLogs(auto.__name__, 'WARNING') as logs:
+                self.assertIsNone(invoke())
+            self.assertEqual(logs.records[0].getMessage(), hook + '_failed')
+
+        self.turn.sync('pending', SUBSTANTIAL, candidate())
+        self.create.side_effect = OSError('private board path')
+        with self.assertLogs(auto.__name__, 'WARNING') as logs:
+            self.assertIsNone(self.turn.flush(self.create))
+        self.assertEqual(logs.records[0].getMessage(), 'flush_failed')
+        self.assertTrue(self.turn.outbox.has_pending(self.turn._scope(self.board)))
+
+        with patch.object(auto._turn_state, 'turn', Mock()) as context:
+            context.get.return_value = {}
+            context.set.side_effect = RuntimeError('private session')
+            with self.assertLogs(auto.__name__, 'WARNING') as logs:
+                self.assertIsNone(self.turn.start('session', False))
+        self.assertEqual(logs.records[0].getMessage(), 'start_failed')
+
 
 class BoardGuardTest(unittest.TestCase):
     def test_profile_and_card_lineage(self):
@@ -212,6 +331,9 @@ class BoardGuardTest(unittest.TestCase):
                                       'hermes_cli.kanban_db_connect': module('hermes_cli.kanban_db_connect', connect=connect)}):
             self.assertEqual(auto.create_card('key', 'approved body', board=path), 't_fixture')
             self.assertEqual(auto.create_card('key', 'approved body', board=path), 't_fixture')
+            with self.assertRaisesRegex(auto.ObservationError, 'veto'):
+                auto.create_card('other', 'approved body', board=path,
+                                 before_create=Mock(side_effect=auto.ObservationError('veto')))
         self.assertEqual(creator.call_args.kwargs, {'title': auto.TITLE, 'body': 'approved body', 'assignee': 'brain',
                                                    'workspace_kind': 'scratch', 'idempotency_key': 'key'})
         creator.assert_called_once()

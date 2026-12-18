@@ -46,6 +46,15 @@ class AutoObserveTest(unittest.TestCase):
             with self.subTest(reason=reason, reply=str(reply)[:60]):
                 self.assertEqual(auto_observe.admit(user, reply), (reason, findings))
 
+    def test_token_echoes_are_dropped_without_discarding_independent_findings(self):
+        original = 'Compiler cache invalidation restored predictable builds.'
+        echo = 'Predictable builds restored by compiler cache invalidation.'
+        other = 'The separate audit measured zero retries.'
+        mixed = candidate(echo).replace('[/obs]', f'relayed: {other}\n[/obs]')
+        self.assertEqual(auto_observe.admit(original, candidate(echo)), ('echo_skip', ()))
+        self.assertEqual(auto_observe.admit(SUBSTANTIAL, mixed, (original,)), (None, (('relayed', other),)))
+        self.assertEqual(auto_observe.admit(SUBSTANTIAL, candidate(echo)), (None, (('measured', echo),)))
+
     def test_rejects_unadmitted_text_at_persistence_boundary(self):
         with TemporaryDirectory() as root:
             outbox = auto_observe.Outbox(Path(root))
