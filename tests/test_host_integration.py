@@ -1,6 +1,7 @@
 """Exercise plugin host seams with disposable config and offline connector responses."""
 from base64 import b64decode
-from contextlib import closing, nullcontext, redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager, nullcontext, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import replace
 from importlib.util import module_from_spec, spec_from_file_location
@@ -9,7 +10,7 @@ from io import StringIO
 from pathlib import Path
 import sqlite3
 import sys
-from threading import Lock, RLock, Thread
+from threading import Lock, RLock
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 import unittest
@@ -499,30 +500,63 @@ class HostTests(unittest.TestCase):
         with patch.object(self.save_config, 'side_effect', lambda _: None):
             self.assertEqual(setting({'enabled': False}, OWNER)['result'], 'unknown')
 
-    def test_collection_does_not_wait_for_contended_config_locks(self):
+    def contended_enqueue(self, lock_name, *, release_early):
         from test_auto_observe import SUBSTANTIAL, candidate
 
         self.seed()
         plugin = self.plugin()
         brain = plugin.CentralBrain()
         brain.initialize('session', hermes_home=self.home, agent_context='primary')
-        thread_lock = Lock()
+        config = sys.modules['hermes_cli.config']
+        file_lock = Lock()
         native_lock = sys.modules['hermes_cli.auth']._file_lock
-        with patch.object(sys.modules['hermes_cli.config'], '_CONFIG_LOCK', thread_lock), thread_lock:
-            turn = Thread(target=brain.sync_turn, args=(SUBSTANTIAL, candidate()),
-                          kwargs={'session_id': 'session'})
-            turn.start()
-            turn.join(1)
-            waited = turn.is_alive()
-        turn.join(2)
-        self.assertFalse(waited)
-        native_lock.assert_not_called()
-        self.assertFalse(brain._collection.outbox.path.exists())
-        native_lock.side_effect = TimeoutError('private lock path')
-        brain.sync_turn(SUBSTANTIAL, candidate(), session_id='session')
-        self.assertEqual(native_lock.call_args.args[2], 0)
-        self.assertFalse(brain._collection.outbox.path.exists())
-        self.assertEqual(plugin.activity.snapshot(brain._activity_key)['writes'][0]['reason'], 'outbox_unavailable')
+
+        @contextmanager
+        def timed_file_lock(_path, _holder, timeout, message):
+            if not file_lock.acquire(timeout=timeout):
+                raise TimeoutError(message)
+            try:
+                yield
+            finally:
+                file_lock.release()
+
+        native_lock.side_effect = timed_file_lock
+        lock = config._CONFIG_LOCK if lock_name == 'process' else file_lock
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with lock:
+                started = monotonic()
+                turn = pool.submit(brain.sync_turn, SUBSTANTIAL, candidate(), session_id='session')
+                if release_early:
+                    with self.assertRaises(TimeoutError):
+                        turn.result(timeout=0.15)
+                else:
+                    turn.result(timeout=1.75)
+                    self.assertGreaterEqual(monotonic() - started, 0.95)
+            turn.result(timeout=1.75)
+
+        if not release_early and lock_name == 'process':
+            native_lock.assert_not_called()
+        else:
+            native_lock.assert_called_once()
+        outbox = brain._collection.outbox
+        self.assertEqual(outbox.path.exists(), release_early)
+        if release_early:
+            self.assertTrue(outbox.has_pending(brain._collection._scope(self.home / 'board.db')))
+        return plugin.activity.snapshot(brain._activity_key)['writes']
+
+    def test_collection_queues_when_contended_config_process_lock_is_released_in_time(self):
+        self.assertEqual(self.contended_enqueue('process', release_early=True), [])
+
+    def test_collection_queues_when_contended_config_file_lock_is_released_in_time(self):
+        self.assertEqual(self.contended_enqueue('file', release_early=True), [])
+
+    def test_collection_skips_when_contended_config_process_lock_outlasts_timeout(self):
+        write, = self.contended_enqueue('process', release_early=False)
+        self.assertEqual((write['result'], write['reason']), ('skipped', 'outbox_unavailable'))
+
+    def test_collection_skips_when_contended_config_file_lock_outlasts_timeout(self):
+        write, = self.contended_enqueue('file', release_early=False)
+        self.assertEqual((write['result'], write['reason']), ('skipped', 'outbox_unavailable'))
 
     def test_collection_binding_and_both_boundary_callbacks(self):
         from test_auto_observe import SUBSTANTIAL, candidate

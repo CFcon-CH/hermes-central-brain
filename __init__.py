@@ -93,7 +93,7 @@ class CentralBrain(MemoryProvider):
         self._collection = auto_observe.Collection(home, queue_binding, self._collection_state, self._record_collection,
                                                    eligible=self._collection_eligible,
                                                    destination=auto_observe.destination_key(config.target),
-                                                   guard=partial(config_edit_lock, wait=False),
+                                                   guard=partial(config_edit_lock, timeout=1.0),
                                                    source_titles=self._recall.source_titles)
         self._flush_observations(spawn=spawn_context_thread)
 
