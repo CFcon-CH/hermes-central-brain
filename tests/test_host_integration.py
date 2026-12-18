@@ -9,6 +9,7 @@ from io import StringIO
 from pathlib import Path
 import sqlite3
 import sys
+from threading import Lock, RLock, Thread
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 import unittest
@@ -86,7 +87,10 @@ class HostTests(unittest.TestCase):
             'hermes_cli.kanban_db': module('hermes_cli.kanban_db', kanban_db_path=lambda: self.home / 'board.db'),
             'hermes_cli.config_backend': module('hermes_cli.config_backend', ConfigBackendUnavailable=ConfigBackendUnavailable),
             'hermes_cli.profiles': module('hermes_cli.profiles', current_profile_name=lambda: 'default'),
-            'hermes_cli.config': module('hermes_cli.config', _CONFIG_LOCK=nullcontext(), _path_write_lock=lambda *_: nullcontext(),
+            'hermes_cli.auth': module('hermes_cli.auth', _file_lock=Mock(return_value=nullcontext())),
+            'hermes_cli.auth_store_paths': module('hermes_cli.auth_store_paths', store_lock_path=lambda path, **_: path.with_suffix('.lock')),
+            'hermes_cli.config': module('hermes_cli.config', _CONFIG_LOCK=RLock(), _path_write_lock=lambda *_: nullcontext(),
+                                        _path_write_lock_holder=lambda _: None,
                                         load_config=self.load_config, save_config=self.save_config, get_config_path=lambda: self.path),
             'hermes_cli.web_server': module('hermes_cli.web_server', _require_token=self.require_token),
             'hermes_cli.plugins': module('hermes_cli.plugins', PluginManifest=Mock(), PluginContext=self.context,
@@ -402,6 +406,35 @@ class HostTests(unittest.TestCase):
         restored = api.router.routes['/setup/activity'](OWNER)
         self.assertEqual(restored, result)
 
+    def test_collection_checks_same_turn_recall_titles_in_both_capture_paths(self):
+        from test_auto_observe import candidate
+
+        self.seed()
+        plugin = self.plugin()
+        contracts = sys.modules[plugin.__package__ + '.central_brain.contracts']
+
+        def search(scope, *_args, **_kwargs):
+            hit = contracts.Candidate(scope, '42', '', 'Compiler cache invalidation restored predictable builds')
+            return contracts.SearchResult(contracts.SearchState.HITS, (hit,))
+
+        with patch.object(plugin, '_search_adapter', return_value=SimpleNamespace(search=search)):
+            brain = plugin.CentralBrain()
+            brain.initialize('session', hermes_home=self.home, agent_context='primary')
+            message = 'Work brief: investigate parser migration'
+            echo = candidate('Predictable builds restored by compiler cache invalidation.')
+            for number in (1, 2):
+                brain.on_turn_start(number, message)
+                self.assertTrue(brain.prefetch(message, session_id='session'))
+                if number == 1:
+                    plugin.auto_observe.post_turn(None, session_id='session', user_message=message, assistant_response=echo)
+                else:
+                    brain.sync_turn(message, echo, session_id='session')
+            self.assertFalse(brain._collection.outbox.path.exists())
+            self.assertEqual([row['reason'] for row in plugin.activity.snapshot(brain._activity_key)['writes']],
+                             ['echo_skip', 'echo_skip'])
+            brain.sync_turn('Review the audit results after migration.', echo, session_id='session')
+            self.assertTrue(brain._collection.outbox.path.exists())
+
     def test_activity_records_actual_mirror_receipts_and_safe_writer_failures(self):
         fixture, brain = self.lifecycle_fixture()
         self.dispatch.side_effect = fixture.dispatch
@@ -466,6 +499,31 @@ class HostTests(unittest.TestCase):
         with patch.object(self.save_config, 'side_effect', lambda _: None):
             self.assertEqual(setting({'enabled': False}, OWNER)['result'], 'unknown')
 
+    def test_collection_does_not_wait_for_contended_config_locks(self):
+        from test_auto_observe import SUBSTANTIAL, candidate
+
+        self.seed()
+        plugin = self.plugin()
+        brain = plugin.CentralBrain()
+        brain.initialize('session', hermes_home=self.home, agent_context='primary')
+        thread_lock = Lock()
+        native_lock = sys.modules['hermes_cli.auth']._file_lock
+        with patch.object(sys.modules['hermes_cli.config'], '_CONFIG_LOCK', thread_lock), thread_lock:
+            turn = Thread(target=brain.sync_turn, args=(SUBSTANTIAL, candidate()),
+                          kwargs={'session_id': 'session'})
+            turn.start()
+            turn.join(1)
+            waited = turn.is_alive()
+        turn.join(2)
+        self.assertFalse(waited)
+        native_lock.assert_not_called()
+        self.assertFalse(brain._collection.outbox.path.exists())
+        native_lock.side_effect = TimeoutError('private lock path')
+        brain.sync_turn(SUBSTANTIAL, candidate(), session_id='session')
+        self.assertEqual(native_lock.call_args.args[2], 0)
+        self.assertFalse(brain._collection.outbox.path.exists())
+        self.assertEqual(plugin.activity.snapshot(brain._activity_key)['writes'][0]['reason'], 'outbox_unavailable')
+
     def test_collection_binding_and_both_boundary_callbacks(self):
         from test_auto_observe import SUBSTANTIAL, candidate
         plugin = self.plugin()
@@ -496,6 +554,33 @@ class HostTests(unittest.TestCase):
         with patch.object(plugin, 'configured', return_value=(changed, brain._generation)):
             self.assertFalse(brain._collect_enabled())
 
+    def test_pending_outbox_retries_at_initialize_and_next_eligible_turn(self):
+        from test_auto_observe import SUBSTANTIAL, candidate
+
+        def run_inline(target, *, name):
+            return SimpleNamespace(start=target)
+
+        self.seed()
+        plugin = self.plugin()
+        with patch.object(plugin, 'spawn_context_thread', side_effect=run_inline), \
+                patch.object(plugin.auto_observe, 'create_card', side_effect=OSError('board busy')) as create:
+            original = plugin.CentralBrain()
+            original.initialize('original', hermes_home=self.home, agent_context='primary')
+            original.sync_turn(SUBSTANTIAL, candidate(), session_id='original')
+            resumed = plugin.CentralBrain()
+            resumed.initialize('new', hermes_home=self.home, agent_context='primary')
+            create.assert_called_once()
+            key = create.call_args.args[0]
+
+            create.side_effect = None
+            resumed.on_turn_start(1, SUBSTANTIAL, author_is_bot=True)
+            create.assert_called_once()
+            resumed.on_turn_start(2, SUBSTANTIAL)
+            self.assertEqual(create.call_count, 2)
+            self.assertEqual(create.call_args.args[0], key)
+            resumed.on_turn_start(3, SUBSTANTIAL)
+            self.assertEqual(create.call_count, 2)
+
     def test_collection_recovers_after_board_read_failure(self):
         from test_auto_observe import SUBSTANTIAL, candidate
         self.seed()
@@ -515,6 +600,52 @@ class HostTests(unittest.TestCase):
             brain.on_session_end([])
             create.assert_called_once()
             self.assertEqual(create.call_args.kwargs['board'], self.home / 'board.db')
+
+    def test_collection_rechecks_consent_after_native_board_lock(self):
+        from test_auto_observe import SUBSTANTIAL, candidate
+
+        self.seed()
+        plugin = self.plugin()
+        brain = plugin.CentralBrain()
+        brain.initialize('session', hermes_home=self.home, agent_context='primary')
+        brain.sync_turn(SUBSTANTIAL, candidate(), session_id='session')
+        ready = Mock()
+
+        def after_board_lock(key, body, *, board, before_create):
+            current = self.read_config()
+            current['memory']['central-brain']['features']['auto_observe'] = False
+            self.save_config(current)
+            before_create()
+            ready(key, body)
+
+        with patch.object(plugin.auto_observe, 'create_card', side_effect=after_board_lock) as adapter:
+            brain.on_session_end([])
+        adapter.assert_called_once()
+        ready.assert_not_called()
+        self.assertTrue(brain._collection.outbox.has_pending(brain._collection._scope(self.home / 'board.db')))
+
+    def test_auto_observe_profile_and_config_errors_do_not_interrupt_user_hooks(self):
+        from test_auto_observe import SUBSTANTIAL, candidate
+
+        self.seed()
+        plugin = self.plugin()
+        brain = plugin.CentralBrain()
+        brain.initialize('session', hermes_home=self.home, agent_context='primary')
+        brain.sync_turn(SUBSTANTIAL, candidate(), session_id='session')
+        for owner, name in ((sys.modules['hermes_cli.profiles'], 'current_profile_name'),
+                            (plugin, 'configured')):
+            with self.subTest(failure=name), patch.object(owner, name, side_effect=RuntimeError('private payload')):
+                with self.assertLogs(level='WARNING') as logs:
+                    self.assertNotIn('[obs]', brain.system_prompt_block())
+                    brain.on_turn_start(1, SUBSTANTIAL)
+                    brain.sync_turn(SUBSTANTIAL, candidate(), session_id='session')
+                    self.assertEqual(brain.on_pre_compress([]), '')
+                    self.assertIsNone(brain.on_session_end([]))
+                self.assertNotIn('private payload', str(logs.output))
+        with patch.object(plugin, 'get_hermes_home', side_effect=RuntimeError('private home')):
+            with self.assertLogs(plugin.auto_observe.__name__, 'WARNING') as logs:
+                self.assertEqual(brain.on_pre_compress([]), '')
+            self.assertNotIn('private home', str(logs.output))
 
     def test_ineligible_boundaries_do_not_touch_pending_briefs_or_activity(self):
         from test_auto_observe import SUBSTANTIAL, candidate
@@ -564,12 +695,16 @@ class HostTests(unittest.TestCase):
             previous.sync_turn(SUBSTANTIAL, candidate(), session_id='abandoned')
             self.seed(central_brain_setup_generation='b' * 32)
             fresh = plugin.CentralBrain()
+            # Let the stale provider observe the queue before the fresh worker runs.
             fresh.initialize('next-session', hermes_home=self.home, agent_context='primary')
+            drain = self.spawn.call_args.args[0]
             previous.on_session_end([])
             create.assert_not_called()
             mirror = plugin.activity.read_mirror(self.home, fresh._activity_key)
             self.assertEqual(mirror['writes'][0]['reason'], 'handoff_deferred')
             fresh.on_pre_compress([])
+            create.assert_not_called()
+            drain()
             fresh.on_session_end([])
             create.assert_called_once()
             self.assertEqual(plugin.activity.snapshot(fresh._activity_key)['writes'][0]['reason'], 'kanban_created')

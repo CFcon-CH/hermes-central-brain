@@ -90,6 +90,12 @@ def _publish(home, config, generation, task, args, alive):
                                                                                        deadline, topic=topic)
 
 
+@auto_observe.best_effort('publication_activity_failed')
+def _record_receipt(home, target, generation, receipt, result, reason):
+    key = activity.binding_key(receipt.scope, target, generation)
+    activity.write(home, key, target.site, 'auto_observe', result, reason, receipt.page_id)
+
+
 def handle(args, **_kwargs):
     from hermes_constants import get_hermes_home
 
@@ -108,6 +114,5 @@ def handle(args, **_kwargs):
         # Never return the exception payload, card contents or connection details to a model.
         return json.dumps({'result': 'failed', 'reason': 'publication_unconfirmed'})
     result, reason = ('skipped', 'already_published') if receipt.duplicate else ('written', 'published')
-    key = activity.binding_key(receipt.scope, config.target, generation)
-    activity.write(home, key, config.target.site, 'auto_observe', result, reason, receipt.page_id)
+    _record_receipt(home, config.target, generation, receipt, result, reason)
     return json.dumps({'result': result, 'reason': reason, 'page_id': receipt.page_id})

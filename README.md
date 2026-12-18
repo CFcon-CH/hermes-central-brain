@@ -1,6 +1,6 @@
 # Central Brain
 
-**Auto-Observe is on by default for configured profiles.** Substantial primary turns can contribute a sanitized assistant-authored brief. At an eligible primary session's compression or end, Central Brain hands admitted briefs to the `brain` profile through Kanban, including queued briefs from earlier sessions on the same binding and board. It does not hand over transcripts or tool output. Disable collection in the Central Brain Desktop settings. See [Auto-Observe setup and privacy limits](OBSERVATION-WRITER.md#auto-observe).
+**Auto-Observe is on by default for configured profiles.** Substantial primary turns can contribute a sanitized assistant-authored brief. Central Brain hands admitted briefs to the `brain` profile through Kanban. It drains queued briefs on the same binding and board at eligible compression or session end, and retries in the background at provider initialization and eligible turn start. It does not hand over transcripts or tool output. Disable collection in the Central Brain Desktop settings. See [Auto-Observe setup and privacy limits](OBSERVATION-WRITER.md#auto-observe).
 
 ![Central Brain: shared memory for agents on Confluence](assets/banner.png)
 

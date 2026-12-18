@@ -1,14 +1,21 @@
 """Admission and durable hand-off of assistant-authored Central Brain briefs."""
 import hashlib
 import json
+import logging
 import os
 import re
+import sqlite3
 import sys
 import time
 from contextlib import closing, nullcontext
 from contextvars import ContextVar
-from functools import partial
+from dataclasses import dataclass
+from functools import partial, wraps
+from threading import Lock
+from time import monotonic
 from types import ModuleType
+from unicodedata import normalize
+from weakref import ref
 
 from .observation_runtime import Journal
 from .observation_writer import ObservationError, safe_candidate
@@ -39,35 +46,66 @@ _SMALL_TALK = re.compile(r'(?:thanks|thank you|hello|hi|good (?:morning|afternoo
                          r'(?: (?:very much|so much|for (?:all )?your help|today|again))*[.! ]*', re.I)
 _OPT_OUT = re.compile(r'\[no[- _]?(?:observe|save)\]|\b(?:do not|don[’\']t|never)\s+'
                       r'(?:save|store|record|remember|share|publish|observe)\b', re.I)
+_TOKEN = re.compile(r'[^\W_]+')
 
 # Native memory activation and general hook discovery can import the plugin
 # twice. Share only the turn-local rendezvous, never a profile-global session.
-_turn_state = ModuleType('_hermes_central_brain_auto_turn_v1')
-_turn_state.turn = ContextVar('central_brain_auto_turn', default=None)
+_turn_state = ModuleType('_hermes_central_brain_auto_turn_v2')
+_turn_state.turn = ContextVar('central_brain_auto_turns', default={})
 _turn_state = sys.modules.setdefault(_turn_state.__name__, _turn_state)
+_logger = logging.getLogger(__name__)
 
 
+def best_effort(code, default=None):
+    """Keep optional collection failures out of host hooks and log no turn data."""
+    def decorate(fn):
+        @wraps(fn)
+        def guarded(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except Exception:
+                _logger.warning(code)
+                return default
+        return guarded
+    return decorate
+
+
+@best_effort('post_turn_failed')
 def post_turn(ask, *, session_id, user_message, assistant_response, side_question_token=None):
-    turn = _turn_state.turn.get()
-    if turn is None or turn[1] != session_id:
+    for turn in reversed(_turn_state.turn.get().values()):
+        collector = turn.owner()
+        if collector is not None and turn.session == session_id:
+            break
+    else:
         return
-    collector = turn[0]
-    if turn[2] or not collector.enabled():
+    if turn.captured or not collector.enabled():
         return
     # Capture before async memory sync so a subsequent compression cannot race it.
-    turn[2] = True
-    reason, findings = admit(user_message, assistant_response)
+    turn.captured = True
+    titles = collector.source_titles(session_id, user_message)
+    reason, findings = admit(user_message, assistant_response, titles)
     if reason == 'brief_missing' and side_question_token and ask is not None:
         try:
             brief = ask(side_question_token, 'Return only a Central Brain brief or an explicit opt-out. ' + INSTRUCTION)
         except Exception:
             brief = None
         if isinstance(brief, str) and brief.startswith('[obs'):
-            reason, findings = admit(user_message, brief)
+            reason, findings = admit(user_message, brief, titles)
     collector.record_admission(session_id, reason, findings)
 
 
-def admit(user, reply):
+def _tokens(text):
+    return set(_TOKEN.findall(normalize('NFKC', text).casefold()))
+
+
+def _echo(text, references):
+    tokens = _tokens(text)
+    # Require at least three shared words and 75% of the finding's unique words.
+    threshold = max(3, (3 * len(tokens) + 3) // 4)
+    return any(len(tokens & reference) >= threshold for reference in references)
+
+
+def admit(user, reply, source_titles=()):
     """Inspect the original input only locally; return safe reason codes or a final brief."""
     normalized = _input(user)
     _, blocked = _plan(normalized)
@@ -90,6 +128,7 @@ def admit(user, reply):
     start, end = markers[0], len(lines) - 1
     if markers != [start, end] or lines[start] != '[obs]' or lines[end] != '[/obs]' or not 1 <= end - start - 1 <= MAX_LINES:
         return 'brief_invalid', ()
+    references = [_tokens(text) for text in (normalized, *source_titles)]
     findings = []
     for line in lines[start + 1:end]:
         match = _LINE.fullmatch(line)
@@ -98,8 +137,9 @@ def admit(user, reply):
         disposition, text = match.groups()
         if not safe_candidate(text) or text.casefold() in normalized.casefold():
             return 'privacy_skip', ()
-        findings.append((disposition, text))
-    return None, tuple(findings)
+        if not _echo(text, references):
+            findings.append((disposition, text))
+    return (None, tuple(findings)) if findings else ('echo_skip', ())
 
 
 def _hash(parts):
@@ -166,7 +206,7 @@ def board_path():
     return kanban_db_path().resolve()
 
 
-def create_card(key, body, *, board=None):
+def create_card(key, body, *, board=None, before_create=lambda: None):
     from hermes_cli import kanban_db
     from hermes_cli.kanban_db_connect import connect
 
@@ -175,8 +215,11 @@ def create_card(key, body, *, board=None):
         # successful external commit must also reuse those, without redispatch.
         row = db.execute('SELECT id FROM tasks WHERE idempotency_key=? ORDER BY created_at, id LIMIT 1',
                          (key,)).fetchone()
-        return row[0] if row else kanban_db.create_task(
-            db, title=TITLE, body=body, assignee='brain', workspace_kind='scratch', idempotency_key=key)
+        if row:
+            return row[0]
+        before_create()
+        return kanban_db.create_task(db, title=TITLE, body=body, assignee='brain',
+                                     workspace_kind='scratch', idempotency_key=key)
 
 
 class Outbox(Journal):
@@ -197,32 +240,41 @@ class Outbox(Journal):
     def _prune(self, db, now):
         cutoff = (now - TTL,)
         expired = db.execute('DELETE FROM packages WHERE created < ? AND payload IS NOT NULL', cutoff).rowcount
+        db.execute('DELETE FROM packages WHERE created < ?', cutoff)
+        return expired
+
+    @best_effort('expiry_activity_failed')
+    def _record_expiry(self, expired):
         if expired and self.on_expired is not None:
             self.on_expired()
-        db.execute('DELETE FROM packages WHERE created < ?', cutoff)
 
-    def enqueue(self, scope, session, findings, destination=None):
+    def enqueue(self, scope, session, findings, destination=None, *, guard=nullcontext, allowed=lambda: True):
         if not _valid_findings(findings):
             return False
         session = _hash((scope, session))
         key = KEY_PREFIX + _hash((session, findings))
         payload = json.dumps({'version': 1, 'findings': findings, 'destination': destination},
                              ensure_ascii=True, separators=(',', ':'))
-        now = time.time()
-        with self.transaction() as db:
-            self._prepare(db)
-            self._prune(db, now)
-            changed = db.execute('INSERT OR IGNORE INTO packages SELECT ?, ?, ?, ?, ? '
-                                 'WHERE (SELECT count(*) FROM packages WHERE payload IS NOT NULL) < ?',
-                                 (key, session, now, payload, scope, MAX_PENDING)).rowcount
+        with guard():
+            if not allowed():
+                return None
+            now = time.time()
+            with self.transaction(monotonic() + 0.1) as db:
+                self._prepare(db)
+                expired = self._prune(db, now)
+                changed = db.execute('INSERT OR IGNORE INTO packages SELECT ?, ?, ?, ?, ? '
+                                     'WHERE (SELECT count(*) FROM packages WHERE payload IS NOT NULL) < ?',
+                                     (key, session, now, payload, scope, MAX_PENDING)).rowcount
+        self._record_expiry(expired)
         return changed == 1
 
     def flush(self, scope, create):
         with self.transaction() as db:
             self._prepare(db)
-            self._prune(db, time.time())
+            expired = self._prune(db, time.time())
             pending = db.execute('SELECT key, payload FROM packages WHERE scope=? AND payload IS NOT NULL '
                                  'ORDER BY created, key', (scope,)).fetchall()
+        self._record_expiry(expired)
         for key, payload in pending:
             create(key, _CARD_INSTRUCTION + payload)
             with self.transaction() as db:
@@ -231,11 +283,11 @@ class Outbox(Journal):
                            'ORDER BY created DESC, key DESC LIMIT -1 OFFSET ?)', (MAX_PENDING,))
         return len(pending)
 
-    def discard_pending(self):
+    def discard_pending(self, before=float('inf')):
         if self.path.exists():
             with self.transaction() as db:
                 self._prepare(db)
-                db.execute('DELETE FROM packages WHERE payload IS NOT NULL')
+                db.execute('DELETE FROM packages WHERE payload IS NOT NULL AND created < ?', (before,))
 
     def has_pending(self, scope):
         with self.transaction() as db:
@@ -243,16 +295,29 @@ class Outbox(Journal):
             return db.execute('SELECT 1 FROM packages WHERE scope=? AND payload IS NOT NULL LIMIT 1',
                               (scope,)).fetchone() is not None
 
+    def still_pending(self, key):
+        with self.transaction() as db:
+            return db.execute('SELECT 1 FROM packages WHERE key=? AND payload IS NOT NULL', (key,)).fetchone() is not None
+
+
+@dataclass
+class _Turn:
+    owner: ref
+    session: str
+    captured: bool = False
+
 
 class Collection:
     def __init__(self, home, scope, state, record, *, eligible=lambda: True, destination=None,
-                 guard=nullcontext, board=board_path):
+                 guard=nullcontext, board=board_path, source_titles=lambda _session, _user: ()):
         self.outbox = Outbox(home, partial(record, 'auto_observe', 'failed', 'expired'))
         self.scope, self.state, self.record = scope, state, record
         self.eligible = eligible
         self.destination = destination
         self.guard = guard
         self.board = board
+        self.source_titles = source_titles
+        self._drain_lock = Lock()
 
     def enabled(self):
         return self.eligible() is True and self.state() is True
@@ -260,48 +325,97 @@ class Collection:
     def _scope(self, board):
         return _hash((self.scope, os.path.normcase(str(board))))
 
+    @best_effort('start_failed')
     def start(self, session, skip):
-        _turn_state.turn.set(None if skip else [self, session, False])
+        # Copy the mapping for nested contexts; copied host callback contexts still
+        # share the capture flag for the same turn. Don't keep old providers alive.
+        turns = {key: turn for key, turn in _turn_state.turn.get().items() if turn.owner() is not None}
+        turns.pop(id(self), None)
+        if not skip:
+            turns[id(self)] = _Turn(ref(self), session)
+        _turn_state.turn.set(turns)
 
+    @best_effort('sync_failed')
     def sync(self, session, user, reply):
         if not self.enabled():
             return
-        turn = _turn_state.turn.get()
-        if turn is not None and turn[:2] == [self, session] and turn[2]:
+        turn = _turn_state.turn.get().get(id(self))
+        if turn is not None and turn.owner() is self and turn.session == session and turn.captured:
             return
-        self.record_admission(session, *admit(user, reply))
+        self.record_admission(session, *admit(user, reply, self.source_titles(session, user)))
 
     def record_admission(self, session, reason, findings):
         try:
-            with self.guard():
-                if not self.enabled():
+            if not self.enabled():
+                return
+            if reason is None:
+                queued = self.outbox.enqueue(self._scope(self.board()), session, findings, self.destination,
+                                             guard=self.guard, allowed=lambda: self.state() is True)
+                if queued is not False:  # Committed or vetoed by the recheck under the config lock.
                     return
-                if reason is None:
-                    if self.outbox.enqueue(self._scope(self.board()), session, findings, self.destination):
-                        return
-                    reason = 'duplicate_or_queue_full'
+                reason = 'duplicate_or_queue_full'
         except (ObservationError, OSError):
             reason = 'outbox_unavailable'
         self.record('auto_observe', 'skipped', reason)
 
-    def flush(self, create=None):
+    @best_effort('flush_failed')
+    def flush(self, create=None, *, spawn=None):
+        if not self.outbox.path.exists() or (spawn is not None and not self.enabled()):
+            return
+        if not self._drain_lock.acquire(blocking=False):
+            return
+
+        def drain():
+            try:
+                self._flush(create)
+            finally:
+                self._drain_lock.release()
+
+        if spawn is None:
+            drain()
+        else:
+            try:
+                spawn(drain, name='central-brain-outbox').start()
+            except Exception:
+                self._drain_lock.release()
+                raise
+
+    @best_effort('flush_failed')
+    def _flush(self, create):
         try:
-            if not self.outbox.path.exists():
-                return
             eligible = self.eligible()
             if eligible is False:
                 return
-            with self.guard():
-                state = self.state() if eligible is True else None
-                if state is False:
-                    self.outbox.discard_pending()
-                    return
-                board = self.board()
-                scope = self._scope(board)
-                if state is not True:
-                    if self.outbox.has_pending(scope):
-                        self.record('auto_observe', 'failed', 'handoff_deferred')
-                elif self.outbox.flush(scope, create or partial(create_card, board=board)):
-                    self.record('auto_observe', 'handed_over', 'kanban_created')
-        except Exception:
+            checked_at = time.time()
+            state = self.state() if eligible is True else None
+            if state is False:
+                # Do not touch rows enqueued after a concurrent re-enable.
+                self.outbox.discard_pending(before=checked_at)
+                return
+            board = self.board()
+            scope = self._scope(board)
+            if state is not True:
+                if self.outbox.has_pending(scope):
+                    self.record('auto_observe', 'failed', 'handoff_deferred')
+                return
+
+            def still_enabled(key, body):
+                if not self.enabled():
+                    raise ObservationError('handoff_deferred')
+
+                def check():
+                    # Redo the consent check after acquiring the native board's
+                    # write lock, without taking the config lock around SQLite.
+                    if not self.outbox.still_pending(key) or self.state() is not True:
+                        raise ObservationError('handoff_deferred')
+
+                if create is None:
+                    create_card(key, body, board=board, before_create=check)
+                else:
+                    check()
+                    create(key, body)
+
+            if self.outbox.flush(scope, still_enabled):
+                self.record('auto_observe', 'handed_over', 'kanban_created')
+        except (ObservationError, OSError, sqlite3.Error):
             self.record('auto_observe', 'failed', 'handoff_unavailable')
