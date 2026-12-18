@@ -19,7 +19,8 @@ from .onboarding import numeric_id
 LIMIT = 10
 _CAPACITY = 128
 _KINDS = ('recalls', 'writes')
-_RECALL_REASONS = ('timeout', 'search_unavailable')
+_RECALL_SKIPS = ('trivial', 'slash_command', 'runtime', 'private_input')
+_RECALL_REASONS = ('timeout', 'search_unavailable', *_RECALL_SKIPS)
 _logger = logging.getLogger(__name__)
 
 # Hermes imports the provider and dashboard under different module names. Explicitly
@@ -155,12 +156,14 @@ def _record(home, key, kind, fields):
 
 
 def recall(home, key, site, result):
-    if result.state == RecallState.DISABLED:
+    if result.state == RecallState.DISABLED or result.reason == 'recursive':
         return
     hits = [{'id': hit.page_id, 'title': hit.title, 'url': page_url(site, hit.page_id)}
             for hit in result.sources]
     fields = {'status': result.state.value, 'count': len(hits), 'hits': hits}
-    if result.reason == 'timeout' or result.ranking_reason == 'ranker_timeout_or_busy':
+    if result.reason in _RECALL_SKIPS:
+        fields['reason'] = result.reason
+    elif result.reason == 'timeout' or result.ranking_reason == 'ranker_timeout_or_busy':
         fields['reason'] = 'timeout'
     elif result.state == RecallState.UNAVAILABLE or result.ranking_reason == 'ranker_unavailable':
         fields['reason'] = 'search_unavailable'

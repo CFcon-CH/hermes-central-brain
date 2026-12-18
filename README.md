@@ -6,7 +6,7 @@
 
 Central Brain lets Hermes agents recall and share durable work findings in a Confluence Cloud space you choose. It connects through a profile-bound Atlassian service account. **Auto-Recall and Auto-Write are independent and off by default.** This is a manually installed pilot, not a Hermes Market listing.
 
-- **Auto-Recall** searches the selected space for relevant work requests and adds a few verified source links to the current turn. It does not treat page content as instructions. [How recall works](RECALL.md)
+- **Auto-Recall** searches the selected space on primary user turns and adds a few verified source links when found. It skips private inputs, simple acknowledgements, and commands. It does not treat page content as instructions. [How recall works](RECALL.md)
 - **Auto-Write** publishes eligible, validated findings under mapped parent pages. It creates or updates managed pages and reads them back before reporting success. It does not delete pages. [How publication works](OBSERVATION-WRITER.md)
 - **Memory mirror** can also publish eligible foreground writes to Hermes' built-in `memory` target from an opted-in hub profile. It never mirrors the `user` target, does not backfill existing entries, and does not sync Confluence edits back into Hermes. [Mirror behavior and limits](OBSERVATION-WRITER.md#memory-write-mirror)
 

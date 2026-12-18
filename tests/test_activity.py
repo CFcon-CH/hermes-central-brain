@@ -68,3 +68,28 @@ class ActivityMirrorTests(unittest.TestCase):
                 activity.recall(self.home, self.key, 'https://example.com', result)
                 self.assertEqual(activity.read_mirror(self.home, self.key)['recalls'][0].get('reason'), reason)
         self.assertNotIn('fixture private detail', self.path.read_text(encoding='utf-8'))
+
+    def test_recall_skips_round_trip_with_only_safe_reasons(self):
+        cases = ((RecallState.SKIPPED, 'trivial'), (RecallState.SKIPPED, 'slash_command'),
+                 (RecallState.SKIPPED, 'runtime'), (RecallState.PRIVACY_SKIP, 'private_input'))
+        with patch.object(activity, '_timestamp', return_value='2026-12-18T10:12:03Z'):
+            for state, reason in cases:
+                activity.recall(self.home, self.key, 'https://example.com', RecallResult(state, reason=reason))
+        expected = [{'status': state.value, 'reason': reason, 'count': 0, 'hits': [], 'time': '2026-12-18T10:12:03Z'}
+                    for state, reason in reversed(cases)]
+        self.assertEqual(activity.read_mirror(self.home, self.key)['recalls'], expected)
+        with patch.object(activity._registry, 'bindings', activity.OrderedDict()):
+            activity.attach(self.home, self.key)
+            self.assertEqual(activity.snapshot(self.key)['recalls'], expected)
+        data = json.loads(self.path.read_bytes())
+        data['recalls'][0]['reason'] = 'arbitrary detail'
+        self.path.write_text(json.dumps(data), encoding='utf-8')
+        self.assertNotIn('reason', activity.read_mirror(self.home, self.key)['recalls'][0])
+
+    def test_internal_receipts_never_consume_history(self):
+        activity.recall(self.home, self.key, 'https://example.com', RecallResult(RecallState.VERIFIED_EMPTY))
+        before = self.path.read_bytes()
+        for reason in ('non_primary', 'bot', 'recall_disabled', 'no_turn', 'superseded_turn', 'recursive'):
+            state = RecallState.UNAVAILABLE if reason == 'recursive' else RecallState.DISABLED
+            activity.recall(self.home, self.key, 'https://example.com', RecallResult(state, reason=reason))
+        self.assertEqual(self.path.read_bytes(), before)

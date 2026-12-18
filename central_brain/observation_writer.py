@@ -116,13 +116,11 @@ def marked_brief(reply: str, *, on_privacy_skip=None) -> str | None:
 
 
 def safe_candidate(text):
-    from .contracts import RecallState
-    from .recall import _input, _plan
+    from .recall_input import normalize_input, private_input
 
-    normalized = _input(text)
-    _, blocked = _plan(normalized)
+    normalized = normalize_input(text)
     return bool(normalized and not re.search(r'[/\\<>\[\]`]|\b[A-Za-z]:\S', normalized) and safe_brief(text)
-                and not (blocked and blocked.state == RecallState.PRIVACY_SKIP))
+                and not private_input(normalized))
 
 
 def candidate_ids(value: object) -> bool:
