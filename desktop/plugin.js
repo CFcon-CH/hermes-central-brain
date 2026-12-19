@@ -642,7 +642,8 @@ function BrainChip({ ctx, scope }) {
   const details = missing ? ['Central Brain is not enabled for this agent profile']
     : [`Connection: ${connection}`, ...counts, `Newest observation: ${newest}`,
     `Last recall: ${recall ? `${localActivityTime(recall.time)} · ${recallSummary(recall)}` : available ? 'No recalls since setup' : noHistory}`,
-    `Last write: ${write ? `${localActivityTime(write.time)} · ${writeSummary(write)}` : available ? 'No writes since setup' : noHistory}`];
+    ...(write ? [`Last write: ${localActivityTime(write.time)}`, writeSummary(write)]
+      : [`Last write: ${available ? 'No writes since setup' : noHistory}`])];
   const dotColor = missing ? 'var(--ui-text-quaternary)'
     : !connected ? 'var(--ui-red)' : countsAvailable ? 'var(--ui-success)' : 'var(--ui-status-warning, #d97706)';
   // Tip portals outside the bar and supplies the tooltip role, ARIA linkage, focus and Escape handling.
