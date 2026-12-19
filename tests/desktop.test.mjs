@@ -147,16 +147,51 @@ test('the SDK tip renders chip details above the bar and dismisses on mouse leav
   assert.equal(brain()['aria-describedby'], undefined);
 });
 
+function hoverBrainTip(chip) {
+  brainButton(chip).onMouseEnter();
+  return chip.find(({ props }) => props.role === 'tooltip').children.map(({ props }) => props.children);
+}
+
 test('a recorded recall does not obscure an empty write history in the visible tip', async () => {
   const chip = chipFixture(() => ({ ...activityData, observations: { total: null, newest: null },
     history: { status: 'available', recalls: [{ time: activityTime, status: 'skipped', reason: 'trivial', hits: [] }], writes: [] } }));
   chip.draw();
   await flush();
-  brainButton(chip).onMouseEnter();
-  const lines = chip.find(({ props }) => props.role === 'tooltip').children.map(({ props }) => props.children);
-  assert.deepEqual(lines, ['Connection: Connected', 'Pages written: 1', 'Observation pages: Not loaded',
+  assert.deepEqual(hoverBrainTip(chip), ['Connection: Connected', 'Pages written: 1', 'Observation pages: Not loaded',
     'Newest observation: Not loaded', `Last recall: ${localTime.format(new Date(activityTime))} · skipped (trivial)`,
     'Last write: No writes since setup']);
+});
+
+test('recall and write receipts use the same friendly text in the tooltip and Recent activity', async () => {
+  for (const [status, reason, summary] of [
+    ['no_match', undefined, 'no matching pages'],
+    ['unavailable', 'timeout', 'unavailable (timeout)'],
+    ['unavailable', undefined, 'unavailable'],
+  ]) {
+    const data = { ...activityData, history: { status: 'available',
+      recalls: [{ time: activityTime, status, reason, hits: [] }],
+      writes: [{ time: activityTime, source: 'auto_observe', result: 'skipped', reason: 'brief_missing' },
+        { time: activityTime, source: 'auto_observe', result: 'skipped', reason: 'privacy_skip' },
+        { time: activityTime, source: 'mirror', result: 'skipped', reason: 'brief_missing' }] } };
+    const time = localTime.format(new Date(activityTime));
+    const recall = `${time} · ${summary}`;
+    const write = `${time} · auto_observe: nothing saved (no findings in reply)`;
+    const chip = chipFixture(() => data);
+    const ui = fixture({ overview: () => overview, activity: () => data }, Settings);
+    chip.draw();
+    ui.draw();
+    await flush();
+    ui.draw();
+    await flush();
+    const lines = hoverBrainTip(chip);
+    assert.ok(lines.includes(`Last recall: ${recall}`), lines.join('\n'));
+    assert.ok(lines.includes(`Last write: ${write}`), lines.join('\n'));
+    const rows = ui.draw().filter((entry) => entry.type === 'li').map(({ props }) => props.children[0]);
+    assert.deepEqual(rows.slice(0, 4), [recall, write, `${time} · auto_observe: skipped (privacy_skip)`,
+      `${time} · mirror: skipped (brief_missing)`]);
+    chip.unmount();
+    ui.unmount();
+  }
 });
 
 function assertBrainDot(button, color) {

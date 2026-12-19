@@ -587,11 +587,18 @@ function useActivity(ctx, scope, enabled = true) {
 }
 
 function recallSummary(recall) {
-  if (['skipped', 'privacy_skip'].includes(recall.status) && recall.reason) return `skipped (${recall.reason})`;
+  if (recall.status === 'no_match') return 'no matching pages';
+  if (recall.reason && ['skipped', 'privacy_skip', 'unavailable'].includes(recall.status)) {
+    const label = recall.status === 'privacy_skip' ? 'skipped' : recall.status;
+    return `${label} (${recall.reason})`;
+  }
   return recall.status === 'hits' ? `${recall.count} ${recall.count === 1 ? 'hit' : 'hits'}` : recall.status;
 }
 
 function writeSummary(write) {
+  if (write.source === 'auto_observe' && write.reason === 'brief_missing') {
+    return 'auto_observe: nothing saved (no findings in reply)';
+  }
   const result = write.result === 'handed_over' ? 'handed over' : write.result;
   return `${write.source}: ${result} (${write.reason})`;
 }

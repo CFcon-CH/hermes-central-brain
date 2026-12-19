@@ -203,6 +203,8 @@ class TurnRecall:
             result = _render(self._scope, self._site, outcome.hits, self._budget)
         elif outcome.state == SearchState.VERIFIED_EMPTY:
             result = RecallResult(RecallState.VERIFIED_EMPTY)
+        elif outcome.state == SearchState.NO_MATCH:
+            result = RecallResult(RecallState.NO_MATCH)
         else:
             result = RecallResult(RecallState.UNAVAILABLE,
                                   reason='timeout' if outcome.reason == 'timeout' else 'search_unavailable')

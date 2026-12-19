@@ -160,6 +160,7 @@ class Candidate:
 class SearchState(str, Enum):
     HITS = 'hits'
     VERIFIED_EMPTY = 'verified_empty'
+    NO_MATCH = 'no_match'
     UNAVAILABLE = 'unavailable'
 
 
@@ -186,6 +187,7 @@ class SearchAdapterV1(Protocol):
 class RecallState(str, Enum):
     HITS = 'hits'
     VERIFIED_EMPTY = 'verified_empty'
+    NO_MATCH = 'no_match'
     UNAVAILABLE = 'unavailable'
     PRIVACY_SKIP = 'privacy_skip'
     SKIPPED = 'skipped'
