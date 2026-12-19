@@ -5,7 +5,7 @@ from contextvars import copy_context
 from dataclasses import replace
 from time import monotonic
 
-from .contracts import Candidate, EVIDENCE_LABELS
+from .contracts import Candidate, EVIDENCE_LABELS, SearchResult, SearchState
 from .onboarding import SetupError, cql_string, numeric_id, obj, records
 from .publisher_v2 import MANAGED_LABEL, MARKER, OUTDATED, global_labels, latest_state, managed_content, numbered_state
 from .search import INCOMPLETE_SEARCH, BoundedCalls, BoundSearch, SearchFailure, finish, remaining
@@ -132,8 +132,8 @@ class ConnectorSearch(BoundSearch):
         self._ranks = BoundedCalls(1)
 
     def brain_related(self, brief, deadline, limit):
-        candidates, incomplete = self._pool(brief, deadline)
-        if incomplete:
+        candidates, truncated, skipped = self._pool(brief, deadline)
+        if truncated or skipped:
             raise SearchFailure(INCOMPLETE_SEARCH)
         return tuple(hit.page_id for hit in _lexical(brief, candidates)[:limit])
 
@@ -142,13 +142,14 @@ class ConnectorSearch(BoundSearch):
             raise SearchFailure('ranker_not_configured')
         rank_deadline = deadline - RECALL_RENDER_RESERVE
         read_deadline = min(rank_deadline, monotonic() + RECALL_CANDIDATE_SECONDS) if self.automatic else deadline
-        candidates, incomplete = self._pool(query, read_deadline)
+        candidates, truncated, skipped = self._pool(query, read_deadline)
         remaining(deadline)
         if self.automatic:
-            outcome = self._recall_rank(query, limit, rank_deadline, candidates, incomplete)
+            outcome = self._recall_rank(query, limit, rank_deadline, candidates, truncated, skipped)
             if self._check_scope is not None:
                 self._check_scope()
             return outcome
+        incomplete = truncated or skipped
         if self.for_write and incomplete:
             raise SearchFailure(INCOMPLETE_SEARCH)
         return self.ranker.rank_candidates(query, limit, deadline, candidates, incomplete,
@@ -174,9 +175,10 @@ class ConnectorSearch(BoundSearch):
             raise SearchFailure('timeout') from None
         if self.for_write and rows and not candidates:
             raise SearchFailure(INCOMPLETE_SEARCH)
-        return candidates, query_cut or more or skipped
+        return candidates, query_cut or more, skipped
 
-    def _recall_rank(self, query, limit, deadline, candidates, incomplete):
+    def _recall_rank(self, query, limit, deadline, candidates, truncated, skipped):
+        incomplete = truncated or skipped
         if not candidates:
             return finish((), limit=limit, incomplete=incomplete)
         deadline = min(deadline, monotonic() + RECALL_RANK_MAX_SECONDS)
@@ -195,6 +197,9 @@ class ConnectorSearch(BoundSearch):
             except RuntimeError:
                 reason = 'ranker_unavailable'
             else:
+                # With a valid empty selection and no missed reads, only the pool bound prevented verified_empty.
+                if ranked.reason == INCOMPLETE_SEARCH and not skipped:
+                    return SearchResult(SearchState.NO_MATCH, truncated=True, ranking='model')
                 return replace(ranked, ranking='model')
         hits = _lexical(query, candidates)
         # A title-only miss cannot establish irrelevance when CQL also matches other fields.

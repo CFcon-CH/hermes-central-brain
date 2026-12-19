@@ -3,19 +3,24 @@ import time
 import unittest
 from concurrent.futures import Future
 from dataclasses import replace
+from tempfile import TemporaryDirectory
 from threading import Barrier, Event, Lock
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import test_publisher_v2 as publisher_fixtures
+from confluence_fixture import SITE, FixtureReader, reply
+
+from central_brain import activity
 from central_brain.contracts import Candidate
 from central_brain.observation_writer import ObservationError
 from central_brain.onboarding import SetupError
+from central_brain.recall import TurnRecall
 from central_brain.search import BoundedCalls, BoundSearch, SearchFailure, strict_json
-from central_brain.search_model import selections, gated_rank, snippet, text_filter
+from central_brain.search_model import gated_rank, selections, snippet, text_filter
 from central_brain.search_v2 import ConnectorSearch, expanded_labels
-from confluence_fixture import FixtureReader, reply, SITE
-import test_publisher_v2 as publisher_fixtures
 
+LONG_QUERY = 'analyse current build packaging parser validation workflow verify distinct targets today tomorrow later'
 
 class SearchV2Tests(unittest.TestCase):
     def fixture(self):
@@ -58,6 +63,14 @@ class SearchV2Tests(unittest.TestCase):
         ranked = self.query(fixture, query=long_query, ranker_answer='{"selections":[]}', for_write=True)
         self.assertEqual(ranked.state.value, 'verified_empty')
         self.assertEqual(self.calls[-1]['candidates'][0]['id'], '12')
+
+    def test_brain_related_rejects_truncated_query_terms(self):
+        fixture = self.fixture()
+        rank = Mock()
+        search = ConnectorSearch(fixture.config, fixture.scope, FixtureReader(fixture.dispatch, alias='example'), rank)
+        with self.assertRaisesRegex(SearchFailure, '^incomplete_search$'):
+            search.brain_related(LONG_QUERY, time.monotonic() + 5, 3)
+        rank.assert_not_called()
 
     def test_writer_can_create_first_page_after_verified_empty_inventory(self):
         from test_writer import CFG, TURN, model
@@ -433,6 +446,51 @@ class SearchV2Tests(unittest.TestCase):
         self.assertEqual(result.state.value, 'verified_empty')
         self.assertEqual((result.ranking, result.ranking_reason), ('model', None))
         rank.assert_called_once()
+
+    def test_automatic_empty_model_selection_distinguishes_truncation_from_failed_reads(self):
+        fixture = self.fixture()
+        for query, more, failed_read, expected in (
+            ('unrelated', True, None, 'no_match'),
+            (LONG_QUERY, False, None, 'no_match'),
+            ('unrelated', False, None, 'verified_empty'),
+            ('unrelated', True, 'GET_PAGE_BY_ID', 'unavailable'),
+            ('unrelated', False, 'GET_LABELS_FOR_PAGE', 'unavailable'),
+        ):
+            with self.subTest(query=query, more=more, failed_read=failed_read):
+                def read(name, args, request_id, more=more, failed_read=failed_read):
+                    if name.endswith('CQL_SEARCH'):
+                        ids = ('12',) if failed_read is None else ('12', '13')
+                        rows = [{'content': fixture.known | {'id': page_id, 'type': 'page',
+                                                             'space': {'id': '1', 'key': 'KB'}}} for page_id in ids]
+                        return reply({'results': rows, 'start': 0, 'size': len(rows),
+                                      'totalSize': len(rows) + int(more),
+                                      '_links': fixture.origin | ({'next': '/next'} if more else {})})
+                    if args.get('id') == '13':
+                        if name.endswith(failed_read):
+                            raise TimeoutError
+                        if name.endswith('GET_PAGE_BY_ID'):
+                            return reply(fixture.known | {'id': '13'})
+                    return fixture.dispatch(name, args, request_id)
+
+                rank = Mock(return_value='{"selections":[]}')
+                adapter = ConnectorSearch(fixture.config, fixture.scope, FixtureReader(read, alias='example'), rank,
+                                          automatic=True)
+                with TemporaryDirectory() as home:
+                    recall = TurnRecall(fixture.scope, 'session', lambda adapter=adapter: adapter,
+                                        enabled=True, primary=True,
+                                        report=lambda result: activity.recall(home, home, SITE, result))
+                    recall.start(query)
+                    result = recall.prefetch(query, 'session')
+                    rank.assert_called_once()
+                    self.assertEqual((result.state.value, result.context, result.sources), (expected, '', ()))
+                    self.assertEqual((result.reason, result.ranking, result.ranking_reason),
+                                     ('search_unavailable' if expected == 'unavailable' else None, 'model', None))
+                    saved = activity.read_mirror(home, home)
+                    row, = saved['recalls']
+                    self.assertEqual((row['status'], row['count'], row['hits']), (expected, 0, []))
+                    with patch.object(activity._registry, 'bindings', activity.OrderedDict()):
+                        activity.attach(home, home)
+                        self.assertEqual(activity.snapshot(home), saved)
 
     def test_automatic_space_read_timeout_never_starts_cql(self):
         fixture = self.fixture()
