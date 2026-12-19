@@ -12,6 +12,7 @@ from central_brain import auto_observe as auto, brain_publication as brain
 from central_brain.contracts import FeatureFlags
 from central_brain.observation_writer import ObservationError
 from central_brain.publisher_v2 import Publisher, managed_content
+from central_brain.search import SearchFailure
 from test_auto_observe import SUBSTANTIAL, candidate
 from test_host_integration import module
 import test_publisher_v2 as fixtures
@@ -199,11 +200,21 @@ class BrainCardTest(unittest.TestCase):
             self.assertEqual(json.loads(brain.handle(self.args))['result'], 'failed')
         self.open.assert_called_once()
 
-    def test_changed_task_and_incomplete_inventory_cannot_open_a_publication(self):
+    def test_changed_task_cannot_open_a_publication(self):
         changed = SimpleNamespace(**(vars(self.task) | {'body': 'Changed since selection'}))
         with patch.object(auto, 'current_task', side_effect=(self.task, changed)):
             self.assertEqual(json.loads(brain.handle(self.args))['result'], 'failed')
         self.open.assert_not_called()
-        with patch.object(brain.ConnectorSearch, '_pool', return_value=([], True)):
-            self.assertEqual(json.loads(brain.handle(self.args))['result'], 'failed')
-        self.assertIsNone(self.fixture.known)
+
+    def test_incomplete_inventory_cannot_open_a_publication(self):
+        for truncated, skipped in ((True, False), (False, True)):
+            with self.subTest(truncated=truncated, skipped=skipped), patch.object(
+                brain.ConnectorSearch, '_pool', return_value=([], truncated, skipped)
+            ):
+                # The handler hides all exceptions behind the same public receipt.
+                with self.assertRaises(SearchFailure) as failure:
+                    brain._publish(self.home, self.config, 'fixture-generation', self.task, self.args, lambda: True)
+                self.assertEqual(failure.exception.args, ('incomplete_search',))
+                self.assertEqual(json.loads(brain.handle(self.args)),
+                                 {'result': 'failed', 'reason': 'publication_unconfirmed'})
+                self.assertIsNone(self.fixture.known)
