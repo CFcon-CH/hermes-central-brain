@@ -116,6 +116,9 @@ test('the SDK tip renders chip details above the bar and dismisses on mouse leav
   const tooltip = () => chip.draw().find(({ props }) => props.role === 'tooltip');
   const brain = () => brainButton(chip);
   const fallback = brain().title;
+  assert.deepEqual(fallback.split('\n').slice(-2), [
+    `Last write: ${localTime.format(new Date(activityTime))}`, 'mirror: written (published)',
+  ]);
   assert.equal(tooltip(), undefined);
   assert.equal(brain()['aria-describedby'], undefined);
 
@@ -127,6 +130,7 @@ test('the SDK tip renders chip details above the bar and dismisses on mouse leav
     assert.equal(brain()['aria-describedby'], tip.props.id);
     assert.equal(brain().title, undefined, 'no competing native tooltip while open');
     assert.deepEqual(tip.props.children.map(({ props }) => props.children), fallback.split('\n'));
+    assert.equal(tip.props['aria-label'], fallback.split('\n').join('; '));
   }
 
   brain().onMouseEnter();
@@ -175,7 +179,7 @@ test('recall and write receipts use the same friendly text in the tooltip and Re
         { time: activityTime, source: 'mirror', result: 'skipped', reason: 'brief_missing' }] } };
     const time = localTime.format(new Date(activityTime));
     const recall = `${time} · ${summary}`;
-    const write = `${time} · auto_observe: nothing saved (no findings in reply)`;
+    const write = 'auto_observe: nothing saved (no findings in reply)';
     const chip = chipFixture(() => data);
     const ui = fixture({ overview: () => overview, activity: () => data }, Settings);
     chip.draw();
@@ -185,9 +189,9 @@ test('recall and write receipts use the same friendly text in the tooltip and Re
     await flush();
     const lines = hoverBrainTip(chip);
     assert.ok(lines.includes(`Last recall: ${recall}`), lines.join('\n'));
-    assert.ok(lines.includes(`Last write: ${write}`), lines.join('\n'));
+    assert.deepEqual(lines.slice(-2), [`Last write: ${time}`, write]);
     const rows = ui.draw().filter((entry) => entry.type === 'li').map(({ props }) => props.children[0]);
-    assert.deepEqual(rows.slice(0, 4), [recall, write, `${time} · auto_observe: skipped (privacy_skip)`,
+    assert.deepEqual(rows.slice(0, 4), [recall, `${time} · ${write}`, `${time} · auto_observe: skipped (privacy_skip)`,
       `${time} · mirror: skipped (brief_missing)`]);
     chip.unmount();
     ui.unmount();
