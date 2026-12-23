@@ -108,7 +108,7 @@ def _publish(home, config, generation, task, args, alive):
         key = auto_observe._hash((auto_observe.destination_key(target), 'wiki' if topic else 'observation', topic or text))
         # The title was read directly just before, so an expired reservation cannot hide a landed create.
         publisher = Publisher(config, scope, client, reserve=journal.reserve_again, reserved_reason='publication_in_progress',
-                              before_write=lambda: book.commit_to(digest, topic))
+                              before_write=lambda: book.commit_to(task.id, digest, topic))
         return publisher.publish_brain(scope, finding, key, deadline, topic=topic, holding=search.holding)
 
 

@@ -83,7 +83,7 @@ class Ledger(Journal):
                            [(run, NOT_ATTEMPTED, time.time(), card, digest) for digest in digests])
 
     def decline(self, card, digest):
-        """False once this card has tried to publish the finding: a failure must not end as a refusal."""
+        """False once a write for this card may have been sent or has failed: that must not end as a refusal."""
         with self._open() as db:
             return db.execute("INSERT INTO deliveries (card, digest, state) VALUES (?, ?, 'declined') "
                               "ON CONFLICT DO UPDATE SET state='declined', attempts=0 WHERE state IN ('asked', 'declined')",
@@ -98,10 +98,10 @@ class Ledger(Journal):
                        'WHERE digest=?', (page_id, seen, time.time(), time.time(), digest))
 
     def inherit(self, card, successor):
-        """A new card for an early closed one starts with the results that were already settled."""
+        """A new card for an early closed one starts with what is known, so a begun write stays begun there as well."""
         with self._open() as db:
             db.execute("INSERT OR IGNORE INTO deliveries (card, digest, state) SELECT ?, digest, state FROM deliveries "
-                       "WHERE card=? AND state IN ('confirmed', 'declined')", (successor, card))
+                       "WHERE card=? AND state != 'asked'", (successor, card))
 
     def cards(self):
         """``{card: {digest: row}}``"""
@@ -121,12 +121,18 @@ class Ledger(Journal):
             row = db.execute('SELECT topic FROM publications WHERE digest=?', (digest,)).fetchone()
             return topic if row is None else row[0]
 
-    def commit_to(self, digest, topic):
-        """Fix the kind and topic of a finding immediately before a write is sent."""
+    def commit_to(self, card, digest, topic):
+        """Immediately before a write is sent: fix the kind and topic of the finding, and note the write on its card.
+
+        The process can die before it hears of the result. The card then still says that a write may have been sent,
+        and only a verified result settles that.
+        """
         with self._open() as db:
             db.execute('INSERT OR IGNORE INTO publications (digest, topic) VALUES (?, ?)', (digest, topic))
             if db.execute('SELECT topic FROM publications WHERE digest=?', (digest,)).fetchone()[0] != topic:
                 raise ObservationError('publication_in_progress')  # Another run chose first, a moment ago.
+            db.execute("INSERT INTO deliveries (card, digest, state) VALUES (?, ?, 'sending') "
+                       "ON CONFLICT DO UPDATE SET state='sending'", (card, digest))
 
     def last_saved(self):
         """``(time, page_id)`` of the newest verified save, or None."""
@@ -208,8 +214,10 @@ def _refusal(task, tool_name, worker):
     if any(digest not in rows or rows[digest]['asked'] != run for digest in silent):
         book.ask(task.id, silent, run)
         indexes = ', '.join(f'index {digests.index(digest)}' for digest in silent)
-        return (f'Noch kein Ergebnis für {indexes}. Rufe dafür jetzt central_brain_publish auf oder lehne den Befund dort '
-                'mit decline ab. Danach schliesst du die Karte.')
+        begun = any(rows.get(digest, {}).get('state') in ('sending', 'failed') for digest in silent)
+        return (f'Noch kein Ergebnis für {indexes}. Rufe dafür jetzt central_brain_publish auf'
+                + (', ein früherer Versuch ist noch ungeklärt' if begun else ' oder lehne den Befund dort mit decline ab')
+                + '. Danach schliesst du die Karte.')
     if silent:
         book.ignored(task.id, silent, run)
         rows = book.cards()[task.id]

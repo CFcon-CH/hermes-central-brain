@@ -303,12 +303,13 @@ class DeliveryTest(BrainCase):
 
     def test_two_runs_with_different_choices_cannot_both_write(self):
         book = delivery.Ledger(self.home)
-        book.commit_to('d' * 64, 'first')
-        book.commit_to('d' * 64, 'first')
+        book.commit_to('t_1', 'd' * 64, 'first')
+        book.commit_to('t_2', 'd' * 64, 'first')
         for topic in (None, 'second'):
             self.assertEqual(book.choice('d' * 64, topic), 'first')
             with self.assertRaisesRegex(brain.ObservationError, 'publication_in_progress'):
-                book.commit_to('d' * 64, topic)
+                book.commit_to('t_3', 'd' * 64, topic)
+        self.assertNotIn('t_3', book.cards(), 'The run that lost the choice has sent nothing')
 
     def test_finding_that_reads_like_a_wiki_title_is_still_an_observation(self):
         text = 'Central Brain wiki: merges keep every earlier fact.'
@@ -333,9 +334,6 @@ class DeliveryTest(BrainCase):
         self.cloud.credentials_valid = True
         result, closed = self.retry(second, self.publish)
         self.assertEqual((result['reason'], closed, len(self.cloud.created())), ('already_published', 'closed', 1))
-
-    def decline(self, index=0, reason='not_verifiable'):
-        return json.loads(brain.handle({'index': index, 'decline': reason}))
 
     def test_declining_on_one_card_leaves_the_same_finding_on_another_card_open(self):
         first, second = self.card(), self.card(key='b')
@@ -388,10 +386,73 @@ class DeliveryTest(BrainCase):
             self.assertEqual(self.run_card(card)[1], 'closed')
         self.assertEqual(len(self.cloud.created()), 1)
 
-    def test_worker_killed_at_any_request_never_loses_or_doubles_a_finding(self):
-        class Killed(BaseException):
-            pass
+    def test_begun_write_cannot_end_as_a_refusal_after_a_crash(self):
+        for kind in ('create', 'label'):
+            for moment in ('before', 'after'):
+                for first, second in (({}, {}), ({'topic': 'verification'}, {}), ({}, {'topic': 'verification'})):
+                    with self.subTest(kind=kind, moment=moment, first=first, second=second):
+                        self.setUp()
+                        card = self.card()
+                        self.assertTrue(self.kill(card, lambda: self.publish(**first), kind, moment))
+                        self.assertEqual(len(self.cloud.created()), (kind, moment) != ('create', 'before'))
+                        self.reclaim(card)
+                        refused, asked, parked = self.worker(card, self.decline, self.close, self.close)
+                        self.assertEqual(refused, {'result': 'failed', 'reason': 'decline_after_publish'})
+                        self.assertIn('index 0', asked)
+                        self.assertNotIn('decline', asked)
+                        self.assertIn('not_attempted', parked)
+                        self.assertEqual(self.board.task(card).status, 'scheduled')
+                        # Only a verified result settles it, and it completes the page the dead run had chosen.
+                        result, closed = self.retry(card, lambda: self.publish(**second))
+                        self.assertIn(result['result'], ('written', 'skipped'))
+                        title = 'Central Brain wiki: verification' if first else FINDINGS[0].rstrip('.')
+                        self.assertEqual((closed, self.board.task(card).status, self.holding()), ('closed', 'done', [title]))
+                        self.assertIn('cb-managed', self.cloud.labels[result['page_id']])
 
+    def test_begun_wiki_merge_cannot_end_as_a_refusal_after_a_crash(self):
+        for moment in ('before', 'after'):
+            with self.subTest(moment=moment):
+                self.setUp()
+                self.worker(self.card(FINDINGS[1], key='b'), lambda: self.publish(topic='export'), self.close)
+                text = 'The export repeats every verification step.'
+                card = self.card(text)
+                self.assertTrue(self.kill(card, lambda: self.publish(topic='export'), 'update', moment))
+                self.reclaim(card)
+                self.assertEqual(self.worker(card, self.decline)[0]['reason'], 'decline_after_publish')
+                self.reclaim(card)
+                result, closed = self.worker(card, self.publish, self.close)
+                self.assertIn(result['result'], ('written', 'skipped'))
+                self.assertEqual((closed, self.holding(text)), ('closed', ['Central Brain wiki: export']))
+
+    def test_begun_write_replaces_an_earlier_question_or_refusal(self):
+        for name, earlier in (('asked for', self.close), ('declined', self.decline)):
+            with self.subTest(name=name):
+                self.setUp()
+                card = self.card()
+                self.assertTrue(self.kill(card, lambda: (earlier(), self.publish()), 'create', 'after'))
+                self.reclaim(card)
+                refused, still_open = self.worker(card, self.decline, self.close)
+                self.assertEqual(refused['reason'], 'decline_after_publish')
+                self.assertIn('index 0', still_open)
+                self.reclaim(card)
+                self.assertEqual((self.run_card(card)[1], len(self.cloud.created())), ('closed', 1))
+
+    def test_crash_before_any_write_still_allows_a_refusal(self):
+        card = self.card()
+        self.assertTrue(self.kill(card, self.publish, 'title', 'after'))
+        self.reclaim(card)
+        self.assertEqual(self.worker(card, self.decline, self.close)[1], 'closed')
+        self.assertEqual((self.cloud.created(), self.cloud.kinds['create']), ([], 0))
+
+    def test_refusal_on_another_card_leaves_a_begun_write_open(self):
+        first, second = self.card(), self.card(key='b')
+        self.assertTrue(self.kill(first, self.publish, 'create', 'after'))
+        self.assertEqual(self.worker(second, self.decline, self.close)[1], 'closed')
+        self.reclaim(first)
+        self.assertEqual(self.worker(first, self.decline)[0]['reason'], 'decline_after_publish')
+        self.assertIsNotNone(delivery.gate('kanban_complete', {'task_id': first}))
+
+    def test_worker_killed_at_any_request_never_loses_or_doubles_a_finding(self):
         kinds = ('tenant', 'user', 'space', 'search', 'page', 'title', 'labels', 'create', 'label')
         for kind in kinds:
             for moment in ('before', 'after'):
@@ -399,28 +460,7 @@ class DeliveryTest(BrainCase):
                     with self.subTest(kind=kind, moment=moment, occurrence=skip):
                         self.setUp()
                         card = self.card()
-                        request, seen = self.cloud.request, []
-
-                        def killing(method, url, **kwargs):
-                            hit = self.cloud._route(method, url.split('?')[0].split('.net', 1)[-1].split('.com', 1)[-1])[0] == kind
-                            seen.extend([kind] if hit else [])
-                            armed = hit and len(seen) == skip + 1
-                            if armed and moment == 'before':
-                                raise Killed
-                            reply = request(method, url, **kwargs)
-                            if armed:
-                                raise Killed
-                            return reply
-
-                        self.cloud.request = killing
-                        environment = self.board.claim(card)
-                        with patch.dict(os.environ, environment):
-                            try:
-                                self.publish()
-                            except Killed:
-                                pass
-                        self.assertEqual(self.board.task(card).status, 'running')
-                        self.cloud.request = request
+                        self.kill(card, self.publish, kind, moment, skip)
                         for _ in range(3):  # The dispatcher reclaims the dead run and tries again.
                             db = self.board.connect()
                             if self.board.task(card).status == 'running':
@@ -438,6 +478,7 @@ class DeliveryTest(BrainCase):
         first, asked, parked = self.worker(card, self.publish, self.close, self.close)
         self.assertEqual(first['result'], 'written')
         self.assertIn('index 1', asked)
+        self.assertIn('decline', asked)
         self.assertIn('not_attempted', parked)
         self.assertEqual(self.board.task(card).status, 'scheduled')
 

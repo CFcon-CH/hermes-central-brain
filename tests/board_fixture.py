@@ -22,6 +22,10 @@ FINDINGS = ('Repeated verification gave the same result.', 'The nightly export f
             'Release builds stay reproducible across both machines.')
 
 
+class Killed(BaseException):
+    """The worker process is gone. No handler of the plugin catches this."""
+
+
 class Board:
     """The handful of kanban_db calls the plugin makes, on a real SQLite file."""
 
@@ -209,6 +213,39 @@ class BrainCase(unittest.TestCase):
 
     def publish(self, index=0, **args):
         return json.loads(brain.handle({'index': index, 'node': NODE} | args))
+
+    def decline(self, index=0, reason='not_verifiable'):
+        return json.loads(brain.handle({'index': index, 'decline': reason}))
+
+    def kill(self, card, step, kind, moment, skip=0):
+        """One run that dies at a request. The board still shows it as running."""
+        request, seen = self.cloud.request, []
+
+        def killing(method, url, **kwargs):
+            hit = self.cloud._route(method, url.split('?')[0].split('.net', 1)[-1].split('.com', 1)[-1])[0] == kind
+            seen.extend([kind] if hit else [])
+            armed = hit and len(seen) == skip + 1
+            if armed and moment == 'before':
+                raise Killed
+            reply = request(method, url, **kwargs)
+            if armed:
+                raise Killed
+            return reply
+
+        with patch.object(self.cloud, 'request', killing), patch.dict(os.environ, self.board.claim(card)):
+            try:
+                step()
+            except Killed:
+                pass
+        self.assertEqual(self.board.task(card).status, 'running')
+        return len(seen) > skip
+
+    def reclaim(self, card):
+        """The dispatcher gives the card of a dead worker to a new run."""
+        db = self.board.connect()
+        self.addCleanup(db.close)
+        self.assertTrue(self.board._move(db, card, ('running',), status='ready'))
+        self.now += 1000
 
     def close(self, tool='kanban_complete', **args):
         """A closing board tool behind the plugin's pre_tool_call hook, as Hermes dispatches it."""

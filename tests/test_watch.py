@@ -305,6 +305,25 @@ class ClosedEarlyTest(WatchCase):
         self.review()
         self.assertEqual((len(self.handoffs()), self.messages(), len(self.cloud.created())), (2, [], 3))
 
+    def test_begun_write_stays_begun_on_the_new_card(self):
+        for name, begin in (('reply lost', lambda card: (
+                self.cloud.faults.append(('create', 'after', WireError(0))), self.worker(card, self.publish))),
+                            ('worker killed', lambda card: self.kill(card, self.publish, 'create', 'after'))):
+            with self.subTest(name=name):
+                self.setUp()
+                card = self.card()
+                begin(card)
+                self.now += 1000
+                self.close_outside(card)
+                self.review()
+                again = self.handoffs()[1]
+                refused, *_ = self.worker(again, self.decline)
+                self.assertEqual(refused['reason'], 'decline_after_publish')
+                self.reclaim(again)
+                self.assertEqual(self.run_card(again)[1], 'closed')
+                page, = self.cloud.created()
+                self.assertIn('cb-managed', self.cloud.labels[page['id']])
+
     def test_second_early_close_is_reported_instead_of_looping(self):
         card = self.card()
         delivery.Ledger(self.home).start()
