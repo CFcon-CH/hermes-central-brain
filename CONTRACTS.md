@@ -22,7 +22,7 @@ Automatic recall records ranking order and fallback reason as turn-local diagnos
 
 The card payload carries only `version`, an opaque `destination` hash, and `findings`. Kanban checks the package key inside the board transaction before creating a `brain` card. No card model or provider override is set.
 
-`central_brain_publish` accepts a finding index and a mapped node, with an optional topic slug for wiki merge. The tool re-reads the running card, checks profile and destination scope, and revalidates the admitted text before opening the checked `ATL_broker` connection. Neither page IDs nor replacement bodies are accepted from the model. An observation is immutable on this route; wiki merges resolve the verified `replace_page_id` locally and preserve existing facts. Activity events use `skipped`, `handed_over`, `written`, or `failed` and do not include package contents.
+`central_brain_publish` accepts a finding index and a mapped node, with an optional topic slug for wiki merge, or an index and a `decline` reason. The tool re-reads the running card, checks profile and destination scope, and revalidates the admitted text before opening the checked `ATL_broker` connection. Neither page IDs nor replacement bodies are accepted from the model. An observation is immutable on this route; wiki merges resolve the verified `replace_page_id` locally and preserve existing facts. Activity events use `skipped`, `handed_over`, `written`, or `failed` and do not include package contents.
 
 ## Writer and publisher
 

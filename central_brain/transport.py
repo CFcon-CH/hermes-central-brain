@@ -7,7 +7,7 @@ from typing import ClassVar
 
 _SITE = re.compile(r'https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.atlassian\.net')
 _READS = frozenset({'GET_CURRENT_USER', 'GET_SPACES', 'GET_SPACE_BY_ID', 'CQL_SEARCH',
-                    'GET_PAGE_BY_ID', 'GET_LABELS_FOR_PAGE'})
+                    'GET_PAGE_BY_ID', 'GET_PAGES_BY_TITLE', 'GET_LABELS_FOR_PAGE'})
 _WRITES = frozenset({'CREATE_PAGE', 'UPDATE_PAGE', 'ADD_CONTENT_LABEL'})
 BRAIN_IDENTITY = 'ATL_broker'
 IDENTITIES = ('codex', 'claude', 'localai', BRAIN_IDENTITY)

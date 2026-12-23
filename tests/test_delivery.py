@@ -1,0 +1,372 @@
+"""No silent loss: a package stays open until every finding has a verified result."""
+import json
+import os
+import re
+import unittest
+from unittest.mock import patch
+
+from board_fixture import FINDINGS, BrainCase
+from central_brain import activity, brain_publication as brain, delivery
+from central_brain.observation_runtime import Journal
+from central_brain.service_account import WireError
+
+FAILED_READ = ('search', 'before', WireError(500))
+
+
+class DeliveryTest(BrainCase):
+    def test_verified_package_closes_the_card(self):
+        card = self.card(*FINDINGS)
+        *results, closed = self.run_card(card, 3)
+        self.assertEqual([result['result'] for result in results], ['written'] * 3)
+        self.assertEqual((closed, self.board.task(card).status), ('closed', 'done'))
+        self.assertEqual(len(self.cloud.created()), 3)
+
+    def test_failed_write_reports_the_real_reason_and_keeps_the_card_open(self):
+        card = self.card()
+        self.cloud.faults.append(FAILED_READ)
+        with self.assertLogs(brain.__name__, 'WARNING') as logs:
+            result, closed = self.run_card(card)
+        self.assertEqual((result['result'], result['reason']), ('failed', 'read_unavailable'))
+        self.assertIn('read_unavailable', logs.output[0])
+        self.assertIn('read_unavailable', closed)
+        task = self.board.task(card)
+        self.assertEqual((task.status, task.completed_at), ('scheduled', None))
+        self.assertIn(FINDINGS[0], task.body)
+        self.assertGreater(task.scheduled_until, self.now)
+        row = self.history()[0]
+        self.assertEqual((row['result'], row['reason']), ('failed', 'read_unavailable'))
+
+    def history(self):
+        path = self.home / 'central-brain' / 'activity.json'
+        return json.loads(path.read_text(encoding='utf-8'))['writes']
+
+    def test_unverifiable_inventory_is_named_instead_of_publication_unconfirmed(self):
+        self.cloud.seed(30)
+        self.cloud.search_reply = lambda params, reply: reply | {'totalSize': reply['totalSize'] + 1}
+        result, _ = self.run_card(self.card())
+        self.assertEqual(result['reason'], 'incomplete_search')
+        self.assertEqual(self.cloud.created(), [])
+
+    def test_every_closing_tool_is_held_while_a_finding_is_unconfirmed(self):
+        for number, tool in enumerate(('kanban_complete', 'kanban_block', 'kanban_schedule', 'kanban_request_review')):
+            with self.subTest(tool=tool):
+                card = self.card(key='abcd'[number])
+                self.cloud.faults.append(FAILED_READ)
+                self.worker(card, self.publish, lambda tool=tool: self.close(tool))
+                self.assertEqual(self.board.task(card).status, 'scheduled')
+
+    def test_retry_intervals_grow_are_bounded_and_end_without_losing_the_package(self):
+        card = self.card()
+        waits = []
+        for _ in delivery.RETRY_DELAYS:
+            self.cloud.faults.append(FAILED_READ)
+            self.run_card(card)
+            waits.append(round(self.board.task(card).scheduled_until - self.now))
+            self.now = self.board.task(card).scheduled_until + 1
+            self.assertEqual(self.board.tick(), 1)
+        self.assertEqual(tuple(waits), delivery.RETRY_DELAYS)
+        self.assertEqual(sorted(waits), waits)
+        self.cloud.faults.append(FAILED_READ)
+        self.run_card(card)
+        task = self.board.task(card)
+        self.assertEqual((task.status, task.scheduled_until), ('scheduled', None))
+        self.assertIn(FINDINGS[0], task.body)
+
+    def test_retry_after_recovery_writes_once_and_closes(self):
+        card = self.card(*FINDINGS[:2])
+        self.cloud.faults.append(FAILED_READ)
+        first, second, closed = self.run_card(card, 2)
+        self.assertEqual((first['result'], second['result']), ('failed', 'written'))
+        self.assertIn('1 von 2', closed)
+        self.now += delivery.RETRY_DELAYS[0] + 1
+        self.board.tick()
+        first, second, closed = self.run_card(card, 2)
+        self.assertEqual((first['result'], second['reason'], closed), ('written', 'already_published', 'closed'))
+        self.assertEqual(sorted(page['title'] for page in self.cloud.created()),
+                         sorted(text.rstrip('.') for text in FINDINGS[:2]))
+
+    def test_repeated_calls_in_one_run_count_as_one_attempt(self):
+        card = self.card()
+        self.cloud.faults.extend([FAILED_READ] * 5)
+        self.worker(card, *[self.publish] * 5, self.close)
+        self.assertEqual(self.board.task(card).scheduled_until, int(self.now + delivery.RETRY_DELAYS[0]))
+
+    def test_lost_create_reply_is_reconciled_without_a_second_page(self):
+        for error in (WireError(0), WireError(500), WireError(200)):
+            for lag in (False, True):
+                with self.subTest(status=error.status, index_lag=lag):
+                    self.setUp()
+                    card = self.card()
+                    self.cloud.faults.append(('create', 'after', error))
+                    result, _ = self.run_card(card)
+                    self.assertEqual(result['result'], 'failed')
+                    self.assertIn(result['reason'], ('publication_reconciliation_required', 'publication_author_unverified'))
+                    page, = self.cloud.created()
+                    self.assertEqual(self.cloud.labels[page['id']], set())
+                    if lag:  # The search index does not know the page yet; the direct title read does.
+                        self.cloud.unindexed.add(page['id'])
+                    self.now += delivery.RETRY_DELAYS[0] + 1
+                    self.board.tick()
+                    result, closed = self.run_card(card)
+                    self.assertEqual((result['result'], result['page_id'], closed), ('written', page['id'], 'closed'))
+                    self.assertEqual(len(self.cloud.created()), 1)
+                    self.assertLessEqual({'cb-managed', 'type-observation', 'cb-state-1-assumed'}, self.cloud.labels[page['id']])
+                    self.assertFalse(Journal(self.home).suspended(self.generation))
+
+    def test_create_that_never_landed_is_sent_again_only_after_the_other_writer_must_be_done(self):
+        card = self.card()
+        self.cloud.faults.append(('create', 'before', WireError(0)))
+        self.assertEqual(self.run_card(card)[0]['reason'], 'publication_reconciliation_required')
+        self.assertEqual(self.cloud.created(), [])
+        # An operator can wake the card at once; a possibly running writer still owns the reservation.
+        self.now += 5
+        with patch.dict(os.environ, {}):
+            self.wake(card)
+        self.assertEqual(self.run_card(card)[0]['reason'], 'publication_in_progress')
+        self.assertEqual(self.cloud.created(), [])
+        self.now += delivery.RETRY_DELAYS[1] + 1
+        self.board.tick()
+        result, closed = self.run_card(card)
+        self.assertEqual((result['result'], closed, len(self.cloud.created())), ('written', 'closed', 1))
+
+    def wake(self, card):
+        db = self.board.connect()
+        self.addCleanup(db.close)
+        self.assertTrue(self.board.unblock_task(db, card))
+
+    def test_lost_label_reply_is_finished_without_a_second_page(self):
+        for moment in ('before', 'after'):
+            with self.subTest(moment=moment):
+                self.setUp()
+                card = self.card()
+                self.cloud.faults.append(('label', moment, WireError(0)))
+                self.assertEqual(self.run_card(card)[0]['result'], 'failed')
+                self.now += delivery.RETRY_DELAYS[0] + 1
+                self.board.tick()
+                result, closed = self.run_card(card)
+                self.assertEqual((result['result'] in ('written', 'skipped'), closed), (True, 'closed'))
+                page, = self.cloud.created()
+                self.assertIn('cb-managed', self.cloud.labels[page['id']])
+
+    def test_retry_may_choose_another_node_for_the_page_it_already_created(self):
+        self.cloud.pages['12'] = self.cloud.pages['11'] | {'id': '12', 'title': 'Kherep'}
+        self.cloud.labels['12'] = set()
+        self.cloud.target.nodes['Kherep'] = '12'
+        card = self.card()
+        self.cloud.faults.append(('create', 'after', WireError(0)))
+        self.run_card(card)
+        self.now += delivery.RETRY_DELAYS[0] + 1
+        self.board.tick()
+        result, closed = self.worker(card, lambda: self.publish(node='Kherep'), self.close)
+        self.assertEqual((result['result'], closed, len(self.cloud.created())), ('written', 'closed', 1))
+
+    def test_second_machine_with_the_same_package_finds_the_page(self):
+        self.assertEqual(self.run_card(self.card())[0]['result'], 'written')
+        first = self.cloud
+        self.setUp()  # Another home, board and journal; the same Confluence.
+        self.cloud = first
+        result, closed = self.run_card(self.card())
+        self.assertEqual((result['reason'], closed, len(first.created())), ('already_published', 'closed', 1))
+
+    def test_simultaneous_create_on_two_machines_leaves_one_page(self):
+        card = self.card()
+        self.cloud.faults.append(('create', 'after', WireError(400)))  # The other machine won between lookup and create.
+        self.assertEqual(self.run_card(card)[0]['result'], 'failed')
+        self.now += delivery.RETRY_DELAYS[0] + 1
+        self.board.tick()
+        self.assertEqual(self.run_card(card)[1], 'closed')
+        self.assertEqual(len(self.cloud.created()), 1)
+
+    def test_unlabelled_page_of_another_author_is_never_adopted(self):
+        card = self.card()
+        self.cloud.faults.append(('create', 'after', WireError(0)))
+        self.run_card(card)
+        page, = self.cloud.created()
+        page['authorId'] = page['version']['authorId'] = 'someone-else'
+        self.now += delivery.RETRY_DELAYS[0] + 1
+        self.board.tick()
+        result, _ = self.run_card(card)
+        self.assertEqual((result['result'], result['reason']), ('failed', 'not_a_current_managed_topic'))
+        self.assertEqual(self.cloud.labels[page['id']], set())
+
+    def test_rejected_token_and_renewed_credentials(self):
+        card = self.card()
+        self.cloud.revoked.add('fixture-1')  # Expired early: one 401, then a fresh grant in the same call.
+        self.assertEqual(self.run_card(card), [{'result': 'written', 'reason': 'published', 'page_id': '1000'}, 'closed'])
+        card = self.card(FINDINGS[1], key='b')
+        self.cloud.credentials_valid = False
+        result, closed = self.run_card(card)
+        self.assertEqual(result['reason'], 'token_unavailable')
+        self.assertNotRegex(json.dumps(result) + closed, 'fixture-[0-9]')
+        self.assertEqual(self.board.task(card).status, 'scheduled')
+        self.cloud.credentials_valid = True
+        self.now += delivery.RETRY_DELAYS[0] + 1
+        self.board.tick()
+        self.assertEqual(self.run_card(card)[1], 'closed')
+        self.assertEqual(len(self.cloud.created()), 2)
+
+    def test_hold_that_needs_a_person_is_not_released_by_a_retry(self):
+        card = self.card()
+        self.cloud.account = 'other-account'
+        self.assertEqual(self.run_card(card)[0]['reason'], 'connection_binding_mismatch')
+        self.cloud.account = 'fixture-account'
+        for _ in range(2):
+            self.now += 90_000
+            self.board.tick()
+            self.assertEqual(self.run_card(card)[0]['reason'], 'brain_publication_paused')
+        self.assertEqual(self.cloud.created(), [])
+        self.generation = 'applied-again'
+        self.now += 90_000
+        self.board.tick()
+        self.assertEqual(self.run_card(card)[1], 'closed')
+
+    def test_hold_recorded_by_an_older_version_still_needs_check_and_apply(self):
+        Journal(self.home).suspend(self.generation)
+        self.assertEqual(self.run_card(self.card())[0]['reason'], 'brain_publication_paused')
+        self.assertEqual(self.cloud.kinds['create'], 0)
+
+    def test_restart_with_waiting_packages_needs_nothing_but_board_and_ledger(self):
+        card = self.card()
+        self.cloud.faults.append(FAILED_READ)
+        self.run_card(card)
+        with patch.object(activity._registry, 'bindings', activity.OrderedDict()), patch.object(Journal, '_pending_holds', set()):
+            self.now += delivery.RETRY_DELAYS[0] + 1
+            self.board.tick()
+            self.assertEqual(self.run_card(card)[1], 'closed')
+        self.assertEqual(len(self.cloud.created()), 1)
+
+    def test_worker_killed_at_any_request_never_loses_or_doubles_a_finding(self):
+        class Killed(BaseException):
+            pass
+
+        kinds = ('tenant', 'user', 'space', 'search', 'page', 'title', 'labels', 'create', 'label')
+        for kind in kinds:
+            for moment in ('before', 'after'):
+                for skip in range(3):
+                    with self.subTest(kind=kind, moment=moment, occurrence=skip):
+                        self.setUp()
+                        card = self.card()
+                        request, seen = self.cloud.request, []
+
+                        def killing(method, url, **kwargs):
+                            hit = self.cloud._route(method, url.split('?')[0].split('.net', 1)[-1].split('.com', 1)[-1])[0] == kind
+                            seen.extend([kind] if hit else [])
+                            armed = hit and len(seen) == skip + 1
+                            if armed and moment == 'before':
+                                raise Killed
+                            reply = request(method, url, **kwargs)
+                            if armed:
+                                raise Killed
+                            return reply
+
+                        self.cloud.request = killing
+                        environment = self.board.claim(card)
+                        with patch.dict(os.environ, environment):
+                            try:
+                                self.publish()
+                            except Killed:
+                                pass
+                        self.assertEqual(self.board.task(card).status, 'running')
+                        self.cloud.request = request
+                        for _ in range(3):  # The dispatcher reclaims the dead run and tries again.
+                            db = self.board.connect()
+                            if self.board.task(card).status == 'running':
+                                self.board._move(db, card, ('running',), status='ready')
+                            db.close()
+                            self.now += 1000
+                            self.board.tick()
+                            if self.run_card(card)[1] == 'closed':
+                                break
+                        self.assertEqual(self.board.task(card).status, 'done')
+                        self.assertEqual(len(self.cloud.created()), 1)
+
+    def test_untried_finding_is_asked_for_once_and_then_parked(self):
+        card = self.card(*FINDINGS[:2])
+        first, asked, parked = self.worker(card, self.publish, self.close, self.close)
+        self.assertEqual(first['result'], 'written')
+        self.assertIn('index 1', asked)
+        self.assertIn('not_attempted', parked)
+        self.assertEqual(self.board.task(card).status, 'scheduled')
+
+    def test_brain_can_decline_a_finding_visibly(self):
+        card = self.card(*FINDINGS[:2])
+        written, declined, closed = self.worker(
+            card, self.publish, lambda: json.loads(brain.handle({'index': 1, 'decline': 'not_verifiable'})), self.close)
+        self.assertEqual((written['result'], closed), ('written', 'closed'))
+        self.assertEqual(declined, {'result': 'declined', 'reason': 'declined_not_verifiable'})
+        self.assertEqual(self.history()[0]['reason'], 'declined_not_verifiable')
+        for args in ({'index': 0, 'decline': 'because'}, {'index': 9, 'decline': 'not_verifiable'},
+                     {'index': 0, 'decline': 'not_verifiable', 'node': 'Operations'}):
+            with self.subTest(args=args):
+                card = self.card(FINDINGS[2], key='bcd'[len(args) - 2] if 'node' in args else 'be'[args['index'] > 0])
+                refused, = self.worker(card, lambda args=args: json.loads(brain.handle(args)))
+                self.assertEqual(refused, {'result': 'failed', 'reason': 'invalid_brain_selection'})
+
+    def test_wrong_arguments_do_not_count_as_a_delivery_failure(self):
+        card = self.card()
+        wrong, right, closed = self.worker(card, lambda: self.publish(topic='Not a slug'), self.publish, self.close)
+        self.assertEqual((wrong['reason'], right['result'], closed), ('invalid_wiki_topic', 'written', 'closed'))
+
+    def test_card_cannot_be_closed_early_from_another_session(self):
+        card = self.card()
+        self.assertIn('kein bestätigtes Ergebnis', self.close(task_id=card))
+        self.profile = 'default'
+        self.assertIn('kein bestätigtes Ergebnis', self.close(task_id=card))
+        self.assertIsNone(delivery.gate(tool_name='kanban_block', args={'task_id': card}))
+        self.assertEqual(self.board.task(card).status, 'ready')
+
+    def test_gate_ignores_other_tools_and_ordinary_cards(self):
+        db = self.board.connect()
+        self.addCleanup(db.close)
+        other = self.board.create_task(db, title='Ordinary', body='text', assignee='default', workspace_kind='scratch', idempotency_key=None)
+        self.assertIsNone(delivery.gate(tool_name='terminal', args={'task_id': other}))
+        self.assertIsNone(delivery.gate(tool_name='kanban_complete', args={'task_id': other}))
+        self.assertIsNone(delivery.gate(tool_name='kanban_complete', args={}))
+        self.assertIsNone(delivery.gate(tool_name='kanban_complete', args={'task_id': 't_unknown'}))
+
+    def test_gate_fails_closed_for_its_own_worker_and_open_for_everyone_else(self):
+        card = self.card()
+        with patch.object(delivery, '_load', side_effect=OSError('private path')):
+            message, = self.worker(card, self.close)
+            self.assertNotIn('private path', message)
+            self.assertIn('kanban_complete', message)
+            self.profile = 'default'
+            self.assertIsNone(delivery.gate(tool_name='kanban_complete', args={'task_id': card}))
+
+    def test_failed_park_allows_only_a_block(self):
+        card = self.card()
+        self.cloud.faults.append(FAILED_READ)
+        with patch.object(delivery, '_park', side_effect=OSError('private')):
+            _, refused, blocked = self.worker(card, self.publish, self.close, lambda: self.close('kanban_block'))
+        self.assertIn('kanban_block', refused)
+        self.assertEqual((blocked, self.board.task(card).status), ('closed', 'blocked'))
+
+    def test_waiting_card_from_the_previous_version_is_still_accepted(self):
+        # t_b3d3e37b and its siblings carry this exact text.
+        self.assertTrue(self.board.task(self.card()).body.startswith(
+            'Process this Central Brain package using the Central Brain publishing tools only. '))
+        self.assertEqual(self.run_card('t_1')[1], 'closed')
+
+    def test_ledger_and_messages_contain_no_finding_text(self):
+        card = self.card()
+        self.cloud.faults.append(FAILED_READ)
+        result, closed = self.run_card(card)
+        self.assertNotIn(FINDINGS[0], json.dumps(result) + closed)
+        for path in self.home.rglob('*'):
+            if path.is_file():
+                self.assertNotIn(FINDINGS[0].encode(), path.read_bytes(), path.name)
+
+    def test_failure_codes_never_carry_exception_payloads(self):
+        for error, code in ((RuntimeError('/private/path'), 'unexpected_error'), (OSError('/private/path'), 'profile_io_error'),
+                            (brain.SetupError('Confluence space binding mismatch'), 'confluence_response_invalid'),
+                            (brain.ObservationError('Free text /private'), 'confluence_response_invalid'),
+                            (TimeoutError('x'), 'timeout'),
+                            (brain.ConnectionNeedsAttention('service_account_scope_missing:write:page:confluence'),
+                             'service_account_scope_missing:write:page:confluence')):
+            with self.subTest(code=code):
+                self.assertEqual(brain.failure_code(error), code)
+                self.assertTrue(re.fullmatch('[a-z_:-]+', code))
+
+
+if __name__ == '__main__':
+    unittest.main()

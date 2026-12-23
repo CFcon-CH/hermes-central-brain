@@ -135,8 +135,10 @@ def publication_errors(*, enabled=True):
 
 
 class Publisher:
-    def __init__(self, config, scope, client, *, reserve, legacy_turn_id=None):
+    def __init__(self, config, scope, client, *, reserve, legacy_turn_id=None,
+                 reserved_reason='publication_reconciliation_required'):
         self.config, self.scope, self.client, self.reserve = config, scope, client, reserve
+        self.reserved_reason = reserved_reason
         self.legacy_turn_id = legacy_turn_id
 
     def publish(self, scope, finding, *, idempotency_key, deadline):
@@ -150,7 +152,7 @@ class Publisher:
         if topic is not None and (len(topic) > 64 or not WIKI_TOPIC.fullmatch(topic)):
             raise ObservationError('invalid_wiki_topic')
         publication = self.prepare(scope, finding, key, deadline)
-        with publication_errors(), client_budget(self.client, deadline):
+        with client_budget(self.client, deadline):  # The caller reports the actual reason code.
             return publication.run_brain(topic)
 
     def prepare(self, scope, finding, idempotency_key, deadline):
@@ -240,7 +242,11 @@ class _Publication:
         digest = 'cb-digest-' + brief_digest(self.finding.observation)
         if topic is not None:
             self.title = 'Central Brain wiki: ' + topic
-        page_id = self.match(destination)
+        # Not the search index: a retry must see a page whose create reply was lost a moment ago.
+        titled = destination.titled(self.title)
+        if len(titled) > 1:
+            raise ObservationError('ambiguous_fact')
+        page_id = titled[0] if titled else None
         if topic is None:
             rows, more = destination.search(' AND label = ' + cql_string(digest), limit=2)
             ids = [numeric_id(row['content']['id']) for row in rows]
@@ -255,9 +261,15 @@ class _Publication:
         page = destination.page(page_id)
         names = global_labels(destination.labels(page_id))
         previous = managed_content(page)
-        if (previous is None or not {MANAGED_LABEL, kind} <= names or page['title'] != self.title
-                or numeric_id(page.get('parentId')) != self.parent or previous[2] == OUTDATED_LINE
-                or latest_state(names)[1] not in ('confirmed', 'assumed')):
+        parent = numeric_id(page.get('parentId'))
+        # A retry may name another node than the attempt that created the page; any mapped parent is ours.
+        if (previous is None or page['title'] != self.title or parent not in self.target.nodes.values()
+                or previous[2] == OUTDATED_LINE):
+            raise ObservationError('not_a_current_managed_topic')
+        if self._unfinished_create(page, previous, names):
+            self.add_labels(destination, page_id, page, extra_labels=labels)
+            return self.owner.receipt(page_id, self.key, False)
+        if not {MANAGED_LABEL, kind} <= names or latest_state(names)[1] not in ('confirmed', 'assumed'):
             raise ObservationError('not_a_current_managed_topic')
         facts = (previous[1].removeprefix('Finding: '),)
         if topic is not None:
@@ -267,11 +279,21 @@ class _Publication:
             return self.owner.receipt(page_id, self.key, True)
         if topic is None:
             raise ObservationError('title_conflict')
+        if parent != self.parent:
+            raise ObservationError('not_a_current_managed_topic')
         if len(facts) >= 8 or not all(safe_candidate(fact) for fact in facts):
             raise ObservationError('wiki_merge_unavailable')
         self.finding = replace(self.finding, replace_page_id=page_id)
         return self.commit(destination, page_id, expected=page, extra_labels=labels,
                            body_suffix=tuple(WIKI_FACT + fact for fact in facts))
+
+    def _unfinished_create(self, page, content, names):
+        """Our own first revision with exactly this finding, whose label step never happened."""
+        account = self.target.binding.account_id
+        return (MANAGED_LABEL not in names and latest_state(names) == (0, None)
+                and content[1] == 'Finding: ' + self.finding.observation and content[2] == EVIDENCE_STATE_PREFIX + self.state
+                and page_version(page) == 1 and page.get('authorId') == account
+                and obj(page.get('version')).get('authorId') == account)
 
     def commit(self, destination, page_id, *, memory=False, expected=None, sequence=None, extra_labels=(),
                duplicate_cleanup=False, body_suffix=()):
@@ -286,7 +308,7 @@ class _Publication:
         duplicate = False
         if page_id is None:
             if not self.owner.reserve(self.key, self.deadline):
-                raise ObservationError('publication_reconciliation_required')
+                raise ObservationError(self.owner.reserved_reason)
 
             def verify_create(response):
                 locator = numeric_id(response.get('id'))

@@ -24,7 +24,7 @@ class ObservationRuntimeTests(unittest.TestCase):
         from central_brain.observation_writer import ObservationError
         with TemporaryDirectory(dir=Path.cwd()) as directory:
             first, peer = Journal(Path(directory)), Journal(Path(directory))
-            with (patch.object(first, '_apply', side_effect=ObservationError('publication_journal_unavailable')),
+            with (patch.object(first, 'transaction', side_effect=ObservationError('publication_journal_unavailable')),
                   self.assertRaises(ObservationError)):
                 first.suspend('old')
             self.assertTrue(peer.suspended('old'))

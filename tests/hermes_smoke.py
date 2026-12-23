@@ -411,7 +411,7 @@ def native_auto_observe(manager, provider):
                                      'HERMES_KANBAN_CLAIM_LOCK': claim.claim_lock}):
             result = registry.dispatch('central_brain_publish', {'index': 0, 'node': 'Operations'})
             assert isinstance(result, str), result
-            assert json.loads(result) == {'result': 'failed', 'reason': 'publication_unconfirmed'}, result
+            assert json.loads(result) == {'result': 'failed', 'reason': 'brain_binding_required'}, result
             assert not provider._collect_enabled(), 'The native brain claim must not be collected again'
 
 
@@ -440,7 +440,9 @@ def assert_recorded_history(fixture, history):
     assert recall['status'] == 'hits' and recall['count'] == 1
     assert recall['hits'] == [{'id': '43', 'title': 'Gateway migration',
                                'url': fixture.site + '/wiki/pages/viewpage.action?pageId=43'}]
-    assert len(history['writes']) == 10 and history['writes'][0]['result'] == 'handed_over'
+    failed, handed_over = history['writes'][:2]
+    assert len(history['writes']) == 10 and handed_over['result'] == 'handed_over'
+    assert (failed['result'], failed['reason']) == ('failed', 'brain_binding_required'), failed
     assert not any(value in json.dumps(history) for value in (QUERY, BRIEF, SESSION))
 
 

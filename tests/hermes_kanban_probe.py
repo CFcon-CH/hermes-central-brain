@@ -36,6 +36,51 @@ def verify_boundary_lease():
     print('Native same-agent lease rejected after the next turn and after 61 seconds; no model called')
 
 
+def verify_parking(home, board):
+    """The real board, the real pre_tool_call dispatcher and the real timer keep an unconfirmed card open."""
+    from hermes_cli import kanban_db
+    from hermes_cli.kanban_db_connect import connect
+    from hermes_cli.plugins import PluginContext, PluginManifest, get_plugin_manager, resolve_pre_tool_block
+
+    from central_brain import delivery
+
+    PluginContext(PluginManifest(name='fixture', key='fixture'), get_plugin_manager()).register_hook('pre_tool_call', delivery.gate)
+    payload = '{"version":1,"findings":[["measured","The native timer wakes a parked package."]],"destination":"fixture"}'
+    card = auto_observe.create_card(auto_observe.KEY_PREFIX + 'e' * 64, auto_observe._CARD_INSTRUCTION + payload, board=board)
+
+    def attempt(tool):
+        with closing(connect(board)) as db:
+            claim = kanban_db.claim_task(db, card, expect_assignee='brain')
+            assert claim is not None
+        with patch.dict(os.environ, {'HERMES_PROFILE_NAME': 'brain', 'HERMES_KANBAN_TASK': card,
+                                     'HERMES_KANBAN_RUN_ID': str(claim.current_run_id),
+                                     'HERMES_KANBAN_CLAIM_LOCK': claim.claim_lock}):
+            first = resolve_pre_tool_block(tool, {'summary': 'done'})
+            second = resolve_pre_tool_block(tool, {'summary': 'done'})
+        assert 'index 0' in (first or '') or first == second or 'geparkt' in (first or ''), first
+        with closing(connect(board)) as db:
+            return kanban_db.get_task(db, card)
+
+    task = attempt('kanban_complete')
+    assert task.status == 'scheduled' and task.scheduled_until and task.claim_lock is None, task
+    with closing(connect(board)) as db:
+        kanban_db.recompute_ready(db)
+        assert kanban_db.get_task(db, card).status == 'scheduled', 'The park must hold until its deadline'
+        with kanban_db.write_txn(db):
+            db.execute('UPDATE tasks SET scheduled_until=1 WHERE id=?', (card,))
+        kanban_db.recompute_ready(db)
+        assert kanban_db.get_task(db, card).status == 'ready', 'The board timer must start the next attempt'
+    digest, = delivery.package_digests(task)
+    delivery.Ledger(home).settle(digest, 'confirmed', page_id='1')
+    with closing(connect(board)) as db:
+        claim = kanban_db.claim_task(db, card, expect_assignee='brain')
+    with patch.dict(os.environ, {'HERMES_PROFILE_NAME': 'brain', 'HERMES_KANBAN_TASK': card,
+                                 'HERMES_KANBAN_RUN_ID': str(claim.current_run_id),
+                                 'HERMES_KANBAN_CLAIM_LOCK': claim.claim_lock}):
+        assert resolve_pre_tool_block('kanban_complete', {'summary': 'done'}) is None
+    print(f'Native board: {card} parked while unconfirmed, woken by its timer, closable once confirmed')
+
+
 def main():
     # Fail closed rather than reading or writing the live board.
     with TemporaryDirectory(prefix='cb-kanban-probe-') as directory:
@@ -96,6 +141,7 @@ def main():
         assert private.encode() not in outbox.path.read_bytes()
         print(f'Native MemoryManager callback: {ids[0]}, brain, ready, no overrides, '
               'one row after external-commit retry; raw text absent')
+        verify_parking(home, board)
         verify_boundary_lease()
 
 

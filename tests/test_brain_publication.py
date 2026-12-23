@@ -211,10 +211,10 @@ class BrainCardTest(unittest.TestCase):
             with self.subTest(truncated=truncated, skipped=skipped), patch.object(
                 brain.ConnectorSearch, '_pool', return_value=([], truncated, skipped)
             ):
-                # The handler hides all exceptions behind the same public receipt.
+                # The model and the status get the reason code, never the exception.
                 with self.assertRaises(SearchFailure) as failure:
                     brain._publish(self.home, self.config, 'fixture-generation', self.task, self.args, lambda: True)
                 self.assertEqual(failure.exception.args, ('incomplete_search',))
                 self.assertEqual(json.loads(brain.handle(self.args)),
-                                 {'result': 'failed', 'reason': 'publication_unconfirmed'})
+                                 {'result': 'failed', 'reason': 'incomplete_search'})
                 self.assertIsNone(self.fixture.known)

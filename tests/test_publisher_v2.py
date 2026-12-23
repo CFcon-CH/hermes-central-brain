@@ -65,6 +65,9 @@ class PublisherV2Tests(unittest.TestCase):
             if 'version' in args:
                 return reply(self.history[args['version']] | {'status': 'historical'})
             return reply(self.known)
+        if op == 'GET_PAGES_BY_TITLE':
+            found = self.known is not None and self.known['title'].casefold() == args['title'].casefold()
+            return reply({'results': [self.known] if found else [], '_links': self.origin})
         if op == 'CQL_SEARCH':
             rows = [] if self.known is None else [{'content': self.known | {'type': 'page', 'space': {'id': '1', 'key': 'KB'}}}]
             if ' AND label = ' in args['cql'] and args['cql'].rsplit('"', 2)[1] not in self.labels:

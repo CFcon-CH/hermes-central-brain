@@ -11,7 +11,7 @@ from threading import BoundedSemaphore, Lock
 from agent.memory_provider import MemoryProvider, RecallStatus, spawn_context_thread
 from hermes_constants import get_hermes_home
 
-from .central_brain import activity, auto_observe, brain_publication
+from .central_brain import activity, auto_observe, brain_publication, delivery
 from .central_brain.contracts import LEGACY_CONNECTOR_REMOVED, PublicationReceipt, Scope, TurnEvidence, legacy_connector
 from .central_brain.fact_journal import FactJournal
 from .central_brain.memory_mirror import admit_memory_write
@@ -440,6 +440,7 @@ def register(ctx):
         native = PluginContext(PluginManifest(name=NAME, key=NAME), get_plugin_manager())
         llm, side_question = native.llm, native.side_question
     ctx.register_hook('post_llm_call', partial(auto_observe.post_turn, side_question))
+    ctx.register_hook('pre_tool_call', delivery.gate)
     ctx.register_tool(brain_publication.TOOL, NAME, brain_publication.SCHEMA, brain_publication.handle,
                       check_fn=brain_publication.worker_context)
     ctx.register_auxiliary_task(WRITER_TASK, display_name='Central Brain observation writer',

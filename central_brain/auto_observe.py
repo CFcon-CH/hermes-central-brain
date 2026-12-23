@@ -155,8 +155,9 @@ def destination_key(target):
     return _hash((target.site, target.binding.cloud_id, target.space_id, target.space_key))
 
 
-def task_findings(task, target):
-    if (task is None or task.assignee != 'brain' or task.title != TITLE or task.status != 'running'
+def package(task):
+    """The destination and findings of one hand-off card, in whichever state the card is."""
+    if (task is None or task.assignee != 'brain' or task.title != TITLE
             or task.model_override is not None or task.provider_override is not None
             or not re.fullmatch(re.escape(KEY_PREFIX) + '[0-9a-f]{64}', task.idempotency_key or '')
             or not isinstance(task.body, str) or len(task.body) > 15000 or not task.body.startswith(_CARD_INSTRUCTION)):
@@ -165,13 +166,22 @@ def task_findings(task, target):
         payload = json.loads(task.body[len(_CARD_INSTRUCTION):])
         findings = payload['findings']
         if (payload.keys() == {'version', 'findings', 'destination'} and type(payload['version']) is int
-                and payload['version'] == 1 and payload['destination'] == destination_key(target)
+                and payload['version'] == 1
                 and isinstance(findings, list) and all(isinstance(row, list) and len(row) == 2
                                                        for row in findings) and _valid_findings(findings)):
-            return findings
+            return payload['destination'], findings
     except (TypeError, ValueError, KeyError, RecursionError):
         pass
     raise ObservationError('invalid_brain_package')
+
+
+def task_findings(task, target):
+    destination, findings = package(task)
+    if task.status != 'running':
+        raise ObservationError('brain_card_required')
+    if destination != destination_key(target):
+        raise ObservationError('invalid_brain_package')
+    return findings
 
 
 def current_task():

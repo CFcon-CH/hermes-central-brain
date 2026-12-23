@@ -133,6 +133,15 @@ class Destination:
                 raise SetupError('Unexpected historical page version')
         return page
 
+    def titled(self, title):
+        """Current page IDs with this title, read directly: a page that was just created is already visible here."""
+        rows = records(self.read('GET_PAGES_BY_TITLE', space_id=self.target.space_id, title=title))
+        for row in rows:
+            if (numeric_id(row.get('spaceId')) != self.target.space_id or row.get('status') != 'current'
+                    or _text(row.get('title')).casefold() != title.casefold()):
+                raise SetupError('Title lookup returned a page outside the request')
+        return [numeric_id(row.get('id')) for row in rows]
+
     def node(self, name, page_id, *, verify_author=False):
         seen = {numeric_id(self.space.get('homepageId'))}
         page = None

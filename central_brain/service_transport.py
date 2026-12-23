@@ -18,7 +18,8 @@ SPACE = 'read:space:confluence'
 PAGE = 'read:page:confluence'
 LABEL = 'read:label:confluence'
 SCOPES = {'GET_CURRENT_USER': (DETAILS,), 'CQL_SEARCH': (DETAILS,), 'GET_SPACES': (SPACE,),
-          'GET_SPACE_BY_ID': (SPACE,), 'GET_PAGE_BY_ID': (PAGE,), 'GET_LABELS_FOR_PAGE': (PAGE,),
+          'GET_SPACE_BY_ID': (SPACE,), 'GET_PAGE_BY_ID': (PAGE,), 'GET_PAGES_BY_TITLE': (PAGE,),
+          'GET_LABELS_FOR_PAGE': (PAGE,),
           'CREATE_PAGE': ('write:page:confluence',), 'UPDATE_PAGE': ('write:page:confluence',),
           'ADD_CONTENT_LABEL': (LABEL, 'write:label:confluence')}
 RECALL_SCOPES = (DETAILS, SPACE, PAGE)
@@ -47,6 +48,9 @@ def _read_route(operation, args):
         if args.get('start', 0) != 0:
             raise ConnectorError('read_unavailable')
         return _V1 + '/search', {k: args[k] for k in ('cql', 'expand', 'limit', 'cursor') if k in args}
+    if operation == 'GET_PAGES_BY_TITLE':
+        return _V2 + '/pages', {'space-id': numeric_id(args.get('space_id')), 'title': args['title'],
+                                'status': 'current', 'limit': 2}
     page_id = numeric_id(args.get('id'))
     if operation == 'GET_SPACE_BY_ID':
         return _V2 + '/spaces/' + page_id, {}
@@ -123,6 +127,7 @@ class ServiceConfluence:
         self._batch = ContextVar('service_account_read_batch', default=None)
         self._is_provisioned, self._is_current, self._suspend = is_provisioned, is_current, suspend
         self._hold = False
+        self.hold_reason = None  # Set before ``suspend`` runs, so its owner can record why.
         self._mutations = Lock()
 
     @contextmanager
@@ -288,9 +293,9 @@ class ServiceConfluence:
             yield mark_dispatched
         except BaseException as error:
             if pending:
-                self._latch()
+                reason = str(error) if isinstance(error, ConnectionNeedsAttention) else 'publication_reconciliation_required'
+                self._latch(reason)
                 if isinstance(error, Exception):
-                    reason = str(error) if isinstance(error, ConnectionNeedsAttention) else 'publication_reconciliation_required'
                     raise ConnectionNeedsAttention(reason) from None
             raise
 
@@ -366,9 +371,10 @@ class ServiceConfluence:
             raise ConnectionNeedsAttention('publication_label_conflict') from None
         raise ConnectionNeedsAttention('publication_reconciliation_required') from None
 
-    def _latch(self):
+    def _latch(self, reason):
         if not self._hold:
             self._hold = True
+            self.hold_reason = reason
             # The callback is bound to the originating profile and generation, even
             # if the provider shut down or the operator has since applied another setup.
             if self._suspend is not None:
@@ -376,7 +382,7 @@ class ServiceConfluence:
 
     def pause(self, reason) -> NoReturn:
         if self._is_current is not None and self._is_current():
-            self._latch()
+            self._latch(reason)
         raise ConnectionNeedsAttention(reason) from None
 
 
