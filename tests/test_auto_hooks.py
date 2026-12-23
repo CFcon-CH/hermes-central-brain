@@ -89,7 +89,7 @@ class CollectionTest(unittest.TestCase):
     def test_pending_expiry_is_reported_without_a_card(self):
         with patch.object(auto, 'time', SimpleNamespace(time=lambda: 100)):
             self.turn.sync('crashed-session', SUBSTANTIAL, candidate())
-        with patch.object(auto, 'time', SimpleNamespace(time=lambda: 101 + auto.TTL)):
+        with patch.object(auto, 'time', SimpleNamespace(time=lambda: 101 + auto.PENDING_TTL)):
             self.turn.flush(self.create)
             self.turn.flush(self.create)
         self.create.assert_not_called()
@@ -106,11 +106,11 @@ class CollectionTest(unittest.TestCase):
             raise RuntimeError('private activity payload')
 
         self.record.side_effect = record
-        with patch.object(auto.time, 'time', return_value=101 + auto.TTL), self.assertLogs(auto.__name__, 'WARNING'):
+        with patch.object(auto.time, 'time', return_value=101 + auto.PENDING_TTL), self.assertLogs(auto.__name__, 'WARNING'):
             self.turn.sync('new', SUBSTANTIAL, candidate())
         self.assertEqual(counts, [0])
         self.record.side_effect = None
-        with patch.object(auto.time, 'time', return_value=102 + auto.TTL):
+        with patch.object(auto.time, 'time', return_value=102 + auto.PENDING_TTL):
             self.turn.flush(self.create)
         self.create.assert_called_once()
 

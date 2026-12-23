@@ -30,6 +30,8 @@ KANBAN_AUTHOR = 'kanban:dispatcher'
 KANBAN_PROFILE = 'default'
 MAX_PENDING = 128
 TTL = 7 * 24 * 60 * 60
+# A finding that never reached the board is the only copy. It must survive a holiday of its profile.
+PENDING_TTL = 30 * 24 * 60 * 60
 INSTRUCTION = (
     'At the end of each substantial primary reply, add a final [obs] block, one line per durable finding '
     'starting with measured: or relayed:, closed by [/obs]. Use independent paraphrases only. Never quote '
@@ -292,9 +294,8 @@ class Outbox(Journal):
             db.execute('ALTER TABLE packages ADD COLUMN scope TEXT')
 
     def _prune(self, db, now):
-        cutoff = (now - TTL,)
-        expired = db.execute('DELETE FROM packages WHERE created < ? AND payload IS NOT NULL', cutoff).rowcount
-        db.execute('DELETE FROM packages WHERE created < ?', cutoff)
+        expired = db.execute('DELETE FROM packages WHERE created < ? AND payload IS NOT NULL', (now - PENDING_TTL,)).rowcount
+        db.execute('DELETE FROM packages WHERE created < ? AND payload IS NULL', (now - TTL,))
         return expired
 
     @best_effort('expiry_activity_failed')
@@ -348,6 +349,15 @@ class Outbox(Journal):
             self._prepare(db)
             return db.execute('SELECT 1 FROM packages WHERE scope=? AND payload IS NOT NULL LIMIT 1',
                               (scope,)).fetchone() is not None
+
+    def pending_findings(self):
+        """How many findings of this profile still wait for the board. Rows without a scope are never delivered."""
+        if not self.path.exists():
+            return 0
+        with self.transaction() as db:
+            self._prepare(db)
+            return sum(len(json.loads(payload)['findings'])
+                       for payload, in db.execute('SELECT payload FROM packages WHERE payload IS NOT NULL AND scope IS NOT NULL'))
 
     def still_pending(self, key):
         with self.transaction() as db:

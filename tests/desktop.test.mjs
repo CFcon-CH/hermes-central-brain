@@ -13,7 +13,7 @@ registerHooks({ resolve(specifier, context, next) {
   if (specifier in mocks) return { url: 'data:text/javascript,' + encodeURIComponent(mocks[specifier]), shortCircuit: true };
   return next(specifier, context);
 } });
-const { default: plugin, Settings, Wizard, steps, change, emptyDraft } = await import('../desktop/plugin.js');
+const { default: plugin, Settings, Wizard, steps, change, emptyDraft, reasonText } = await import('../desktop/plugin.js');
 
 globalThis.document = Object.assign(new EventTarget(), { hidden: false });
 globalThis.window = { setTimeout() {}, clearTimeout() {} };
@@ -117,7 +117,7 @@ test('the SDK tip renders chip details above the bar and dismisses on mouse leav
   const brain = () => brainButton(chip);
   const fallback = brain().title;
   assert.deepEqual(fallback.split('\n').slice(-2), [
-    `Last write: ${localTime.format(new Date(activityTime))}`, 'mirror: written (published)',
+    `Last activity: ${localTime.format(new Date(activityTime))}`, 'mirror: written (published)',
   ]);
   assert.equal(tooltip(), undefined);
   assert.equal(brain()['aria-describedby'], undefined);
@@ -163,7 +163,7 @@ test('a recorded recall does not obscure an empty write history in the visible t
   await flush();
   assert.deepEqual(hoverBrainTip(chip), ['Connection: Connected', 'Pages written: 1', 'Observation pages: Not loaded',
     'Newest observation: Not loaded', `Last recall: ${localTime.format(new Date(activityTime))} · skipped (trivial)`,
-    'Last write: No writes since setup']);
+    'Last activity: No writes since setup']);
 });
 
 test('recall and write receipts use the same friendly text in the tooltip and Recent activity', async () => {
@@ -189,10 +189,10 @@ test('recall and write receipts use the same friendly text in the tooltip and Re
     await flush();
     const lines = hoverBrainTip(chip);
     assert.ok(lines.includes(`Last recall: ${recall}`), lines.join('\n'));
-    assert.deepEqual(lines.slice(-2), [`Last write: ${time}`, write]);
+    assert.deepEqual(lines.slice(-2), [`Last activity: ${time}`, write]);
     const rows = ui.draw().filter((entry) => entry.type === 'li').map(({ props }) => props.children[0]);
-    assert.deepEqual(rows.slice(0, 4), [recall, `${time} · ${write}`, `${time} · auto_observe: skipped (privacy_skip)`,
-      `${time} · mirror: skipped (brief_missing)`]);
+    assert.deepEqual(rows.slice(0, 4), [recall, `${time} · ${write}`, `${time} · auto_observe: skipped (held back by the privacy filter)`,
+      `${time} · mirror: skipped (no findings in reply)`]);
     chip.unmount();
     ui.unmount();
   }
@@ -223,7 +223,7 @@ test('the status chip shows connection and activity, opens the setup page, and f
   assert.equal(brain.children[1], 'Brain 1 · 19');
   assert.equal(brain['aria-label'], 'Brain, Connected, Pages written: 1, Observation pages: 19');
   for (const detail of ['Connected', 'Pages written: 1', 'Observation pages: 19', `Newest observation: ${shownTime}`,
-    `Last recall: ${shownTime}`, `Last write: ${shownTime}`,
+    `Last recall: ${shownTime}`, `Last activity: ${shownTime}`,
     '1 hit', 'written', 'published']) assert.ok(brain.title.includes(detail), detail);
   assert.ok(!brain.title.includes(activityTime));
   brain.onClick();
@@ -232,6 +232,80 @@ test('the status chip shows connection and activity, opens the setup page, and f
   assert.deepEqual(chip.headerCalls, []);
   assert.deepEqual(rpc, [['plugin.central-brain.activity', { binding: 'binding' }, 10_000]]);
   chip.unmount();
+});
+
+const saved = { time: activityTime, page_id: '42', url: observation.url };
+const saveError = { time: activityTime, reason: 'incomplete_search' };
+const shown = localTime.format(new Date(activityTime));
+for (const [state, delivery, connection, color, lines] of [
+  ['ok', { state: 'ok', waiting: 0, last_success: saved, last_failure: null }, 'Connected', 'var(--ui-success)',
+    [`Last saved: ${shown}`, 'Last save error: None recorded', 'Waiting to be saved: 0']],
+  ['waiting', { state: 'waiting', waiting: 2, last_success: saved, last_failure: saveError }, 'Connected', 'var(--ui-success)',
+    [`Last saved: ${shown}`, `Last save error: ${shown} · Confluence returned an incomplete page list (incomplete_search)`,
+      'Waiting to be saved: 2']],
+  ['failing', { state: 'failing', waiting: 57, last_success: null, last_failure: saveError }, 'Connected, but saving fails', 'var(--ui-red)',
+    ['Last saved: Nothing recorded yet', `Last save error: ${shown} · Confluence returned an incomplete page list (incomplete_search)`,
+      'Waiting to be saved: 57']],
+  ['unproven', { state: 'unproven', waiting: 0, last_success: null, last_failure: null }, 'Connected, saving not proven yet',
+    'var(--ui-status-warning, #d97706)', ['Last saved: Nothing recorded yet', 'Last save error: None recorded', 'Waiting to be saved: 0']],
+  ['unknown', { state: 'unknown', waiting: null, last_success: null, last_failure: null }, 'Connected, saving status unavailable',
+    'var(--ui-status-warning, #d97706)', ['Saving status: Unavailable']],
+]) {
+  test(`a connection whose saving state is ${state} is shown as such in the chip and on the page`, async () => {
+    const data = { ...activityData, delivery };
+    const chip = chipFixture(() => data);
+    chip.draw();
+    await flush();
+    assertBrainDot(brainButton(chip), color);
+    assert.ok(brainButton(chip)['aria-label'].startsWith(`Brain, ${connection}, Pages written`));
+    assert.deepEqual(hoverBrainTip(chip).slice(0, 1 + lines.length), [`Connection: ${connection}`, ...lines]);
+    chip.unmount();
+    const ui = fixture({ overview: () => ({ ...overview, delivery }), activity: () => data }, Settings);
+    ui.draw();
+    await flush();
+    ui.draw();
+    await flush();
+    const badge = ui.find((el) => el.type === 'badge' && el.props.children === connection);
+    assert.equal(badge.variant, { ok: 'success', waiting: 'success', failing: 'destructive' }[state] ?? 'muted');
+    const notice = 'Observations are not being saved right now. They are kept and sent again automatically.';
+    assert.equal(ui.draw().some(({ props }) => props.children === notice), state === 'failing');
+    if (state !== 'unknown') assert.equal(ui.row('Waiting to be saved'), delivery.waiting);
+    ui.unmount();
+  });
+}
+
+test('the page follows the minute poll when saving starts to fail after the page was opened', async () => {
+  const fine = { state: 'ok', waiting: 0, last_success: saved, last_failure: null };
+  const ui = fixture({ overview: () => ({ ...overview, delivery: fine }),
+    activity: () => ({ ...activityData, delivery: { ...fine, state: 'failing', waiting: 1, last_failure: saveError } }) }, Settings);
+  ui.draw();
+  await flush();
+  ui.draw();
+  await flush();
+  ui.text('Connected, but saving fails');
+});
+
+test('waiting observations stay visible while Confluence is unreachable', async () => {
+  const chip = chipFixture(() => ({ connection: 'error', reason: 'confluence_unavailable', history: { status: 'unavailable' },
+    delivery: { state: 'failing', waiting: 4, last_success: saved, last_failure: saveError } }));
+  chip.draw();
+  await flush();
+  const lines = hoverBrainTip(chip);
+  assert.equal(lines[0], 'Connection: Unavailable');
+  assert.ok(lines.includes('Waiting to be saved: 4'));
+  assertBrainDot(brainButton(chip), 'var(--ui-red)');
+});
+
+test('every reason a turn can end with is shown in words', () => {
+  for (const code of ['brief_missing', 'no_finding', 'trivial_turn', 'user_opt_out', 'privacy_skip', 'echo_skip', 'brief_invalid',
+    'input_unchecked', 'outbox_unavailable', 'duplicate_or_queue_full', 'expired', 'handoff_deferred', 'handoff_unavailable',
+    'kanban_created', 'incomplete_search', 'inventory_limit_reached', 'token_unavailable', 'brain_publication_paused', 'read_unavailable',
+    'timeout', 'not_attempted']) {
+    assert.match(reasonText(code), /^[A-Za-z].* .*[a-z]$/, code);
+    assert.ok(!reasonText(code).includes('_'), code);
+  }
+  assert.equal(reasonText('something_new'), 'something_new');
+  assert.equal(reasonText('constructor'), 'constructor');
 });
 
 test('the status chip compacts large counts and warns when a connected count is not loaded', async () => {
@@ -324,7 +398,7 @@ for (const [scenario, error, notStarted] of [
     await flush();
     const brain = brainButton(ui);
     assert.equal(brain.children[1], 'Brain 1 · 19');
-    for (const kind of ['recall', 'write']) assert.ok(brain.title.split('\n').includes(`Last ${kind}: ${tooltip}`));
+    for (const kind of ['recall', 'activity']) assert.ok(brain.title.split('\n').includes(`Last ${kind}: ${tooltip}`));
     for (const section of ['Recent recalls', 'Recent writes']) {
       const { children } = ui.find(({ type, props }) => type === 'div' && props.children?.[0]?.props?.children === section);
       assert.equal(children[1].type, 'p');
@@ -374,7 +448,7 @@ test('the chip and Settings share a sixty-second poll and refresh when visible a
   const emptyChip = brainButton(chip);
   assertBrainDot(emptyChip, 'var(--ui-success)');
   assert.ok(emptyChip.title.includes('Last recall: No recalls since setup'));
-  assert.ok(emptyChip.title.includes('Last write: No writes since setup'));
+  assert.ok(emptyChip.title.includes('Last activity: No writes since setup'));
   assert.ok(emptyChip.title.includes('Newest observation: None'));
   view.text('No observation pages');
   view.unmount();
@@ -474,7 +548,7 @@ test('the overview toggle saves only a confirmed Auto-Observe preference', async
   const saving = toggle().onCheckedChange(false);
   assert.equal(toggle().disabled, true);
   assert.deepEqual(ui.calls.find(({ route }) => route === 'auto-observe').options.body, { enabled: false });
-  assert.ok(ui.draw().some(({ props }) => props.children?.[0]?.endsWith?.('auto_observe: handed over (kanban_created)')));
+  assert.ok(ui.draw().some(({ props }) => props.children?.[0]?.endsWith?.('auto_observe: handed over (waiting to be saved)')));
   respond();
   await saving;
   ui.draw();

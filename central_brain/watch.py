@@ -1,0 +1,262 @@
+"""Is anything stuck between the hand-off and Confluence? One status for the user, one message per disruption.
+
+All bookkeeping about messages lives on the board, on the incident card itself. Every session and every brain
+worker on this machine therefore sees the same state, also after a restart.
+"""
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import logging
+from pathlib import Path
+import re
+import time
+
+from . import activity, auto_observe, delivery
+from .observation_writer import ObservationError
+
+KEY_PREFIX = 'central-brain:incident:v1:'
+AUTHOR = 'central-brain'
+TITLE = 'Central Brain: Beobachtungen werden nicht gespeichert'
+REPORT_AFTER = 3  # Failed attempts, about 20 minutes after the first one.
+OVERDUE = 6 * 3600  # A card nobody finished, although no publication failed.
+GRACE = 300  # Another process may still be sending the message for a card this young.
+REVIEW_INTERVAL = 600
+IDLE_PROOF = 1800
+CARD_BLOCKED, NOT_PROCESSED = 'card_blocked', 'not_processed'
+# Short, because the board notifier cuts a reason at 160 characters.
+EXPLAIN = {
+    'incomplete_search': 'Confluence liefert die Seitenliste unvollständig',
+    'inventory_limit_reached': 'mehr als 500 verwaltete Seiten',
+    'token_unavailable': 'die Anmeldung bei Confluence scheitert',
+    'connection_needs_attention': 'die Anmeldung bei Confluence scheitert',
+    'connection_binding_mismatch': 'Konto oder Site passt nicht zur Einrichtung',
+    'brain_publication_paused': 'angehalten, im Profil brain Check und Apply nötig',
+    'brain_binding_required': 'im Profil brain ist kein ATL_broker eingerichtet',
+    'read_unavailable': 'Confluence antwortet nicht',
+    'timeout': 'Confluence antwortet zu langsam',
+    'publication_reconciliation_required': 'Confluence bestätigt das Schreiben nicht',
+    'publication_readback_mismatch': 'Confluence bestätigt das Schreiben nicht',
+    delivery.NOT_ATTEMPTED: 'der brain-Lauf sendet das Paket nicht ab',
+    CARD_BLOCKED: 'der brain-Lauf ist blockiert oder abgebrochen',
+    NOT_PROCESSED: 'die Übergabekarten werden nicht bearbeitet',
+}
+_CARD = re.compile(r'\bt_[0-9a-f]+\b')
+_SUBSCRIPTION = ('platform', 'chat_id', 'thread_id', 'user_id', 'user_id_alt', 'chat_type', 'notifier_profile',
+                 'delivery_mode', 'delivery_metadata')
+_logger = logging.getLogger(__name__)
+_next_review = 0.0
+_idle_since = {}
+
+
+@dataclass(frozen=True)
+class Package:
+    """One open hand-off card with what the ledger knows about its findings."""
+    card: str
+    status: str
+    created_at: float
+    until: float | None
+    waiting: int
+    attempts: int
+    failure: str | None
+    failed_at: float | None
+
+    def trouble(self, now):
+        if self.attempts >= REPORT_AFTER:
+            return self.failure
+        if self.status in ('blocked', 'triage'):
+            return CARD_BLOCKED
+        if (self.status != 'scheduled' or self.until is None) and now - self.created_at > OVERDUE:
+            return NOT_PROCESSED
+        return None
+
+
+def _packages(db, kanban_db, rows):
+    found = []
+    for (card,) in db.execute("SELECT id FROM tasks WHERE idempotency_key LIKE ? AND status NOT IN ('done', 'archived') "
+                              'ORDER BY created_at, id', (auto_observe.KEY_PREFIX + '%',)).fetchall():
+        task = kanban_db.get_task(db, card)
+        try:
+            digests = set(delivery.package_digests(task))
+        except ObservationError:
+            digests = {card}  # Unreadable, so nothing on it can be confirmed.
+        open_rows = [rows[digest] for digest in digests if digest in rows and rows[digest]['state'] not in delivery.SETTLED]
+        failed = max((row for row in open_rows if row['failed_at']), key=lambda row: row['failed_at'], default=None)
+        found.append(Package(
+            card, task.status, task.created_at, task.scheduled_until,
+            sum(rows.get(digest, {}).get('state') not in delivery.SETTLED for digest in digests),
+            max((row['attempts'] for row in open_rows), default=0),
+            failed and failed['failure'], failed and failed['failed_at']))
+    return found
+
+
+@dataclass(frozen=True)
+class Incident:
+    card: str
+    status: str
+    announced: bool
+    created_at: float
+    covers: frozenset
+
+
+def _incidents(db, kanban_db):
+    """Newest first, closed ones included: they prove what was already reported."""
+    found = []
+    for (card,) in db.execute('SELECT id FROM tasks WHERE idempotency_key LIKE ? ORDER BY created_at DESC, rowid DESC',
+                              (KEY_PREFIX + '%',)).fetchall():
+        task = kanban_db.get_task(db, card)
+        texts = [task.body or '', *(row.body for row in kanban_db.list_comments(db, card) if row.author == AUTHOR)]
+        found.append(Incident(card, task.status, task.block_kind is not None, task.created_at,
+                              frozenset(_CARD.findall(' '.join(texts)))))
+    return found
+
+
+def _delivered_since(db, moment):
+    return db.execute('SELECT 1 FROM tasks WHERE idempotency_key LIKE ? AND completed_at > ? LIMIT 1',
+                      (auto_observe.KEY_PREFIX + '%', moment)).fetchone() is not None
+
+
+def explain(code):
+    return EXPLAIN.get(code, 'Grund ' + code[:60])
+
+
+def message(code, waiting):
+    noun = 'Beobachtung wartet' if waiting == 1 else 'Beobachtungen warten'
+    return f'Central Brain speichert nicht: {explain(code)}. {waiting} {noun}, nichts ist verloren.'
+
+
+def _body(code, cards):
+    return (f'Beobachtungen aus Hermes-Sitzungen kommen seit mehreren Versuchen nicht im Central Brain an.\n\n'
+            f'Grund: {explain(code)} (`{code}`)\nBetroffene Übergabekarten: {", ".join(cards)}\n\n'
+            'Die Pakete bleiben auf ihren Karten und werden mit wachsenden Abständen erneut gesendet. Für dieselbe Störung '
+            'kommt keine weitere Meldung. Diese Karte schliesst sich von selbst, sobald alle betroffenen Pakete gespeichert sind.\n\n'
+            'Prüfen: `hermes -p brain memory status` und das Log des Profils brain (Zeilen mit "Central Brain").\n'
+            'Ein geparktes Paket sofort erneut senden: `hermes kanban unblock <Übergabekarte>`.')
+
+
+def _stuck(packages, now):
+    """Cards worth a message. An old card alone proves nothing: the machine may have slept until a minute ago.
+
+    So an untouched card counts only after this process watched it stay untouched. The monotonic clock stands
+    still during sleep, and a process that lives shorter leaves the message to a longer one.
+    """
+    troubles = {package.card: reason for package in packages if (reason := package.trouble(now))}
+    idle = {card for card, reason in troubles.items() if reason == NOT_PROCESSED}
+    for card in set(_idle_since) - idle:
+        _idle_since.pop(card, None)
+    seen = time.monotonic()
+    return {card: reason for card, reason in troubles.items()
+            if card not in idle or seen - _idle_since.setdefault(card, seen) >= IDLE_PROOF}
+
+
+def _cover(db, kanban_db, incidents, fresh):
+    """Attach newly stuck cards to the running disruption, or open a new incident. Returns a new card's ID."""
+    cards = sorted(fresh)
+    if incidents and not _delivered_since(db, incidents[0].created_at):
+        kanban_db.add_comment(db, incidents[0].card, AUTHOR, 'Auch betroffen: ' + ', '.join(cards))
+        return None
+    # A card is covered by one incident only, so its ID makes the key unique and a repeated attempt harmless.
+    return kanban_db.create_task(db, title=TITLE, body=_body(fresh[cards[0]], cards), assignee='default', created_by=AUTHOR,
+                                 workspace_kind='scratch', idempotency_key=KEY_PREFIX + cards[0], initial_status='blocked')
+
+
+def _announce(db, kanban_db, card, code, waiting):
+    """Turn the silent card into the one message, in the chat that received the board's latest messages."""
+    from hermes_cli import kanban_db_notify as notify
+
+    chat = max(notify.list_notify_subs(db), key=lambda row: row.get('created_at') or 0, default=None)
+    if chat is None:
+        _logger.warning('Central Brain watch: incident_without_chat')
+    else:
+        notify.add_notify_sub(db, task_id=card, **{name: chat[name] for name in _SUBSCRIPTION if chat.get(name)})
+    kanban_db.block_task(db, card, reason=message(code, waiting), kind='needs_input')
+
+
+def _close(db, kanban_db, card):
+    from hermes_cli import kanban_db_notify as notify
+
+    for row in notify.list_notify_subs(db, card):  # The recovery itself is no second message.
+        notify.remove_notify_sub(db, task_id=card, platform=row['platform'], chat_id=row['chat_id'],
+                                 thread_id=row.get('thread_id'))
+    kanban_db.complete_task(db, card, summary='Alle betroffenen Beobachtungen sind gespeichert.')
+
+
+@auto_observe.best_effort('review_failed')
+def review():
+    """Report what is newly stuck, close what recovered, and give exhausted packages one more attempt."""
+    from hermes_cli import kanban_db
+    from hermes_cli.kanban_db_connect import connect
+
+    if not kanban_db.kanban_db_path().exists():
+        return
+    rows, now = delivery.ledger().rows(), time.time()
+    with closing(connect()) as db:
+        packages = _packages(db, kanban_db, rows)
+        if not packages:
+            _idle_since.clear()
+            if all(incident.status != 'blocked' for incident in _incidents(db, kanban_db)):
+                return
+        with kanban_db.write_txn(db):
+            incidents = _incidents(db, kanban_db)
+            covered = frozenset().union(*(incident.covers for incident in incidents))
+            stuck = _stuck(packages, now)
+            fresh = {card: reason for card, reason in stuck.items() if card not in covered}
+            opened = _cover(db, kanban_db, incidents, fresh) if fresh else None
+        waiting = sum(package.waiting for package in packages)
+        if opened is not None:
+            _announce(db, kanban_db, opened, fresh[min(fresh)], waiting)
+        still_open = {package.card for package in packages}
+        for incident in incidents:
+            if incident.status != 'blocked' or now - incident.created_at <= GRACE:
+                continue
+            affected = incident.covers & still_open
+            if not affected:
+                _close(db, kanban_db, incident.card)
+            elif not incident.announced:  # Its creator died before the message was out.
+                _announce(db, kanban_db, incident.card, next((stuck[card] for card in sorted(affected) if card in stuck),
+                                                             NOT_PROCESSED), waiting)
+        for package in packages:
+            if (package.status == 'scheduled' and package.until is None and package.failed_at is not None
+                    and package.attempts == len(delivery.RETRY_DELAYS) + 1 and _delivered_since(db, package.failed_at)):
+                kanban_db.unblock_task(db, package.card)
+
+
+def review_due():
+    """At most one review per interval and process."""
+    global _next_review
+    now = time.monotonic()
+    if now < _next_review:
+        return False
+    _next_review = now + REVIEW_INTERVAL
+    return True
+
+
+def _iso(moment):
+    return datetime.fromtimestamp(moment, timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+
+
+def status(home, target):
+    """What the user may rely on: the last verified save, the last failure, and how many findings still wait."""
+    try:
+        return _status(home, target)
+    except Exception:
+        _logger.warning('Central Brain watch: status_unavailable')
+        return {'state': 'unknown', 'waiting': None, 'last_success': None, 'last_failure': None}
+
+
+def _status(home, target):
+    from hermes_cli import kanban_db
+    from hermes_cli.kanban_db_connect import connect
+
+    rows, packages = delivery.ledger().rows(), []
+    if kanban_db.kanban_db_path().exists():
+        with closing(connect()) as db:
+            packages = _packages(db, kanban_db, rows)
+    waiting = sum(package.waiting for package in packages) + auto_observe.Outbox(Path(home)).pending_findings()
+    success = max((row for row in rows.values() if row['state'] == 'confirmed'), key=lambda row: row['settled_at'], default=None)
+    failure = max((row for row in rows.values() if row['failed_at']), key=lambda row: row['failed_at'], default=None)
+    now = time.time()
+    failing = any(package.attempts or package.trouble(now) for package in packages)
+    return {'state': 'failing' if failing else 'waiting' if waiting else 'ok' if success else 'unproven', 'waiting': waiting,
+            'last_success': success and {'time': _iso(success['settled_at']), 'page_id': success['page_id'],
+                                         'url': activity.page_url(target.site, success['page_id'])},
+            'last_failure': failure and {'time': _iso(failure['failed_at']), 'reason': failure['failure']}}

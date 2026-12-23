@@ -144,7 +144,11 @@ def _refusal(task, tool_name, worker):
     if ignored:
         book.fail(ignored, NOT_ATTEMPTED, worker_run())
         rows = book.rows()
-    return _park(task, len(digests), [rows[digest] for digest in unsettled])
+    refusal = _park(task, len(digests), [rows[digest] for digest in unsettled])
+    from . import watch
+
+    watch.review()
+    return refusal
 
 
 def _park(task, total, failed):

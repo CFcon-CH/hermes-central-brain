@@ -60,6 +60,10 @@ class Board:
     def create_task(self, db, *, title, body, assignee, workspace_kind, idempotency_key, initial_status='running',
                     created_by=None):
         with self.write_txn(db, allow_nested=True):
+            known = idempotency_key and db.execute("SELECT id FROM tasks WHERE idempotency_key=? AND status != 'archived'",
+                                                   (idempotency_key,)).fetchone()
+            if known:
+                return known[0]
             number = db.execute('SELECT count(*) FROM tasks').fetchone()[0] + 1
             status = 'blocked' if initial_status == 'blocked' else 'ready'
             db.execute('INSERT INTO tasks (id, title, body, assignee, status, created_by, created_at, idempotency_key) '
@@ -88,10 +92,17 @@ class Board:
         return self._move(db, task_id, ('blocked', 'scheduled'), status='ready', scheduled_until=None)
 
     def block_task(self, db, task_id, *, reason=None, kind=None, expected_run_id=None):
-        moved = self._move(db, task_id, ('ready', 'running', 'blocked'), run=expected_run_id, status='blocked', block_kind=kind)
-        if moved:
+        # Like Hermes: an already blocked card is classified once, never re-typed.
+        with self.write_txn(db):
+            row = db.execute('SELECT status, block_kind FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if row['status'] == 'blocked' and (kind is None or row['block_kind'] is not None):
+                return False
+            db.execute("UPDATE tasks SET status='blocked', block_kind=? WHERE id=? AND (? IS NULL OR current_run_id=?)",
+                       (kind, task_id, expected_run_id, expected_run_id))
             self.event(db, task_id, 'blocked', reason)
-        return moved
+            if kind == 'needs_input' and db.execute('SELECT 1 FROM subs WHERE task=?', (task_id,)).fetchone():
+                self.event(db, task_id, 'notified', reason)
+        return True
 
     def complete_task(self, db, task_id, *, summary=None, expected_run_id=None):
         moved = self._move(db, task_id, ('running', 'ready', 'blocked', 'review'), run=expected_run_id, status='done',
@@ -101,12 +112,15 @@ class Board:
         return moved
 
     def event(self, db, task_id, kind, reason):
-        with self.write_txn(db):
+        with self.write_txn(db, allow_nested=True):
             db.execute('INSERT INTO events VALUES (?, ?, ?)', (task_id, kind, reason))
 
     def add_comment(self, db, task_id, author, body):
         with self.write_txn(db, allow_nested=True):
             db.execute('INSERT INTO comments VALUES (?, ?, ?)', (task_id, author, body))
+
+    def list_comments(self, db, task_id):
+        return [SimpleNamespace(**dict(row)) for row in db.execute('SELECT * FROM comments WHERE task=?', (task_id,))]
 
     def list_notify_subs(self, db, task_id=None):
         rows = db.execute('SELECT * FROM subs' + ('' if task_id is None else ' WHERE task=?'),
@@ -116,10 +130,11 @@ class Board:
                  'created_at': row['created']} for row in rows]
 
     def add_notify_sub(self, db, *, task_id, platform, chat_id, thread_id=None, user_id=None, chat_type=None,
-                       notifier_profile=None, delivery_mode=None):
+                       notifier_profile=None, delivery_mode=None, user_id_alt=None, delivery_metadata=None):
         with self.write_txn(db):
-            db.execute('INSERT INTO subs VALUES (?, ?, ?, ?, ?, ?)',
-                       (task_id, platform, chat_id, delivery_mode, notifier_profile, time.time()))
+            if not db.execute('SELECT 1 FROM subs WHERE task=? AND platform=? AND chat=?', (task_id, platform, chat_id)).fetchone():
+                db.execute('INSERT INTO subs VALUES (?, ?, ?, ?, ?, ?)',
+                           (task_id, platform, chat_id, delivery_mode, notifier_profile, time.time()))
 
     def remove_notify_sub(self, db, *, task_id, platform, chat_id, thread_id=None):
         with self.write_txn(db):
@@ -163,7 +178,7 @@ class BrainCase(unittest.TestCase):
         self.enterContext(patch.object(time, 'time', side_effect=lambda: self.now))
         kanban = module('hermes_cli.kanban_db', **{name: getattr(self.board, name) for name in (
             'write_txn', 'get_task', 'create_task', 'schedule_task', 'unblock_task', 'block_task', 'complete_task',
-            'add_comment')}, kanban_db_path=lambda: self.board.path)
+            'add_comment', 'list_comments')}, kanban_db_path=lambda: self.board.path)
         notify = module('hermes_cli.kanban_db_notify', **{name: getattr(self.board, name) for name in (
             'list_notify_subs', 'add_notify_sub', 'remove_notify_sub')})
         self.enterContext(patch.dict(sys.modules, {

@@ -81,6 +81,52 @@ def verify_parking(home, board):
     print(f'Native board: {card} parked while unconfirmed, woken by its timer, closable once confirmed')
 
 
+def verify_incident(home, board):
+    """What the native notifier would claim: one owner question per disruption, nothing for retries or recovery."""
+    from hermes_cli import kanban_db
+    from hermes_cli.kanban_db_connect import connect
+    from hermes_cli.kanban_db_notify import add_notify_sub, list_notify_subs, unseen_events_for_sub
+
+    from central_brain import delivery, watch
+
+    chat = {'platform': 'telegram', 'chat_id': 'fixture-chat'}
+    payload = '{"version":1,"findings":[["measured","%s"]],"destination":"fixture"}'
+    texts = ('The first stuck package shares one message.', 'The second stuck package stays silent.')
+    with closing(connect(board)) as db:
+        ordinary = kanban_db.create_task(db, title='Ordinary', assignee='default')
+        add_notify_sub(db, task_id=ordinary, notifier_profile='default', delivery_mode='notify+wake', **chat)
+    cards = [auto_observe.create_card(auto_observe.KEY_PREFIX + mark * 64, auto_observe._CARD_INSTRUCTION + payload % text,
+                                      board=board) for mark, text in zip('12', texts)]
+    digests = [delivery.finding_digest('fixture', text) for text in texts]
+
+    def claimed():
+        with closing(connect(board)) as db:
+            incidents = [row[0] for row in db.execute('SELECT id FROM tasks WHERE idempotency_key LIKE ?', (watch.KEY_PREFIX + '%',))]
+            return incidents, [event for card in incidents for event in unseen_events_for_sub(
+                db, task_id=card, kinds=('completed', 'blocked', 'status', 'unblocked', 'archived'), **chat)[1]]
+
+    with patch.dict(os.environ, {'HERMES_PROFILE_NAME': 'brain'}):
+        for run in range(1, 6):
+            for digest in digests:
+                delivery.Ledger(home).fail([digest], 'incomplete_search', str(run))
+                watch.review()
+            incidents, events = claimed()
+            assert len(events) == len(incidents) == int(run >= watch.REPORT_AFTER), (run, incidents, events)
+        assert events[0].kind == 'blocked' and events[0].payload['kind'] == 'needs_input', events
+        # The card of the first check waits as well, so the message counts three.
+        assert events[0].payload['reason'] == watch.message('incomplete_search', 3), events
+        for digest, card in zip(digests, cards):
+            delivery.Ledger(home).settle(digest, 'confirmed', page_id='1')
+            with closing(connect(board)) as db:
+                assert kanban_db.complete_task(db, card, summary='fixture')
+        with closing(connect(board)) as db, kanban_db.write_txn(db):
+            db.execute('UPDATE tasks SET created_at=created_at - ? WHERE id=?', (watch.GRACE + 1, incidents[0]))
+        watch.review()
+        with closing(connect(board)) as db:
+            assert kanban_db.get_task(db, incidents[0]).status == 'done' and not list_notify_subs(db, incidents[0])
+    print(f'Native board: ten failed attempts on two cards, one message on {incidents[0]}, closed silently after recovery')
+
+
 def main():
     # Fail closed rather than reading or writing the live board.
     with TemporaryDirectory(prefix='cb-kanban-probe-') as directory:
@@ -142,6 +188,7 @@ def main():
         print(f'Native MemoryManager callback: {ids[0]}, brain, ready, no overrides, '
               'one row after external-commit retry; raw text absent')
         verify_parking(home, board)
+        verify_incident(home, board)
         verify_boundary_lease()
 
 

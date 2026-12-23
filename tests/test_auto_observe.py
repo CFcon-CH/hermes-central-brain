@@ -108,7 +108,7 @@ class AutoObserveTest(unittest.TestCase):
                 self.assertEqual(outbox.flush('scope', {}.setdefault), 1)
             with closing(sqlite3.connect(outbox.path)) as db:
                 self.assertEqual(db.execute('SELECT payload FROM packages WHERE key=?', ('old',)).fetchone(), ('{}',))
-            with patch.object(auto_observe.time, 'time', return_value=102 + auto_observe.TTL):
+            with patch.object(auto_observe.time, 'time', return_value=102 + auto_observe.PENDING_TTL):
                 self.assertEqual(outbox.flush('scope', {}.setdefault), 0)
             with closing(sqlite3.connect(outbox.path)) as db:
                 self.assertEqual(db.execute('SELECT count(*) FROM packages').fetchone(), (0,))

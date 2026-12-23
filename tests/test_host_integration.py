@@ -88,7 +88,9 @@ class HostTests(unittest.TestCase):
             'hermes_cli.kanban_db': module('hermes_cli.kanban_db', kanban_db_path=lambda: self.home / 'board.db'),
             'hermes_cli.config_backend': module('hermes_cli.config_backend', ConfigBackendUnavailable=ConfigBackendUnavailable,
                                                 _WRITE_LOCK_HOLDERS={}, _WRITE_LOCK_GUARD=Lock()),
-            'hermes_cli.profiles': module('hermes_cli.profiles', current_profile_name=lambda: 'default'),
+            'hermes_cli.kanban_db_connect': module('hermes_cli.kanban_db_connect', connect=Mock(side_effect=OSError('no board'))),
+            'hermes_cli.profiles': module('hermes_cli.profiles', current_profile_name=lambda: 'default',
+                                          get_profile_dir=lambda name: self.home / 'profiles' / name),
             'hermes_cli.auth': module('hermes_cli.auth', _file_lock=Mock(return_value=nullcontext())),
             'hermes_cli.auth_store_paths': module('hermes_cli.auth_store_paths', store_lock_path=lambda path, **_: path.with_suffix('.lock'),
                                                   _resolved_key=lambda path: str(path.resolve())),
@@ -125,6 +127,7 @@ class HostTests(unittest.TestCase):
 
     def plugin(self):
         plugin = load('_test_brain_plugin', ROOT / '__init__.py')
+        plugin.watch._next_review = float('inf')  # Its own tests start the review; elsewhere it would add a thread.
         self.service_wire(sys.modules[plugin.__package__ + '.central_brain.profile_setup'])
         return plugin
 
@@ -151,6 +154,7 @@ class HostTests(unittest.TestCase):
         self.assertEqual(result['history'], {'status': 'available', 'recalls': [], 'writes': [],
                                              'no_activity_since_setup': True})
         self.assertEqual(result['managed_pages'], {'total': 0})
+        self.assertEqual(result['delivery'], {'state': 'unproven', 'waiting': 0, 'last_success': None, 'last_failure': None})
         self.assertEqual(result['observations'], {'total': 0, 'newest': None, 'pages': []})
         self.save_config.assert_not_called()
         self.assertEqual(list(self.home.iterdir()), [self.path])
@@ -657,6 +661,42 @@ class HostTests(unittest.TestCase):
                         brain.sync_turn(prompt, candidate(), session_id=session, turn_author=author)
                     brain.on_session_end([])
                     self.assertEqual(create.call_count, int(expected))
+
+    def test_source_sessions_review_deliveries_in_the_background_and_not_on_every_turn(self):
+        self.seed()
+        plugin = self.plugin()
+        plugin.watch._next_review = 0
+        with patch.object(plugin, 'spawn_context_thread') as spawn:
+            brain = plugin.CentralBrain()
+            brain.initialize('session', hermes_home=self.home, agent_context='primary')
+            for turn in range(3):
+                brain.on_turn_start(turn, 'Please check the card and report.')
+        spawn.assert_called_once_with(plugin.watch.review, name='central-brain-watch')
+
+    def test_background_agents_and_the_brain_never_start_a_review(self):
+        self.seed()
+        plugin = self.plugin()
+        for context, profile in (('subagent', 'default'), ('cron', 'default'), ('primary', 'brain')):
+            plugin.watch._next_review = 0
+            with (self.subTest(context=context, profile=profile), patch.object(plugin, 'spawn_context_thread') as spawn,
+                  patch.object(sys.modules['hermes_cli.profiles'], 'current_profile_name', return_value=profile)):
+                brain = plugin.CentralBrain()
+                brain.initialize('session', hermes_home=self.home, agent_context=context)
+                brain.on_turn_start(1, 'Please check the card and report.')
+                spawn.assert_not_called()
+
+    def test_status_text_does_not_call_an_unproven_or_failing_connection_working(self):
+        self.seed()
+        plugin = self.plugin()
+        stored = self.read_config()['memory']['central-brain']
+        failure = {'time': '2026-12-22T00:00:00Z', 'reason': 'incomplete_search'}
+        for state, text in (('ok', 'working'), ('unproven', 'not proven yet'), ('unknown', 'status unavailable'),
+                            ('failing', 'failing, will be sent again')):
+            with self.subTest(state=state), patch.object(plugin.watch, 'status', return_value={
+                    'state': state, 'waiting': 3, 'last_success': None, 'last_failure': failure}):
+                shown = plugin.CentralBrain().get_status_config(stored)
+                self.assertEqual((shown['saving'], shown['observations_waiting'], shown['last_saved'], shown['last_save_error']),
+                                 (text, 3, 'nothing recorded yet', '2026-12-22T00:00:00Z (incomplete_search)'))
 
     def test_board_dispatcher_turn_causes_no_extra_model_call_recall_or_mirror(self):
         self.seed()
