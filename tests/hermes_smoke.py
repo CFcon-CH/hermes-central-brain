@@ -380,6 +380,7 @@ def native_auto_observe(manager, provider):
     from hermes_cli import kanban_db
     from hermes_cli.kanban_db_connect import connect
     from hermes_cli.lifecycle import invoke_hook
+    from hermes_cli.plugins import resolve_pre_tool_block
     from hermes_constants import get_hermes_home
     from tools.registry import registry
 
@@ -413,6 +414,11 @@ def native_auto_observe(manager, provider):
             assert isinstance(result, str), result
             assert json.loads(result) == {'result': 'failed', 'reason': 'brain_binding_required'}, result
             assert not provider._collect_enabled(), 'The native brain claim must not be collected again'
+            # The hook as Hermes registered it for the selected memory provider, not a direct call.
+            refusal = resolve_pre_tool_block('kanban_complete', {'summary': 'done'}) or ''
+            assert 'geparkt' in refusal and 'brain_binding_required' in refusal, refusal
+        with closing(connect(db)) as board:
+            assert kanban_db.get_task(board, claim.id).status == 'scheduled', 'An unconfirmed card must stay open'
         native_board_run(manager, db)
 
 

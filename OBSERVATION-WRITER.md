@@ -54,7 +54,9 @@ The saving status comes from the hand-off cards on this machine's board and the 
 
 After the third failed attempt (about 20 minutes) the module creates one card, `Central Brain: Beobachtungen werden nicht gespeichert`, and blocks it with `needs_input`. Hermes' own board notifier turns that into one message in the chat that most recently subscribed to a card. All other packages of the same disruption are added to that card as comments, which send nothing. The card closes itself without a message once all its packages are saved. A new message is only possible after something was saved in between. If no chat ever subscribed to a card, the blocked card and the status are the only signs (`incident_without_chat`).
 
-The same message also covers cards that no worker finishes: blocked ones at once, untouched ones after six hours, as soon as one running process has watched them for 30 minutes. Sessions of the source profile check this at most every ten minutes, so it also works when the `brain` profile does not run at all.
+The same message also covers cards that no worker finishes: blocked ones at once, untouched ones after six hours, as soon as one running process has watched them for 30 minutes. A card in `todo` was put behind another card on purpose; it counts as waiting, not as a disruption. Sessions of the source profile check this at most every ten minutes, so it also works when the `brain` profile does not run at all.
+
+Hermes' command line can close a card without any tool call, so the hook does not see it. The next check finds such a card, because its findings have no proof, and puts them on a new card once. If that one is closed the same way, the message is sent. Cards closed before the ledger began, and cards archived without completion, are left alone.
 
 When saving works again, a package whose automatic attempts were used up gets one more. To send any parked package at once, run `hermes kanban unblock <card>`.
 

@@ -673,6 +673,15 @@ class HostTests(unittest.TestCase):
                 brain.on_turn_start(turn, 'Please check the card and report.')
         spawn.assert_called_once_with(plugin.watch.review, name='central-brain-watch')
 
+    def test_brain_profile_starts_its_ledger_with_the_first_session(self):
+        self.seed()
+        plugin = self.plugin()
+        ledger = self.home / 'central-brain-delivery.sqlite3'
+        for profile, expected in (('default', False), ('brain', True)):
+            with patch.object(sys.modules['hermes_cli.profiles'], 'current_profile_name', return_value=profile):
+                plugin.CentralBrain().initialize(profile, hermes_home=self.home, agent_context='primary')
+            self.assertEqual(ledger.exists(), expected)
+
     def test_background_agents_and_the_brain_never_start_a_review(self):
         self.seed()
         plugin = self.plugin()

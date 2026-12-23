@@ -48,6 +48,10 @@ class WatchCase(BrainCase):
         finally:
             self.profile = 'brain'
 
+    def set(self, card, **values):
+        with closing(self.board.connect()) as db, db:
+            db.execute(f'UPDATE tasks SET {", ".join(name + "=?" for name in values)} WHERE id=?', (*values.values(), card))
+
     def messages(self):
         """What the board notifier would send: owner questions on cards with a subscription at that time."""
         return self.board.all("SELECT task, reason FROM events WHERE kind='notified'")
@@ -161,6 +165,15 @@ class IncidentTest(WatchCase):
                 self.review()
                 self.assertEqual(len(self.messages()), 1)
 
+    def test_card_held_back_behind_another_card_is_waiting_and_not_a_disruption(self):
+        card = self.card()
+        self.set(card, status='todo')
+        self.now += 10 * watch.OVERDUE
+        self.review()
+        self.assertEqual((self.messages(), watch._idle_since), ([], {}))
+        status = watch.status(self.root, self.cloud.target)
+        self.assertEqual((status['state'], status['waiting']), ('waiting', 1))
+
     def test_card_that_moves_on_after_sleep_is_never_reported(self):
         card = self.card()
         self.now += watch.OVERDUE + 1
@@ -169,10 +182,6 @@ class IncidentTest(WatchCase):
         self.succeed(card)
         self.review()
         self.assertEqual((self.messages(), watch._idle_since), ([], {}))
-
-    def set(self, card, **values):
-        with closing(self.board.connect()) as db, db:
-            db.execute(f'UPDATE tasks SET {", ".join(name + "=?" for name in values)} WHERE id=?', (*values.values(), card))
 
     def test_packages_without_a_date_get_one_more_attempt_after_recovery(self):
         exhausted, other = self.card(FINDINGS[0], key='a'), self.card(FINDINGS[1], key='b')
@@ -223,6 +232,82 @@ class IncidentTest(WatchCase):
             task = self.board.get_task(db, self.incidents()[0]['id'])
         self.assertFalse(delivery.is_handoff(task))
         self.assertIsNone(delivery.gate(tool_name='kanban_complete', args={'task_id': task.id}))
+
+
+class ClosedEarlyTest(WatchCase):
+    """The command line closes a card without any tool call, so the gate never sees it."""
+
+    def close_outside(self, card):
+        with closing(self.board.connect()) as db:
+            self.assertTrue(self.board.complete_task(db, card))
+
+    def handoffs(self):
+        return [row['id'] for row in self.board.all('SELECT id FROM tasks WHERE idempotency_key LIKE ? ORDER BY rowid',
+                                                    auto.KEY_PREFIX + '%')]
+
+    def test_card_closed_without_proof_is_issued_once_more_and_delivered(self):
+        card = self.card(*FINDINGS)
+        self.cloud.faults.append(FAILED_READ)
+        self.worker(card, self.publish, lambda: self.publish(1))
+        self.close_outside(card)
+        self.assertEqual((watch.status(self.root, self.cloud.target)['state'],
+                          watch.status(self.root, self.cloud.target)['waiting']), ('failing', 2))
+        for _ in range(3):
+            self.review()
+        self.assertEqual(len(self.handoffs()), 2)
+        again = self.handoffs()[1]
+        self.assertEqual(self.board.task(again).body, self.board.task(card).body)
+        self.assertEqual(watch.status(self.root, self.cloud.target)['waiting'], 2, 'Not counted on both cards')
+        self.assertEqual(self.run_card(again, 3)[-1], 'closed')
+        self.review()
+        self.assertEqual((len(self.handoffs()), self.messages(), len(self.cloud.created())), (2, [], 3))
+
+    def test_second_early_close_is_reported_instead_of_looping(self):
+        card = self.card()
+        delivery.Ledger(self.home).start()
+        self.now += 1
+        self.close_outside(card)
+        self.review()
+        self.close_outside(self.handoffs()[1])
+        for _ in range(3):
+            self.review()
+        self.assertEqual((len(self.handoffs()), len(self.messages())), (2, 1))
+        self.assertIn('ohne Nachweis', self.messages()[0]['reason'])
+
+    def test_early_close_does_not_count_as_recovery(self):
+        first, second = self.card(FINDINGS[0], key='a'), self.card(FINDINGS[1], key='b')
+        self.fail(first, times=3)
+        self.now += 60
+        self.close_outside(self.card(FINDINGS[2], key='c'))
+        self.fail(second, times=3)
+        self.review()
+        self.assertEqual(len(self.messages()), 1)
+
+    def test_cards_closed_before_this_version_are_left_alone(self):
+        card = self.card()
+        self.close_outside(card)
+        self.review()
+        self.now += 60
+        delivery.Ledger(self.home).start()
+        self.review()
+        self.assertEqual((self.handoffs(), self.messages()), ([card], []))
+        self.assertEqual(watch.status(self.root, self.cloud.target)['waiting'], 0)
+
+    def test_card_archived_after_an_early_close_is_still_found(self):
+        card = self.card()
+        delivery.Ledger(self.home).start()
+        self.now += 1
+        self.close_outside(card)
+        self.set(card, status='archived')
+        self.review()
+        self.assertEqual(len(self.handoffs()), 2)
+
+    def test_card_archived_by_a_person_without_completion_stays_archived(self):
+        card = self.card()
+        delivery.Ledger(self.home).start()
+        self.set(card, status='archived')
+        self.review()
+        self.assertEqual((self.handoffs(), self.messages()), ([card], []))
 
 
 class StatusTest(WatchCase):

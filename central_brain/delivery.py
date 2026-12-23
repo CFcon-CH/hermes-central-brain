@@ -43,6 +43,9 @@ class Ledger(Journal):
         db.execute('CREATE TABLE IF NOT EXISTS findings (digest TEXT PRIMARY KEY NOT NULL, state TEXT NOT NULL, '
                    'attempts INTEGER NOT NULL DEFAULT 0, run TEXT, page_id TEXT, settled_at REAL, '
                    'failure TEXT, failed_at REAL)')
+        # Cards closed before this moment belong to a version that kept no proof.
+        db.execute('CREATE TABLE IF NOT EXISTS ledger_start (at REAL NOT NULL)')
+        db.execute('INSERT INTO ledger_start SELECT ? WHERE NOT EXISTS (SELECT 1 FROM ledger_start)', (time.time(),))
 
     def _write(self, statement, rows):
         with self.transaction() as db:
@@ -64,6 +67,14 @@ class Ledger(Journal):
 
     def ask(self, digests):
         self._write("INSERT OR IGNORE INTO findings (digest, state) VALUES (?, 'asked')", [(digest,) for digest in digests])
+
+    def start(self):
+        with self.transaction() as db:
+            self._prepare(db)
+            return db.execute('SELECT at FROM ledger_start').fetchone()[0]
+
+    def started_at(self):
+        return self.start() if self.path.exists() else None
 
     def rows(self):
         if not self.path.exists():

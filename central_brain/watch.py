@@ -22,7 +22,7 @@ OVERDUE = 6 * 3600  # A card nobody finished, although no publication failed.
 GRACE = 300  # Another process may still be sending the message for a card this young.
 REVIEW_INTERVAL = 600
 IDLE_PROOF = 1800
-CARD_BLOCKED, NOT_PROCESSED = 'card_blocked', 'not_processed'
+CARD_BLOCKED, NOT_PROCESSED, CLOSED_EARLY = 'card_blocked', 'not_processed', 'closed_without_proof'
 # Short, because the board notifier cuts a reason at 160 characters.
 EXPLAIN = {
     'incomplete_search': 'Confluence liefert die Seitenliste unvollständig',
@@ -39,6 +39,7 @@ EXPLAIN = {
     delivery.NOT_ATTEMPTED: 'der brain-Lauf sendet das Paket nicht ab',
     CARD_BLOCKED: 'der brain-Lauf ist blockiert oder abgebrochen',
     NOT_PROCESSED: 'die Übergabekarten werden nicht bearbeitet',
+    CLOSED_EARLY: 'Übergabekarten wurden ohne Nachweis geschlossen',
 }
 _CARD = re.compile(r'\bt_[0-9a-f]+\b')
 _SUBSCRIPTION = ('platform', 'chat_id', 'thread_id', 'user_id', 'user_id_alt', 'chat_type', 'notifier_profile',
@@ -50,7 +51,7 @@ _idle_since = {}
 
 @dataclass(frozen=True)
 class Package:
-    """One open hand-off card with what the ledger knows about its findings."""
+    """One hand-off card that still holds unconfirmed findings, with what the ledger knows about them."""
     card: str
     status: str
     created_at: float
@@ -61,28 +62,40 @@ class Package:
     failed_at: float | None
 
     def trouble(self, now):
+        if self.status == 'done':
+            return CLOSED_EARLY
         if self.attempts >= REPORT_AFTER:
             return self.failure
         if self.status in ('blocked', 'triage'):
             return CARD_BLOCKED
-        if (self.status != 'scheduled' or self.until is None) and now - self.created_at > OVERDUE:
+        # A card in todo waits behind another card. Somebody decided that, so it is waiting and not stuck.
+        if (self.status != 'todo' and (self.status != 'scheduled' or self.until is None)
+                and now - self.created_at > OVERDUE):
             return NOT_PROCESSED
         return None
 
 
-def _packages(db, kanban_db, rows):
-    found = []
-    for (card,) in db.execute("SELECT id FROM tasks WHERE idempotency_key LIKE ? AND status NOT IN ('done', 'archived') "
-                              'ORDER BY created_at, id', (auto_observe.KEY_PREFIX + '%',)).fetchall():
+def _packages(db, kanban_db, rows, since):
+    """Every open card, and cards that were closed around the gate since the ledger began, for example from the command line."""
+    found, seen = [], set()
+    for card, closed in db.execute(
+            "SELECT id, status IN ('done', 'archived') AS closed FROM tasks WHERE idempotency_key LIKE ? "
+            "AND (status NOT IN ('done', 'archived') OR completed_at >= ?) ORDER BY closed, created_at, id",
+            (auto_observe.KEY_PREFIX + '%', float('inf') if since is None else since)).fetchall():
         task = kanban_db.get_task(db, card)
         try:
             digests = set(delivery.package_digests(task))
         except ObservationError:
-            digests = {card}  # Unreadable, so nothing on it can be confirmed.
+            digests = set() if closed else {card}  # Unreadable, so nothing on it can be confirmed.
+        if closed:
+            digests = {digest for digest in digests - seen if rows.get(digest, {}).get('state') not in delivery.SETTLED}
+            if not digests:
+                continue
+        seen |= digests
         open_rows = [rows[digest] for digest in digests if digest in rows and rows[digest]['state'] not in delivery.SETTLED]
         failed = max((row for row in open_rows if row['failed_at']), key=lambda row: row['failed_at'], default=None)
         found.append(Package(
-            card, task.status, task.created_at, task.scheduled_until,
+            card, 'done' if closed else task.status, task.created_at, task.scheduled_until,
             sum(rows.get(digest, {}).get('state') not in delivery.SETTLED for digest in digests),
             max((row['attempts'] for row in open_rows), default=0),
             failed and failed['failure'], failed and failed['failed_at']))
@@ -110,9 +123,14 @@ def _incidents(db, kanban_db):
     return found
 
 
-def _delivered_since(db, moment):
-    return db.execute('SELECT 1 FROM tasks WHERE idempotency_key LIKE ? AND completed_at > ? LIMIT 1',
-                      (auto_observe.KEY_PREFIX + '%', moment)).fetchone() is not None
+def _last_saved(rows):
+    """The newest confirmed finding. A closed card alone proves nothing."""
+    return max((row for row in rows.values() if row['state'] == 'confirmed'), key=lambda row: row['settled_at'], default=None)
+
+
+def _saved_since(rows, moment):
+    saved = _last_saved(rows)
+    return saved is not None and saved['settled_at'] >= moment + 1  # The board keeps whole seconds.
 
 
 def explain(code):
@@ -148,10 +166,18 @@ def _stuck(packages, now):
             if card not in idle or seen - _idle_since.setdefault(card, seen) >= IDLE_PROOF}
 
 
-def _cover(db, kanban_db, incidents, fresh):
+def _reissue(db, kanban_db, packages):
+    """Put the findings of an early closed card on a new one, once: the key depends on the content only."""
+    for package in packages:
+        if package.status == 'done':
+            body = kanban_db.get_task(db, package.card).body
+            auto_observe.create_card(auto_observe.KEY_PREFIX + auto_observe._hash(('again', body)), body)
+
+
+def _cover(db, kanban_db, incidents, fresh, rows):
     """Attach newly stuck cards to the running disruption, or open a new incident. Returns a new card's ID."""
     cards = sorted(fresh)
-    if incidents and not _delivered_since(db, incidents[0].created_at):
+    if incidents and not _saved_since(rows, incidents[0].created_at):
         kanban_db.add_comment(db, incidents[0].card, AUTHOR, 'Auch betroffen: ' + ', '.join(cards))
         return None
     # A card is covered by one incident only, so its ID makes the key unique and a repeated attempt harmless.
@@ -188,9 +214,13 @@ def review():
 
     if not kanban_db.kanban_db_path().exists():
         return
-    rows, now = delivery.ledger().rows(), time.time()
+    book, now = delivery.ledger(), time.time()
+    rows, since = book.rows(), book.started_at()
     with closing(connect()) as db:
-        packages = _packages(db, kanban_db, rows)
+        packages = _packages(db, kanban_db, rows, since)
+        if any(package.status == 'done' for package in packages):
+            _reissue(db, kanban_db, packages)
+            packages = _packages(db, kanban_db, rows, since)
         if not packages:
             _idle_since.clear()
             if all(incident.status != 'blocked' for incident in _incidents(db, kanban_db)):
@@ -200,7 +230,7 @@ def review():
             covered = frozenset().union(*(incident.covers for incident in incidents))
             stuck = _stuck(packages, now)
             fresh = {card: reason for card, reason in stuck.items() if card not in covered}
-            opened = _cover(db, kanban_db, incidents, fresh) if fresh else None
+            opened = _cover(db, kanban_db, incidents, fresh, rows) if fresh else None
         waiting = sum(package.waiting for package in packages)
         if opened is not None:
             _announce(db, kanban_db, opened, fresh[min(fresh)], waiting)
@@ -216,7 +246,7 @@ def review():
                                                              NOT_PROCESSED), waiting)
         for package in packages:
             if (package.status == 'scheduled' and package.until is None and package.failed_at is not None
-                    and package.attempts == len(delivery.RETRY_DELAYS) + 1 and _delivered_since(db, package.failed_at)):
+                    and package.attempts == len(delivery.RETRY_DELAYS) + 1 and _saved_since(rows, package.failed_at)):
                 kanban_db.unblock_task(db, package.card)
 
 
@@ -247,12 +277,13 @@ def _status(home, target):
     from hermes_cli import kanban_db
     from hermes_cli.kanban_db_connect import connect
 
-    rows, packages = delivery.ledger().rows(), []
+    book, packages = delivery.ledger(), []
+    rows = book.rows()
     if kanban_db.kanban_db_path().exists():
         with closing(connect()) as db:
-            packages = _packages(db, kanban_db, rows)
+            packages = _packages(db, kanban_db, rows, book.started_at())
     waiting = sum(package.waiting for package in packages) + auto_observe.Outbox(Path(home)).pending_findings()
-    success = max((row for row in rows.values() if row['state'] == 'confirmed'), key=lambda row: row['settled_at'], default=None)
+    success = _last_saved(rows)
     failure = max((row for row in rows.values() if row['failed_at']), key=lambda row: row['failed_at'], default=None)
     now = time.time()
     failing = any(package.attempts or package.trouble(now) for package in packages)

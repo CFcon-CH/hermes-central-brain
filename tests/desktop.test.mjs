@@ -300,7 +300,7 @@ test('every reason a turn can end with is shown in words', () => {
   for (const code of ['brief_missing', 'no_finding', 'trivial_turn', 'user_opt_out', 'privacy_skip', 'echo_skip', 'brief_invalid',
     'input_unchecked', 'outbox_unavailable', 'duplicate_or_queue_full', 'expired', 'handoff_deferred', 'handoff_unavailable',
     'kanban_created', 'incomplete_search', 'inventory_limit_reached', 'token_unavailable', 'brain_publication_paused', 'read_unavailable',
-    'timeout', 'not_attempted']) {
+    'timeout', 'not_attempted', 'declined_not_durable', 'declined_not_verifiable', 'declined_out_of_scope']) {
     assert.match(reasonText(code), /^[A-Za-z].* .*[a-z]$/, code);
     assert.ok(!reasonText(code).includes('_'), code);
   }

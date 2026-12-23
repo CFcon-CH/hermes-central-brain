@@ -342,7 +342,7 @@ class DeliveryTest(BrainCase):
         self.assertEqual((blocked, self.board.task(card).status), ('closed', 'blocked'))
 
     def test_waiting_card_from_the_previous_version_is_still_accepted(self):
-        # t_b3d3e37b and its siblings carry this exact text.
+        # Cards that still wait on a board carry this exact text.
         self.assertTrue(self.board.task(self.card()).body.startswith(
             'Process this Central Brain package using the Central Brain publishing tools only. '))
         self.assertEqual(self.run_card('t_1')[1], 'closed')
