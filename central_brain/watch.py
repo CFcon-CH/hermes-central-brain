@@ -68,7 +68,7 @@ class Package:
         if self.attempts >= REPORT_AFTER:
             return self.failure
         if self.status in ('blocked', 'triage'):
-            return CARD_BLOCKED
+            return CARD_BLOCKED if self.waiting else None  # Only declined findings left: the card itself asks a person.
         # A card in todo waits behind another card. Somebody decided that, so it is waiting and not stuck.
         if (self.status != 'todo' and (self.status != 'scheduled' or self.until is None)
                 and now - self.created_at > OVERDUE):
@@ -248,7 +248,7 @@ def review():
         waiting = sum(package.waiting for package in packages)
         if opened is not None and not _announce(db, kanban_db, opened, fresh[min(fresh)], waiting):
             _logger.warning('Central Brain watch: incident_without_owner_chat')
-        still_open = {package.card for package in packages}
+        still_open = {package.card for package in packages if package.waiting}
         for incident in incidents:
             if incident.status != 'blocked' or now - incident.created_at <= GRACE:
                 continue

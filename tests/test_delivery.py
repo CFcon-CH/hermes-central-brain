@@ -417,7 +417,7 @@ class DeliveryTest(BrainCase):
         first, second = self.card(), self.card(key='b')
         self.cloud.faults.append(FAILED_READ)
         self.run_card(first)
-        self.assertEqual(self.worker(second, self.decline, self.close)[1], 'closed')
+        self.assertEqual(self.worker(second, self.decline, lambda: self.close('kanban_block'))[1], 'closed')
         self.assertIsNotNone(delivery.gate('kanban_complete', {'task_id': first}))
         result, closed = self.retry(first, self.publish)
         self.assertEqual((result['result'], closed), ('written', 'closed'))
@@ -519,13 +519,13 @@ class DeliveryTest(BrainCase):
         card = self.card()
         self.assertTrue(self.kill(card, self.publish, 'title', 'after'))
         self.reclaim(card)
-        self.assertEqual(self.worker(card, self.decline, self.close)[1], 'closed')
+        self.assertEqual(self.worker(card, self.decline, lambda: self.close('kanban_block'))[1], 'closed')
         self.assertEqual((self.cloud.created(), self.cloud.kinds['create']), ([], 0))
 
     def test_refusal_on_another_card_leaves_a_begun_write_open(self):
         first, second = self.card(), self.card(key='b')
         self.assertTrue(self.kill(first, self.publish, 'create', 'after'))
-        self.assertEqual(self.worker(second, self.decline, self.close)[1], 'closed')
+        self.assertEqual(self.worker(second, self.decline, lambda: self.close('kanban_block'))[1], 'closed')
         self.reclaim(first)
         self.assertEqual(self.worker(first, self.decline)[0]['reason'], 'decline_after_publish')
         self.assertIsNotNone(delivery.gate('kanban_complete', {'task_id': first}))
@@ -580,11 +580,16 @@ class DeliveryTest(BrainCase):
                 self.assertEqual(len(self.cloud.created()), 3)
         self.assertNotIn('not_verifiable', json.dumps(brain.SCHEMA))
 
-    def test_brain_can_decline_a_finding_visibly(self):
+    def test_brain_can_decline_a_finding_but_never_finish_the_card_with_it(self):
         card = self.card(*FINDINGS[:2])
-        written, declined, closed = self.worker(
-            card, self.publish, lambda: self.decline(1), self.close)
-        self.assertEqual((written['result'], closed), ('written', 'closed'))
+        written, declined, refused, again, blocked = self.worker(
+            card, self.publish, lambda: self.decline(1), self.close, self.close, lambda: self.close('kanban_block'))
+        self.assertEqual((written['result'], blocked), ('written', 'closed'))
+        for message in (refused, again):
+            self.assertIn('index 1', message)
+            self.assertNotIn('index 0', message)
+            self.assertIn('kanban_block', message)
+        self.assertEqual((self.board.task(card).status, self.board.task(card).block_kind), ('blocked', 'needs_input'))
         self.assertEqual(declined, {'result': 'declined', 'reason': 'declined_not_durable'})
         self.assertEqual(self.history()[0]['reason'], 'declined_not_durable')
         for args in ({'index': 0, 'decline': 'because'}, {'index': 9, 'decline': 'not_durable'},
@@ -593,6 +598,22 @@ class DeliveryTest(BrainCase):
                 card = self.card(FINDINGS[2], key='bcd'[len(args) - 2] if 'node' in args else 'be'[args['index'] > 0])
                 refused, = self.worker(card, lambda args=args: json.loads(brain.handle(args)))
                 self.assertEqual(refused, {'result': 'failed', 'reason': 'invalid_brain_selection'})
+
+    def test_person_decides_about_a_declined_finding(self):
+        for name, decision in (('accept', None), ('send it after all', self.publish)):
+            with self.subTest(name=name):
+                self.setUp()
+                card = self.card()
+                self.worker(card, self.decline, lambda: self.close('kanban_block'))
+                if decision is None:
+                    self.profile = 'default'
+                    self.assertIsNone(delivery.gate('kanban_complete', {'task_id': card}))
+                    continue
+                db = self.board.connect()
+                self.addCleanup(db.close)
+                self.assertTrue(self.board.unblock_task(db, card))
+                result, closed = self.worker(card, decision, self.close)
+                self.assertEqual((result['result'], closed, len(self.cloud.created())), ('written', 'closed', 1))
 
     def test_wrong_arguments_do_not_count_as_a_delivery_failure(self):
         card = self.card()

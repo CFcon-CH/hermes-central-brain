@@ -199,13 +199,21 @@ def gate(tool_name='', args=None, **_ids):
     return None if message is None else {'action': 'block', 'message': message}
 
 
+def _indexes(digests, chosen):
+    return ', '.join(f'index {digests.index(digest)}' for digest in chosen)
+
+
 def _refusal(task, tool_name, worker):
     digests = list(dict.fromkeys(package_digests(task)))
     book, run = ledger(), worker_run()
     rows = book.cards().get(task.id, {})
     unsettled = [digest for digest in digests if rows.get(digest, {}).get('state') not in SETTLED]
     if not unsettled:
-        return None
+        declined = [digest for digest in digests if rows[digest]['state'] == 'declined']
+        if not declined or not worker or tool_name not in FINISHING_TOOLS:
+            return None
+        return (f'Abgelehnt und damit nicht gespeichert: {_indexes(digests, declined)}. So eine Karte gilt nicht als erledigt. '
+                'Schliesse sie mit kanban_block (kind needs_input) und nenne je Ablehnung den Grund, damit ein Mensch entscheidet.')
     if not worker:
         # A block or a park keeps the card open, so only finishing it from outside is refused.
         return (f'{len(unsettled)} von {len(digests)} Befunden dieser Central-Brain-Karte haben kein bestätigtes Ergebnis. '
@@ -213,9 +221,8 @@ def _refusal(task, tool_name, worker):
     silent = [digest for digest in unsettled if digest not in rows or rows[digest]['run'] != run]
     if any(digest not in rows or rows[digest]['asked'] != run for digest in silent):
         book.ask(task.id, silent, run)
-        indexes = ', '.join(f'index {digests.index(digest)}' for digest in silent)
         begun = any(rows.get(digest, {}).get('state') in ('sending', 'failed') for digest in silent)
-        return (f'Noch kein Ergebnis für {indexes}. Rufe dafür jetzt central_brain_publish auf. Ziel, vorhandene Seiten und '
+        return (f'Noch kein Ergebnis für {_indexes(digests, silent)}. Rufe dafür jetzt central_brain_publish auf. Ziel, vorhandene Seiten und '
                 'Dubletten prüft das Modul selbst, eigene Lesewerkzeuge brauchst du nicht. Unbelegtes speichert es als Annahme. '
                 + ('Ein früherer Versuch ist noch ungeklärt. ' if begun
                    else 'Nur was nicht dauerhaft gilt oder nicht in den Space gehört, lehnst du dort mit decline ab. ')

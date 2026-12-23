@@ -474,11 +474,26 @@ class StatusTest(WatchCase):
         self.assertEqual(self.status()['state'], 'failing')
         self.assertEqual(self.status()['last_failure'], None)
 
-    def test_declined_finding_is_neither_a_success_nor_waiting(self):
-        from central_brain import brain_publication as brain
+    def test_declined_finding_is_neither_a_success_nor_a_disruption(self):
         card = self.card()
-        self.worker(card, lambda: brain.handle({'index': 0, 'decline': 'not_durable'}), self.close)
+        self.worker(card, self.decline, self.close, lambda: self.close('kanban_block'))
+        self.now += watch.OVERDUE + 1
+        self.review()
+        self.assertEqual(self.board.task(card).status, 'blocked', 'The card itself stays visible for a person')
+        self.assertEqual((self.incidents(), self.messages()), ([], []))
         self.assertEqual(self.status(), {'state': 'unproven', 'waiting': 0, 'last_success': None, 'last_failure': None})
+
+    def test_disruption_ends_although_a_declined_finding_still_waits_for_a_person(self):
+        card = self.card(*FINDINGS[:2])
+        self.worker(card, lambda: self.decline(1))
+        self.reclaim(card)
+        self.fail(card, times=3)
+        self.assertEqual([row['status'] for row in self.incidents()], ['blocked'])
+        self.assertEqual(self.worker(card, self.publish, lambda: self.close('kanban_block'))[1], 'closed')
+        self.now += watch.GRACE + 1
+        self.review()
+        self.assertEqual((self.board.task(card).status, [row['status'] for row in self.incidents()], len(self.messages())),
+                         ('blocked', ['done'], 1))
 
     def test_unreadable_board_or_ledger_is_unknown_never_ok(self):
         self.run_card(self.card())

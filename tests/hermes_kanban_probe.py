@@ -93,9 +93,11 @@ def verify_no_publish_call(home, board):
     from tools.calls import handle_function_call
     from tools.registry import discover_builtin_tools
 
-    from central_brain import delivery, watch
+    from central_brain import brain_publication, delivery, watch
 
     discover_builtin_tools()
+    plugins.PluginContext(plugins.PluginManifest(name='fixture', key='fixture'), plugins.get_plugin_manager()).register_tool(
+        brain_publication.TOOL, 'fixture', brain_publication.SCHEMA, brain_publication.handle)
     findings = [['relayed', f'The hand-off number {number} waits for its page.'] for number in range(3)]
 
     def run(mark, *calls):
@@ -138,6 +140,12 @@ def verify_no_publish_call(home, board):
     assert 'index 0' in replies[0] and 'geparkt' in replies[1] and status == 'scheduled', (replies, status)
     print(f'Native tools: {card} without any publish call is parked with 3 waiting findings; {early}, closed without the gate, '
           f'still counts as undelivered and is issued once more as {again[0][0]}')
+
+    decline = [(brain_publication.TOOL, {'index': index, 'decline': 'not_durable'}) for index in range(3)]
+    refusing, replies, status = run('9', *decline, done, blocked)
+    assert [json.loads(reply)['result'] for reply in replies[:3]] == ['declined'] * 3, replies
+    assert 'kanban_block' in replies[3] and json.loads(replies[4]).get('ok') and status == 'blocked', (replies, status)
+    print(f'Native tools: {refusing} with declined findings cannot complete and stays blocked for a person')
 
 
 def verify_incident(home, board):

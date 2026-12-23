@@ -35,6 +35,7 @@ SCHEMA = {
                     'stored as assumed, so neither is a reason to leave one out. '
                     'Every finding needs a result before the card can close: publish it with a node, or decline it '
                     'when its content is not durable or out of scope. A draft in a comment is no result. '
+                    'A card with a declined finding ends with kanban_block, so that a person sees it. '
                     'After a failed result, do not retry more than once in this run; '
                     'close the card and the module parks it and tries again later.'),
     'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['index'],
