@@ -1,5 +1,6 @@
 """Publish selected card findings using only the checked brain-profile binding."""
 import json
+import logging
 import os
 import re
 import time
@@ -14,11 +15,12 @@ from .observation_writer import MAX_CANDIDATES, ObservationError, revisions
 from .onboarding import NODES
 from .profile_setup import configured, profile_client
 from .publisher_v2 import Publisher
-from .search_v2 import ConnectorSearch
+from .search_v2 import ConnectorSearch, WRITE_INVENTORY_WARN
 from .service_transport import client_budget
 from .transport import BRAIN_IDENTITY, ConnectionNeedsAttention
 
 TOOL = 'central_brain_publish'
+_logger = logging.getLogger(__name__)
 SCHEMA = {
     'name': TOOL,
     'description': ('Publish one selected finding from the current Central Brain card. Omit topic for an immutable '
@@ -82,6 +84,8 @@ def _publish(home, config, generation, task, args, alive):
             raise ConnectionNeedsAttention('connection_binding_mismatch')
         search = ConnectorSearch(config, scope, client, None, for_write=True)
         related = search.brain_related(text, deadline - 20, MAX_CANDIDATES if topic is None else 0)
+        if search.inventory_total >= WRITE_INVENTORY_WARN:
+            _logger.warning('Central Brain publication: inventory_near_limit')
         turn = str(uuid5(NAMESPACE_URL, f'{task.idempotency_key}:{index}'))
         stamp = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
         finding = Finding(text, 'assumed', node, 'brain-auto-observe', turn, stamp, 'brain', revisions(text), related)

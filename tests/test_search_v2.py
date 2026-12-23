@@ -220,7 +220,7 @@ class SearchV2Tests(unittest.TestCase):
             if inventory:
                 cursor = args.get('cursor')
                 cursors.append(cursor)
-                self.assertEqual(args['limit'], 25)
+                self.assertEqual(args['limit'], 100)
                 self.assertEqual(args.get('start', 0), 0)
                 if cursor is None:
                     rows = [{'content': indexed.known | {'id': str(i), 'type': 'page',
@@ -283,15 +283,15 @@ class SearchV2Tests(unittest.TestCase):
                 self.assertTrue(all(op.startswith(('GET_', 'CQL_')) for op, _ in destination.calls))
 
     def test_writer_refuses_repeated_cursor_or_exhausted_page_budget(self):
-        for token, budget in (('page-two', 20), ('page-three', 2)):
-            with self.subTest(token=token):
+        for limit, reason, requests in ((500, 'incomplete_search', [None, 'page-two']), (26, 'inventory_limit_reached', [None])):
+            with self.subTest(reason=reason):
                 run, destination, _, cursors, rank, complete = self.paginated_writer({
-                    '_links': {'base': SITE + '/wiki', 'next': '/wiki/rest/api/search?cursor=' + token},
+                    '_links': {'base': SITE + '/wiki', 'next': '/wiki/rest/api/search?cursor=page-two'},
                 }, total=27)
-                with (patch('central_brain.search_v2.WRITE_PAGE_LIMIT', budget),
-                      self.assertRaisesRegex(ObservationError, 'related_search_unavailable: incomplete_search')):
+                with (patch('central_brain.search_v2.WRITE_INVENTORY_LIMIT', limit),
+                      self.assertRaisesRegex(ObservationError, 'related_search_unavailable: ' + reason)):
                     run()
-                self.assertEqual(cursors, [None, 'page-two'])
+                self.assertEqual(cursors, requests)
                 rank.assert_not_called()
                 complete.assert_not_called()
                 self.assertTrue(all(op.startswith(('GET_', 'CQL_')) for op, _ in destination.calls))

@@ -54,6 +54,8 @@ def _read_route(operation, args):
     if operation == 'GET_LABELS_FOR_PAGE':
         return path + '/labels', {k: args[k] for k in ('limit', 'cursor') if k in args}
     query = {'body-format': 'storage', 'include-version': 'true', 'status': 'current'}
+    if args.get('labels'):
+        query['include-labels'] = 'true'
     if 'version' in args:
         query.update(status='historical', version=args['version'])
     return path, query
@@ -118,6 +120,7 @@ class ServiceConfluence:
         self._session, self._request = session, request
         self.credential_revision = credential_revision
         self._deadline = ContextVar('service_account_deadline', default=None)
+        self._batch = ContextVar('service_account_read_batch', default=None)
         self._is_provisioned, self._is_current, self._suspend = is_provisioned, is_current, suspend
         self._hold = False
         self._mutations = Lock()
@@ -129,6 +132,23 @@ class ServiceConfluence:
             yield
         finally:
             self._deadline.reset(marker)
+
+    @contextmanager
+    def verified_reads(self):
+        """Prove tenant and account once per token for a batch of reads, and again before it may be used.
+
+        A token always belongs to one account, and every read names the pinned cloud in its URL. So a
+        check between two reads with the same token adds nothing to the opening and the closing check.
+        Mutations never use this: ``_guard`` proves both immediately before each write.
+        """
+        marker = self._batch.set({})
+        try:
+            binding = self.identity()
+            yield
+        finally:
+            self._batch.reset(marker)
+        if self.identity() != binding:
+            raise ConnectionNeedsAttention(_BINDING_MISMATCH)
 
     def _until(self):
         deadline = self._deadline.get()
@@ -188,14 +208,22 @@ class ServiceConfluence:
     def _read_authenticated(self, deadline, operation, *, retry=True):
         if not self._is_provisioned():
             raise ConnectionNeedsAttention('service_account_unprovisioned')
-        cloud = self._tenant(deadline)
-        token = self._session.token(deadline)
+        batch = self._batch.get()
+        token = None if batch is None else self._session.token(deadline)
+        proof = None if batch is None else batch.get(token)
+        if proof is None:
+            cloud = self._tenant(deadline)
+            token = self._session.token(deadline)
         try:
-            binding, name = self._account_at(cloud, token, deadline)
+            if proof is None:
+                proof = self._account_at(cloud, token, deadline)
+                if batch is not None:
+                    batch[token] = proof
+            binding, name = proof
             response = operation(binding, token, name)
             if not self._is_provisioned():
                 raise ConnectionNeedsAttention(_BINDING_MISMATCH)
-            self._cloud = cloud
+            self._cloud = binding.cloud_id
             return response
         except WireError as error:
             if error.status == 401:
@@ -354,3 +382,7 @@ class ServiceConfluence:
 
 def client_budget(client, deadline):
     return client.budget(deadline) if isinstance(client, ServiceConfluence) else nullcontext()
+
+
+def verified_reads(client):
+    return client.verified_reads() if isinstance(client, ServiceConfluence) else nullcontext()

@@ -1,6 +1,7 @@
 """Bound connector search; hidden observations do not reach the ranker."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from contextvars import copy_context
 from dataclasses import replace
 from time import monotonic
@@ -10,14 +11,19 @@ from .onboarding import SetupError, cql_string, numeric_id, obj, records
 from .publisher_v2 import MANAGED_LABEL, MARKER, OUTDATED, global_labels, latest_state, managed_content, numbered_state
 from .search import INCOMPLETE_SEARCH, BoundedCalls, BoundSearch, SearchFailure, finish, remaining
 from .search_model import ModelSearch, snippet, text_filter, words
-from .setup_v2 import Destination, cursor, label_pairs
-from .service_transport import client_budget
+from .setup_v2 import Destination, cursor, label_pairs, page_labels
+from .service_transport import client_budget, verified_reads
 from .transport import ConnectionNeedsAttention
 
 POOL_LIMIT = 6
-WRITE_PAGE_SIZE = 25
-WRITE_PAGE_LIMIT = 20
+WRITE_PAGE_SIZE = 100
+# Every managed page is read and verified before a write, within 45 s. See OBSERVATION-WRITER.md
+# for the measured duration and what to change before raising the limit.
+WRITE_INVENTORY_LIMIT = 500
+WRITE_INVENTORY_WARN = 400
+INVENTORY_LIMIT_REACHED = 'inventory_limit_reached'
 READ_WORKERS = 4
+WRITE_READ_WORKERS = 8
 RECALL_POOL_LIMIT = 4
 RECALL_READ_SECONDS = 4.0
 RECALL_CANDIDATE_SECONDS = 6.25
@@ -75,12 +81,12 @@ def _storage_value(page):
     return obj(obj(page.get('body', {})).get('storage', {})).get('value')
 
 
-def _write_inventory(destination, deadline):
+def _write_inventory(destination, deadline, on_total=lambda total: None):
     # Do not text-filter duplicate candidates or follow URLs from Confluence.
     condition = ' AND label = ' + cql_string(MANAGED_LABEL)
     rows, seen = [], set()
     after = expected_total = None
-    for _ in range(WRITE_PAGE_LIMIT):
+    while True:  # Every page adds rows below a fixed total, so the limit also bounds the requests.
         remaining(deadline)
         try:
             page, total, next_link = destination.search_page(condition, limit=WRITE_PAGE_SIZE,
@@ -90,6 +96,9 @@ def _write_inventory(destination, deadline):
             raise SearchFailure(INCOMPLETE_SEARCH) from None
         if expected_total is not None and total != expected_total:
             break
+        on_total(total)
+        if total > WRITE_INVENTORY_LIMIT:
+            raise SearchFailure(INVENTORY_LIMIT_REACHED)
         rows.extend(page)
         if after is None:
             return rows
@@ -127,6 +136,7 @@ class ConnectorSearch(BoundSearch):
         self.ranker = ModelSearch(config.ranker, rank)
         self.automatic = automatic
         self.for_write = for_write
+        self.inventory_total: int | None = None
         self._check_scope = check_scope
         self._reads = BoundedCalls(READ_WORKERS)
         self._ranks = BoundedCalls(1)
@@ -159,11 +169,11 @@ class ConnectorSearch(BoundSearch):
         condition, query_cut = ('', False) if self.for_write else text_filter(query)
         client = RecallReads(self.client, self._reads, deadline) if self.automatic else self.client
         try:
-            with client_budget(self.client, deadline):
+            with client_budget(self.client, deadline), verified_reads(self.client) if self.for_write else nullcontext():
                 destination = Destination(client, self._target)
                 remaining(deadline)
                 if self.for_write:
-                    rows, more = _write_inventory(destination, deadline), False
+                    rows, more = _write_inventory(destination, deadline, self._count_inventory), False
                 else:
                     pool_limit = RECALL_POOL_LIMIT if self.automatic else POOL_LIMIT
                     expand = RECALL_EXPAND if self.automatic else EXPAND
@@ -176,6 +186,9 @@ class ConnectorSearch(BoundSearch):
         if self.for_write and rows and not candidates:
             raise SearchFailure(INCOMPLETE_SEARCH)
         return candidates, query_cut or more, skipped
+
+    def _count_inventory(self, total):
+        self.inventory_total = total
 
     def _recall_rank(self, query, limit, deadline, candidates, truncated, skipped):
         incomplete = truncated or skipped
@@ -223,7 +236,7 @@ class ConnectorSearch(BoundSearch):
                 raise SetupError('CQL returned duplicate page IDs')
             pages[page_id] = row
 
-        pool = ThreadPoolExecutor(max_workers=READ_WORKERS)
+        pool = ThreadPoolExecutor(max_workers=WRITE_READ_WORKERS if self.for_write else READ_WORKERS)
         try:
             def fetch(read, *args):
                 return pool.submit(copy_context().run, _read_before, deadline, read, *args)
@@ -236,8 +249,9 @@ class ConnectorSearch(BoundSearch):
                 hints = global_labels(expanded_labels(page) or ())
                 indexed_content = managed_content(page) if isinstance(_storage_value(page), str) else None
                 maybe_hidden = not current_evidence(page, hints, indexed_content)[0]
-                page_read = fetch(self._hydrate_page, destination, fetch, page_id, maybe_hidden)
-                label_read = None if maybe_hidden else fetch(destination.labels, page_id)
+                # An inventory read delivers body and labels together; only a gap needs a second read.
+                page_read = fetch(self._hydrate_page, destination, fetch, page_id, maybe_hidden or self.for_write)
+                label_read = None if maybe_hidden or self.for_write else fetch(destination.labels, page_id)
                 pending.append((page_id, row, page_read, label_read))
 
             return self._collect(pending, deadline)
@@ -254,10 +268,10 @@ class ConnectorSearch(BoundSearch):
                 skipped = True
                 continue
             page, deferred_labels = hydrated
-            label_read = eager_labels or deferred_labels
+            label_read = deferred_labels if eager_labels is None else eager_labels
             if label_read is None:
                 continue  # Current body alone excluded this page.
-            labels = self._read_result(label_read, deadline)
+            labels = label_read if isinstance(label_read, set) else self._read_result(label_read, deadline)
             if labels is None:
                 skipped = True
                 continue
@@ -269,15 +283,16 @@ class ConnectorSearch(BoundSearch):
                 result.append(candidate)
         return result, skipped
 
-    @staticmethod
-    def _hydrate_page(destination, fetch, page_id, defer_labels):
-        page = destination.page(page_id)
+    def _hydrate_page(self, destination, fetch, page_id, defer_labels):
+        page = destination.page(page_id, labels=True) if self.for_write else destination.page(page_id)
         if not isinstance(_storage_value(page), str):
             raise SetupError('Search page storage body is unavailable')
         # Queue verification as soon as this body is ready, without joining it on the worker.
         labels = None
         if defer_labels and current_evidence(page, set(), managed_content(page))[0]:
-            labels = fetch(destination.labels, page_id)
+            labels = page_labels(page) if self.for_write else None
+            if labels is None:
+                labels = fetch(destination.labels, page_id)
         return page, labels
 
     def _candidate(self, page_id, page, labels, row):

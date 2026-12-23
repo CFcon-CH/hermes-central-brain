@@ -8,8 +8,10 @@ from central_brain.contracts import Scope
 from central_brain.onboarding import SetupError
 from central_brain.search import SearchFailure
 from central_brain.search_v2 import ConnectorSearch
+from central_brain.service_account import WireError
 from central_brain.setup_v2 import Destination
-from cloud_fixture import Cloud
+from central_brain.transport import ConnectionNeedsAttention
+from cloud_fixture import ACCOUNT, CLOUD, Cloud
 
 FINDING = 'Repeated verification gave the same result.'
 
@@ -70,6 +72,97 @@ class InventoryTest(unittest.TestCase):
                 cloud.search_reply = lambda params, reply, change=change: change(reply) if 'cursor' in params else reply
                 with self.assertRaisesRegex(SearchFailure, '^incomplete_search$'):
                     self.related(cloud)
+
+    def test_five_hundred_pages_need_one_read_each_and_no_repeated_identity_checks(self):
+        cloud = Cloud()
+        cloud.seed(500)
+        self.related(cloud)
+        self.assertEqual(cloud.kinds, {'token': 1, 'tenant': 2, 'user': 2, 'space': 1, 'search': 5, 'page': 500})
+
+    def test_labels_are_listed_separately_unless_the_page_read_proves_them_complete(self):
+        for change, listed in ((lambda labels: labels, 0), (lambda labels: labels | {'meta': {'hasMore': True}}, 30),
+                               (lambda labels: labels | {'meta': None}, 30), (lambda labels: None, 30),
+                               (lambda labels: labels | {'_links': {'next': '/wiki/api/v2/pages/1/labels?cursor=x'}}, 30)):
+            with self.subTest(listed=listed):
+                cloud = Cloud()
+                cloud.seed(30)
+                read = cloud._page
+                cloud._page = lambda *args, read=read, change=change: (
+                    lambda page: page | {'labels': change(page['labels'])})(read(*args))
+                self.related(cloud)
+                self.assertEqual(cloud.kinds['labels'], listed)
+
+    def test_embedded_labels_still_have_to_confirm_the_managed_label(self):
+        cloud = Cloud()
+        cloud.seed(30)
+        listing = cloud._rows
+        cloud._rows = lambda page_id: [] if page_id == '20017' else listing(page_id)
+        with self.assertRaisesRegex(SearchFailure, '^incomplete_search$'):
+            self.related(cloud)
+
+    def test_batch_rejects_an_account_or_tenant_that_changed_before_it_ended(self):
+        for field, value in (('account', 'other-account'), ('cloud', 'other-cloud')):
+            with self.subTest(field=field):
+                cloud = Cloud()
+                cloud.seed(30)
+                cloud.search_reply = lambda params, reply: setattr(cloud, field, value) or reply
+                with self.assertRaisesRegex(SearchFailure, '^connection_needs_attention$'):
+                    self.related(cloud)
+        self.assertEqual((ACCOUNT, CLOUD), ('fixture-account', 'fixture-cloud'))
+
+    def test_every_new_token_is_checked_against_the_account_before_it_reads(self):
+        cloud = Cloud()
+        cloud.seed(30)
+        cloud.search_reply = lambda params, reply: cloud.revoked.add('fixture-1') or reply
+        self.related(cloud)
+        # First token, replacement token inside the batch, closing check.
+        self.assertEqual((cloud.grants, cloud.kinds['user'] >= 3), (2, True))
+        cloud = Cloud()
+        cloud.seed(30)
+        cloud.search_reply = lambda params, reply: cloud.revoked.add('fixture-1') or setattr(cloud, 'account', 'other') or reply
+        with self.assertRaisesRegex(SearchFailure, '^connection_needs_attention$'):
+            self.related(cloud)
+
+    def test_batch_scope_ends_with_the_batch(self):
+        cloud = Cloud()
+        client = cloud.client()
+        with client.verified_reads():
+            client.read('GET_SPACE_BY_ID', {'id': '1'})
+            client.read('GET_SPACE_BY_ID', {'id': '1'})
+        self.assertEqual((cloud.kinds['tenant'], cloud.kinds['user']), (2, 2))
+        client.read('GET_SPACE_BY_ID', {'id': '1'})
+        self.assertEqual((cloud.kinds['tenant'], cloud.kinds['user']), (3, 3))
+
+    def test_batch_does_not_hide_a_failed_read_or_a_denied_token(self):
+        for error, expected in ((WireError(500), 'read_unavailable'), (WireError(403), 'connection_needs_attention')):
+            with self.subTest(expected=expected):
+                cloud = Cloud()
+                cloud.seed(30)
+                cloud.faults.append(('page', 'before', error))
+                with self.assertRaisesRegex(Exception, expected):
+                    self.related(cloud)
+
+    def test_limit_is_reported_by_name_and_early(self):
+        cloud = Cloud()
+        cloud.seed(501)
+        with self.assertRaisesRegex(SearchFailure, '^inventory_limit_reached$'):
+            self.related(cloud)
+        self.assertEqual((cloud.kinds['search'], cloud.kinds['page']), (1, 0))
+        search = ConnectorSearch(cloud.config, Scope.bind(self.home, cloud.target), cloud.client(), None, for_write=True)
+        self.assertIsNone(search.inventory_total)
+        with self.assertRaises(SearchFailure):
+            search.brain_related(FINDING, monotonic() + 45, 3)
+        self.assertEqual(search.inventory_total, 501)
+
+    def test_mutation_guard_ignores_a_read_batch(self):
+        cloud = Cloud()
+        client = cloud.client()
+        with client.verified_reads():
+            cloud.account = 'other-account'
+            with self.assertRaises(ConnectionNeedsAttention):
+                client.write(cloud.binding, 'ADD_CONTENT_LABEL', {'id': '11', 'labels': []}, verify=lambda reply: reply)
+            cloud.account = ACCOUNT
+        self.assertEqual(cloud.kinds['label'], 0)
 
 
 if __name__ == '__main__':

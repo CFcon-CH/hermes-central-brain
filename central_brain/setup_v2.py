@@ -56,6 +56,17 @@ def label_pairs(rows):
     return {(_text(row.get('prefix')), _text(row.get('name'))) for row in rows}
 
 
+def page_labels(page):
+    """Labels delivered by the page read itself, or None unless Confluence says the list is complete."""
+    data = page.get('labels')
+    if not isinstance(data, dict):
+        return None
+    meta, links = data.get('meta'), data.get('_links', {})
+    if not isinstance(meta, dict) or meta.get('hasMore') is not False or not isinstance(links, dict) or 'next' in links:
+        return None
+    return label_pairs(records(data))
+
+
 def cursor(link, site, path):
     if link is None:
         return None
@@ -109,8 +120,8 @@ class Destination:
         if self.space_info['id'] != target.space_id or self.space_info['key'] != target.space_key:
             raise SetupError('Confluence space binding mismatch')
 
-    def page(self, page_id, *, version=None):
-        selector = {} if version is None else {'version': version}
+    def page(self, page_id, *, version=None, labels=False):
+        selector = ({} if version is None else {'version': version}) | ({'labels': True} if labels else {})
         page = self.read('GET_PAGE_BY_ID', id=numeric_id(page_id), **selector)
         status = 'current' if version is None else 'historical'
         if (numeric_id(page.get('id')) != page_id or numeric_id(page.get('spaceId')) != self.target.space_id
