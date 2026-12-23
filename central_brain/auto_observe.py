@@ -24,6 +24,10 @@ from .recall_input import MAX_INPUT_CHARS, write_input, write_input_skip
 TITLE = 'Central Brain observation hand-off'
 KEY_PREFIX = 'central-brain:auto-observe:v1:'
 MAX_LINES = 4
+# The fixed author Hermes gives every card attempt (gateway/session_kanban.py). Runs of other profiles stay
+# excluded until the owner decides otherwise.
+KANBAN_AUTHOR = 'kanban:dispatcher'
+KANBAN_PROFILE = 'default'
 MAX_PENDING = 128
 TTL = 7 * 24 * 60 * 60
 INSTRUCTION = (
@@ -104,7 +108,7 @@ def post_turn(ask, *, session_id, user_message, assistant_response, side_questio
     turn.captured = True
     titles = collector.source_titles(session_id, user_message)
     reason, findings = admit(user_message, assistant_response, titles)
-    if reason == 'brief_missing' and side_question_token and ask is not None:
+    if reason == 'brief_missing' and turn.nudge and side_question_token and ask is not None:
         try:
             brief = ask(side_question_token, 'Return only a Central Brain brief or an explicit opt-out. ' + INSTRUCTION)
         except Exception:
@@ -242,6 +246,14 @@ def collect_here():
             and not (task.idempotency_key or '').startswith(KEY_PREFIX))
 
 
+def board_run(author_id):
+    """A turn the board dispatcher wrote for a worker of the default profile. No other bot author counts."""
+    from hermes_cli.profiles import current_profile_name
+
+    return (author_id == KANBAN_AUTHOR and bool(os.environ.get('HERMES_KANBAN_TASK'))
+            and current_profile_name() == KANBAN_PROFILE)
+
+
 def board_path():
     from hermes_cli.kanban_db import kanban_db_path
 
@@ -347,6 +359,7 @@ class _Turn:
     owner: ref
     session: str
     captured: bool = False
+    nudge: bool = True
 
 
 class Collection:
@@ -368,13 +381,13 @@ class Collection:
         return _hash((self.scope, os.path.normcase(str(board))))
 
     @best_effort('start_failed')
-    def start(self, session, skip):
+    def start(self, session, skip, nudge=True):
         # Copy the mapping for nested contexts; copied host callback contexts still
         # share the capture flag for the same turn. Don't keep old providers alive.
         turns = {key: turn for key, turn in (_turn_state.turn.get() or {}).items() if turn.owner() is not None}
         turns.pop(id(self), None)
         if not skip:
-            turns[id(self)] = _Turn(ref(self), session)
+            turns[id(self)] = _Turn(ref(self), session, nudge=nudge)
         _turn_state.turn.set(turns)
 
     @best_effort('sync_failed')

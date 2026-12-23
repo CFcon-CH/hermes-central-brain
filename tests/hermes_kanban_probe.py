@@ -55,9 +55,9 @@ def verify_parking(home, board):
         with patch.dict(os.environ, {'HERMES_PROFILE_NAME': 'brain', 'HERMES_KANBAN_TASK': card,
                                      'HERMES_KANBAN_RUN_ID': str(claim.current_run_id),
                                      'HERMES_KANBAN_CLAIM_LOCK': claim.claim_lock}):
-            first = resolve_pre_tool_block(tool, {'summary': 'done'})
-            second = resolve_pre_tool_block(tool, {'summary': 'done'})
-        assert 'index 0' in (first or '') or first == second or 'geparkt' in (first or ''), first
+            asked = resolve_pre_tool_block(tool, {'summary': 'done'})
+            parked = resolve_pre_tool_block(tool, {'summary': 'done'})
+        assert 'index 0' in (asked or '') and 'geparkt' in (parked or ''), (asked, parked)
         with closing(connect(board)) as db:
             return kanban_db.get_task(db, card)
 

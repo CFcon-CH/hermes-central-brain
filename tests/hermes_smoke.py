@@ -413,6 +413,34 @@ def native_auto_observe(manager, provider):
             assert isinstance(result, str), result
             assert json.loads(result) == {'result': 'failed', 'reason': 'brain_binding_required'}, result
             assert not provider._collect_enabled(), 'The native brain claim must not be collected again'
+        native_board_run(manager, db)
+
+
+def native_board_run(manager, db):
+    """A default-profile worker turn with the dispatcher author exactly as Hermes writes it."""
+    from contextlib import closing
+    from agent.turn_context import _memory_turn_start_and_prefetch
+    from gateway.session_kanban import KANBAN_TURN_AUTHOR
+    from hermes_cli import kanban_db
+    from hermes_cli.kanban_db_connect import connect
+    from hermes_cli.lifecycle import invoke_hook
+
+    with closing(connect(db)) as board:
+        card = kanban_db.create_task(board, title='Fixture', body='Check the fixture.', assignee='default')
+    finding = 'The fixture run finished without a warning.'
+    session = 'fixture-board-run'
+    agent = SimpleNamespace(_memory_manager=manager, _user_turn_count=1, model='fixture', session_id=session,
+                            _emit_status=lambda _text: None)
+    with patch.dict(os.environ, {'HERMES_PROFILE_NAME': 'default', 'HERMES_KANBAN_TASK': card}):
+        manager.on_session_switch(session)
+        _memory_turn_start_and_prefetch(agent, f'work kanban task {card}', KANBAN_TURN_AUTHOR, '')
+        invoke_hook('post_llm_call', session_id=session, user_message=f'work kanban task {card}',
+                    assistant_response=f'Done.\n\n[obs]\nmeasured: {finding}\n[/obs]', side_question_token=None)
+        manager.on_session_end([])
+    with closing(connect(db)) as board:
+        cards = [row for row in board.execute("SELECT id, body FROM tasks WHERE assignee='brain'") if finding in row['body']]
+    assert len(cards) == 1, 'A default-profile board run must reach the brain'
+    print(f'Native board run of the default profile: {cards[0]["id"]} handed to brain')
 
 
 async def read_authority_history(binding):
@@ -440,8 +468,8 @@ def assert_recorded_history(fixture, history):
     assert recall['status'] == 'hits' and recall['count'] == 1
     assert recall['hits'] == [{'id': '43', 'title': 'Gateway migration',
                                'url': fixture.site + '/wiki/pages/viewpage.action?pageId=43'}]
-    failed, handed_over = history['writes'][:2]
-    assert len(history['writes']) == 10 and handed_over['result'] == 'handed_over'
+    board_run, failed, handed_over = history['writes'][:3]
+    assert len(history['writes']) == 10 and handed_over['result'] == board_run['result'] == 'handed_over'
     assert (failed['result'], failed['reason']) == ('failed', 'brain_binding_required'), failed
     assert not any(value in json.dumps(history) for value in (QUERY, BRIEF, SESSION))
 

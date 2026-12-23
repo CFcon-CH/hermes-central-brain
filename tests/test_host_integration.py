@@ -620,6 +620,62 @@ class HostTests(unittest.TestCase):
         with patch.object(plugin, 'configured', return_value=(changed, brain._generation)):
             self.assertFalse(brain._collect_enabled())
 
+    def test_board_dispatcher_turns_are_collected_in_the_default_profile_only(self):
+        from test_auto_observe import candidate
+        card = SimpleNamespace(assignee='default', title='Fixture', idempotency_key=None)
+        handoff = SimpleNamespace(assignee='default', title='Fixture', idempotency_key='central-brain:obs:x')
+        kanban = {'id': 'kanban:dispatcher', 'name': 'Kanban dispatcher', 'is_bot': True}
+        self.seed()
+        plugin = self.plugin()
+        handoff.idempotency_key = plugin.auto_observe.KEY_PREFIX + 'x'
+        prompt = 'work kanban task t_fixture'
+        for name, author, profile, env, task, expected in (
+            ('default worker', kanban, 'default', 't_fixture', card, True),
+            ('other profile', kanban, 'claude-engineering', 't_fixture', card, False),
+            ('hand-off card', kanban, 'default', 't_fixture', handoff, False),
+            ('claimed id outside a worker', kanban, 'default', '', card, False),
+            ('another bot in a worker', {'id': 'bot:peer', 'name': 'Peer', 'is_bot': True}, 'default', 't_fixture', card, False),
+            ('bot without id', {'is_bot': True}, 'default', 't_fixture', card, False),
+            ('person', {'id': 'someone', 'name': 'Someone', 'is_bot': False}, 'claude-engineering', '', card, True),
+        ):
+            for hook in ('post_turn', 'sync_turn'):
+                with (self.subTest(name=name, hook=hook),
+                      patch.dict('os.environ', {'HERMES_KANBAN_TASK': env}),
+                      patch.object(sys.modules['hermes_cli.profiles'], 'current_profile_name', return_value=profile),
+                      patch.object(plugin.auto_observe, 'current_task', return_value=task),
+                      # Run background drains inline: one still running would leave the session-end flush to the next start.
+                      patch.object(plugin, 'spawn_context_thread', side_effect=lambda target, *, name: SimpleNamespace(start=target)),
+                      patch.object(plugin.auto_observe, 'create_card') as create):
+                    brain = plugin.CentralBrain()
+                    session = f'{name} {hook}'
+                    brain.initialize(session, hermes_home=self.home, agent_context='primary')
+                    brain.on_turn_start(1, prompt, author_id=author.get('id'), author_is_bot=author['is_bot'])
+                    if hook == 'post_turn':
+                        plugin.auto_observe.post_turn(None, session_id=session, user_message=prompt,
+                                                      assistant_response=candidate())
+                    else:
+                        brain.sync_turn(prompt, candidate(), session_id=session, turn_author=author)
+                    brain.on_session_end([])
+                    self.assertEqual(create.call_count, int(expected))
+
+    def test_board_dispatcher_turn_causes_no_extra_model_call_recall_or_mirror(self):
+        self.seed()
+        plugin = self.plugin()
+        ask = Mock(return_value='[obs: none - fixture]')
+        with (patch.dict('os.environ', {'HERMES_KANBAN_TASK': 't_fixture'}),
+              patch.object(sys.modules['hermes_cli.profiles'], 'current_profile_name', return_value='default'),
+              patch.object(plugin.auto_observe, 'current_task', return_value=SimpleNamespace(
+                  assignee='default', title='Fixture', idempotency_key=None))):
+            brain = plugin.CentralBrain()
+            brain.initialize('session', hermes_home=self.home, agent_context='primary')
+            with patch.object(brain._recall, 'start') as recall:
+                brain.on_turn_start(1, 'Please check the card and report.', author_id='kanban:dispatcher', author_is_bot=True)
+            recall.assert_called_once_with('Please check the card and report.', bot=True)
+            self.assertFalse(brain._mirror_turn)
+            plugin.auto_observe.post_turn(ask, session_id='session', user_message='Please check the card and report.',
+                                          assistant_response='Done.', side_question_token='lease')
+            ask.assert_not_called()
+
     def test_pending_outbox_retries_at_initialize_and_next_eligible_turn(self):
         from test_auto_observe import SUBSTANTIAL, candidate
 

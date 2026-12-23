@@ -99,7 +99,8 @@ class CentralBrain(MemoryProvider):
 
     def sync_turn(self, user_content, assistant_content, *, session_id='', turn_author=None, messages=None):
         if self._collection is not None and isinstance(session_id, str) and 0 < len(session_id) <= 512:
-            if turn_author is None or (isinstance(turn_author, dict) and not turn_author.get('is_bot')):
+            if turn_author is None or (isinstance(turn_author, dict) and (
+                    not turn_author.get('is_bot') or self._board_run(turn_author.get('id')))):
                 self._collection.sync(session_id, user_content, assistant_content)
         config, scope = self.config, self.scope
         if (config is None or scope is None or not self._active() or not config.write_enabled or self._writer_complete is None
@@ -185,10 +186,13 @@ class CentralBrain(MemoryProvider):
                   'When uncertain, omit the line.') if self.config.write_enabled else ''
         return (recall + writer).strip()
 
-    def on_turn_start(self, turn_number: int, message: str, *, author_is_bot: bool = False) -> None:
+    def on_turn_start(self, turn_number: int, message: str, *, author_is_bot: bool = False,
+                      author_id: str | None = None) -> None:
         if self._collection is not None:
-            skip = author_is_bot or not self._collect_enabled()
-            self._collection.start(self._mirror_session, skip)
+            board_run = author_is_bot and self._board_run(author_id)
+            skip = (author_is_bot and not board_run) or not self._collect_enabled()
+            # A worker's own turn is collected, but never costs an extra model call.
+            self._collection.start(self._mirror_session, skip, nudge=not board_run)
             if not skip:
                 self._flush_observations(spawn=spawn_context_thread)
         if self._recall is not None:
@@ -296,6 +300,11 @@ class CentralBrain(MemoryProvider):
     @auto_observe.best_effort('collect_enabled_failed', False)
     def _collect_enabled(self):
         return self._collection is not None and self._collection.enabled()
+
+    @staticmethod
+    @auto_observe.best_effort('board_run_check_failed', False)
+    def _board_run(author_id):
+        return auto_observe.board_run(author_id)
 
     def _collection_eligible(self):
         if self._agent_context != 'primary' or not self._active():

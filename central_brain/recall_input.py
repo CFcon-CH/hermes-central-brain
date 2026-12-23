@@ -9,7 +9,7 @@ MAX_INPUT_CHARS = 4000
 MAX_QUERY_CHARS = 320
 # Kanban cards with their comments are far longer than a chat message. Up to here the whole text is checked.
 MAX_WRITE_INPUT_CHARS = 400_000
-MAX_WRITE_WORD_CHARS = 2000
+MAX_WRITE_WORD_CHARS = 1000
 _BRIEF = re.compile(r'^(?:arbeitsbrief|work(?:[- ]|\s+)brief)\s*:\s*', re.IGNORECASE)
 _PRIVATE = re.compile(
     r'\[(?:private|privat|no[- _]?(?:recall|search|memory)|(?:redacted|filtered|masked)[^\]\n]{0,80})\]'

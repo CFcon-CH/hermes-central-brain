@@ -4,6 +4,21 @@ Desktop Recent activity keeps up to ten observation-write and memory-mirror outc
 
 Auto-Write is off by default. Enable it for the intended Hermes profile, map at least one existing parent, and choose a ranker and writer provider/model. Check is read-only; use Apply to save the verified setup.
 
+## Which sessions contribute
+
+| Source | Contributes | Why |
+|---|---|---|
+| Chat in the terminal, Desktop, phone or web | yes | A person wrote the turn. |
+| Kanban runs of the `default` profile | yes | Hermes signs them as `kanban:dispatcher`. That one author is accepted, and only inside a worker process. No nudge, no recall, no mirror. |
+| Kanban runs of other profiles | no | Intended for now. They need the plugin in their profile and a separate decision of the owner. |
+| Cards for `brain` | no | Intended. They would feed their own output back. |
+| Cron | no | Intended. Scheduled runs repeat themselves. An observation line in a cron prompt has no effect. |
+| Subagents | no | Intended. The calling session reports the result. |
+| Messages from other bots or agents (A2A) | no | Intended. Their author collects on their own side. |
+| Interrupted replies | no | Intended. Hermes does not treat partial output as settled. |
+
+A source that is excluded on purpose writes no activity entry.
+
 ## Admission and model routes
 
 ### Auto-Observe
@@ -14,11 +29,11 @@ The user input decides first, and only locally:
 
 - **Private material and opt-outs** always block, in short and in long messages. Opt-outs are recognized in English and German, for example `don't save`, `[no save]`, `nicht speichern`, `bitte nicht merken` or `nichts ins Brain`. When a phrase is ambiguous it counts as an opt-out, so a card that merely forbids writing to the Brain also contributes nothing.
 - **Short messages** (fewer than six words) and messages that start with `[`, such as board notices, no longer block a valid block. Without a block they stay `trivial_turn` and cause no nudge. Slash commands, runtime markup starting with `<` and plain small talk still block.
-- **Long messages** are checked completely, up to 400,000 characters. The echo check compares a long message in overlapping passages. A text beyond that limit, or one with an unbroken run of more than 2,000 characters, cannot be checked reliably; nothing is sent and the reason is `input_unchecked`, not `privacy_skip`.
+- **Long messages** are checked completely, up to 400,000 characters. The echo check compares a long message in overlapping passages. A text beyond that limit, or one with an unbroken run of more than 1,000 characters, cannot be checked reliably; nothing is sent and the reason is `input_unchecked`, not `privacy_skip`.
 
 The profile-local outbox holds at most 128 pending packages and 128 acknowledgements for up to seven days. Acknowledgements keep opaque digests, not brief text. Compression, session end, and background retries at eligible initialization and turn start drain packages from interrupted sessions on the same checked binding and resolved Kanban board. Subagent, cron, brain, and known hand-off boundaries leave both the queue and activity untouched. A transient failure or a stale setup generation defers delivery without clearing pending work. Unexpected collection failures log a fixed code, not content, and do not interrupt the turn. Enqueue waits up to about one second per config lock (the in-process lock and then the config file lock). If either times out, it skips the new brief with `outbox_unavailable`. Delivery does not take the config edit lock. Expiry activity is recorded only after the pruning transaction commits. Explicit opt-out discards pending briefs in the profile. Before creating a card, delivery rechecks that the package is still queued and the binding remains enabled. This check and the board commit are not a single transaction, and opt-out cannot recall a committed card. The boundary adapters send one package per card to `brain`, without a model or provider override. If the board commits but acknowledgement is lost, native board idempotency prevents a second card.
 
-Grant Hermes' `llm.side_question` capability to Central Brain if the same-agent nudge is wanted. At `post_llm_call` it can ask the current assistant once for a missing brief after a substantial primary turn. An explicit opt-out, rejected candidate, bot turn, or brain hand-off does not trigger a nudge. The host lease is single-use and expires after 60 seconds or on the next turn. Without a lease or consent, a missing brief stays missing. Both memory boundary hooks only flush admitted briefs. Neither requests a model call or extracts from history. Use in-process plugin execution for the nudge; no auxiliary model is used as a fallback.
+Grant Hermes' `llm.side_question` capability to Central Brain if the same-agent nudge is wanted. At `post_llm_call` it can ask the current assistant once for a missing brief after a substantial primary turn. An explicit opt-out, rejected candidate, bot turn, Kanban run, or brain hand-off does not trigger a nudge. The host lease is single-use and expires after 60 seconds or on the next turn. Without a lease or consent, a missing brief stays missing. Both memory boundary hooks only flush admitted briefs. Neither requests a model call or extracts from history. Use in-process plugin execution for the nudge; no auxiliary model is used as a fallback.
 
 Deploy the plugin on the source profiles and on `brain`, and enable Kanban dispatch on the shared board. On `brain`, provision only `ATL_broker` for this publication workflow and use Check and Apply with Auto-Write and the destination nodes enabled. The destination must match the source's checked site and space. Enable the Central Brain toolset for Kanban workers on that profile. The card inherits the model configured on the profile; do not put model or provider overrides on the card. The source activity shows skips and hand-offs; the brain profile shows confirmed writes with page links.
 

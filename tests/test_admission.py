@@ -104,9 +104,9 @@ class AdmissionTest(unittest.TestCase):
         for name, unit in (('runs', run + ' '), ('newlines', '\n' * 1000 + 'x'), ('negations', 'nicht '), ('halves', 'do not ')):
             user = (unit * (recall_input.MAX_WRITE_INPUT_CHARS // len(unit) + 1))[:recall_input.MAX_WRITE_INPUT_CHARS]
             with self.subTest(name=name):
-                began = time.perf_counter()
+                began = time.process_time()
                 self.admit(user)
-                self.assertLess(time.perf_counter() - began, 10)
+                self.assertLess(time.process_time() - began, 10)
 
     def test_echo_of_a_passage_in_a_long_text_is_dropped_but_scattered_words_are_not(self):
         echo = 'Repeated verification gave always the same result.'
