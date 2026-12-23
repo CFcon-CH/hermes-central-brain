@@ -44,6 +44,7 @@ class Cloud:
         self.credentials_valid = True
         self.next_id = 1000
         self.search_reply = lambda params, reply: reply
+        self.search_window = None  # Confluence may deliver fewer rows per page than requested.
         self._add('11', NODE, '10', '<p>Parent</p>')
 
     def _add(self, page_id, title, parent, storage, labels=()):
@@ -133,7 +134,7 @@ class Cloud:
         for title in re.findall(r' AND title = "((?:[^"\\]|\\.)*)"', params['cql']):
             rows = [page for page in rows if page['title'].casefold() == title.replace('\\"', '"').casefold()]
         offset, limit = int(params.get('cursor', 'offset-0').removeprefix('offset-')), int(params['limit'])
-        chunk = rows[offset:offset + limit]
+        chunk = rows[offset:offset + min(limit, self.search_window or limit)]
         links = {'base': SITE + '/wiki'}
         if offset + len(chunk) < len(rows):
             following = urlencode({'cql': params['cql'], 'limit': limit, 'cursor': f'offset-{offset + len(chunk)}'})

@@ -47,6 +47,59 @@ class DeliveryTest(BrainCase):
         self.assertEqual(result['reason'], 'incomplete_search')
         self.assertEqual(self.cloud.created(), [])
 
+    def inventory(self, count, window):
+        """Managed pages that arrive in windows, and a record of what each reply claimed."""
+        self.cloud.seed(count)
+        self.cloud.search_window = window
+        seen = []
+
+        def record(params, reply):
+            if 'label = "cb-managed"' in params['cql']:
+                seen.append(('cursor' in params, reply['start'], [row['content']['id'] for row in reply['results']]))
+            return reply
+
+        self.cloud.search_reply = record
+        return seen
+
+    def test_second_result_page_that_says_start_zero_and_has_new_pages_is_saved(self):
+        for count, window in ((25, 25), (26, 25), (30, 25), (50, 25), (51, 25), (60, 25), (150, 100), (260, 100)):
+            with self.subTest(count=count, window=window):
+                self.setUp()
+                seen = self.inventory(count, window)
+                result, closed = self.run_card(self.card())
+                self.assertEqual((result['result'], closed), ('written', 'closed'))
+                self.assertEqual([start for _, start, _ in seen], [0] * -(-count // window))
+                self.assertEqual(len({page for _, _, pages in seen for page in pages}), count)
+                self.assertEqual((len(self.cloud.created()), self.cloud.kinds['create']), (1, 1))
+
+    def test_second_result_page_that_says_start_25_and_repeats_the_first_stops_before_any_write(self):
+        # 26 pages: measured, 25 + 25 rows for a total of 26. 50 pages: every count fits, only the page IDs repeat.
+        for count, start, reason in ((26, 25, 'incomplete_search'), (50, 25, 'confluence_response_invalid'),
+                                     (50, 0, 'confluence_response_invalid')):
+            for topic in ({}, {'topic': 'verification'}):
+                with self.subTest(count=count, start=start, topic=topic):
+                    self.setUp()
+                    self.inventory(count, 25)
+                    first, repeated = [], []
+
+                    def repeat(params, reply):
+                        if 'cursor' not in params:
+                            first.append(reply)
+                            return reply
+                        repeated.append(True)
+                        return reply | {'results': first[0]['results'], 'size': 25, 'start': start}
+
+                    self.cloud.search_reply = repeat
+                    card = self.card()
+                    result, closed = self.worker(card, lambda: self.publish(**topic), self.close)
+                    self.assertEqual(result, {'result': 'failed', 'reason': reason})
+                    self.assertTrue(repeated)
+                    self.assertIn(reason, closed)
+                    self.assertEqual(self.board.task(card).status, 'scheduled')
+                    self.assertEqual([self.cloud.kinds[kind] for kind in ('create', 'update', 'label')], [0, 0, 0])
+                    self.assertEqual(delivery.Ledger(self.home).choice(delivery.package_digests(self.board.task(card))[0], 'open'),
+                                     'open', 'Nothing was sent, so the choice is still open')
+
     def test_every_closing_tool_is_held_while_a_finding_is_unconfirmed(self):
         for number, tool in enumerate(('kanban_complete', 'kanban_block', 'kanban_schedule', 'kanban_request_review')):
             with self.subTest(tool=tool):
