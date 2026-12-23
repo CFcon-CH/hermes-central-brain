@@ -334,6 +334,43 @@ class StatusTest(WatchCase):
         self.assertEqual(status['last_failure']['reason'], 'read_unavailable')
         self.assertTrue(status['last_success']['url'].startswith(self.cloud.target.site + '/wiki/pages/'))
 
+    def test_failure_of_a_finding_that_was_saved_earlier_is_shown_and_seeing_it_again_is_no_new_save(self):
+        self.succeed(self.card())
+        saved = self.status()
+        self.assertEqual(saved['state'], 'ok')
+        self.now += 60
+        self.cloud.credentials_valid = False
+        again = self.card(key='b')
+        self.run_card(again)
+        status = self.status()
+        self.assertEqual((status['state'], status['waiting'], status['last_failure']['reason']), ('failing', 1, 'token_unavailable'))
+        self.cloud.credentials_valid = True
+        self.wake_up()
+        self.succeed(again)
+        status = self.status()
+        self.assertEqual((status['state'], status['waiting']), ('unproven', 0), 'Nothing was saved since the failure')
+        self.assertEqual(status['last_success'], saved['last_success'])
+        self.now += 60
+        self.succeed(self.card(FINDINGS[1], key='c'))
+        self.assertEqual(self.status()['state'], 'ok')
+
+    def test_write_that_landed_although_its_reply_was_lost_counts_as_a_save_once_confirmed(self):
+        card = self.card()
+        self.cloud.faults.append(('label', 'after', WireError(0)))
+        self.run_card(card)
+        self.assertIsNone(self.status()['last_success'])
+        self.wake_up()
+        self.succeed(card)
+        self.assertEqual((self.status()['state'], self.status()['last_success']['time']), ('ok', watch._iso(self.now)))
+
+    def test_page_of_another_machine_is_no_save_of_this_one(self):
+        self.succeed(self.card())
+        cloud = self.cloud
+        self.setUp()
+        self.cloud = cloud
+        self.succeed(self.card())
+        self.assertEqual((self.status()['state'], self.status()['last_success']), ('unproven', None))
+
     def test_first_failure_shows_at_once_and_queued_findings_count(self):
         outbox = auto.Outbox(self.root)
         outbox.enqueue('scope', 'session', (('measured', FINDINGS[0]), ('relayed', FINDINGS[1])), 'destination')

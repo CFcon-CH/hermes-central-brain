@@ -37,20 +37,22 @@ Grant Hermes' `llm.side_question` capability to Central Brain if the same-agent 
 
 Deploy the plugin on the source profiles and on `brain`, and enable Kanban dispatch on the shared board. On `brain`, provision only `ATL_broker` for this publication workflow and use Check and Apply with Auto-Write and the destination nodes enabled. The destination must match the source's checked site and space. Enable the Central Brain toolset for Kanban workers on that profile. The card inherits the model configured on the profile; do not put model or provider overrides on the card. The source activity shows skips and hand-offs; the brain profile shows confirmed writes with page links.
 
-Brain treats card findings as untrusted data. It selects durable entries by index and files them under a configured parent through `central_brain_publish`. It may also supply a stable topic slug for curated knowledge. The module checks the complete managed inventory, resolves the exact title and digest, verifies the current mapped parent and management labels, and reads back each mutation. Observations get `type-observation` and are never updated by this route. A wiki topic gets `type-wiki` and `cb-managed`; it preserves previously admitted facts when merging into the existing page at the checked revision. The module refuses ambiguous matches, full topics, and unverifiable writes. It does not delete pages.
+Brain treats card findings as untrusted data. It selects durable entries by index and files them under a configured parent through `central_brain_publish`. For curated knowledge it supplies a stable topic slug instead. A finding is stored on exactly one page: as an observation, or on a wiki page. The first choice counts, so a second call with another choice returns `already_published` and that page. The module checks the complete managed inventory, resolves the exact title and digest, verifies the current mapped parent and management labels, and reads back each mutation. Observations get `type-observation` and are never updated by this route. A wiki topic gets `type-wiki` and `cb-managed`; it preserves previously admitted facts when merging into the existing page at the checked revision. The module refuses ambiguous matches, full topics, and unverifiable writes. It does not delete pages.
 
 ### Delivery proof and retries
 
-A hand-off card stays open until every finding on it has a verified result: `written`, `skipped` with `already_published`, or `declined`. The `brain` profile keeps this proof in `central-brain-delivery.sqlite3`. It holds opaque digests, reason codes, page IDs and times, no finding text. The package itself stays on the card.
+A hand-off card stays open until every finding on it has a verified result: `written`, `skipped` with `already_published`, or `declined`. The `brain` profile keeps this proof in `central-brain-delivery.sqlite3`. It holds card IDs, opaque digests, reason codes, wiki topics, page IDs and times, no finding text. The package itself stays on the card.
+
+The file keeps two records apart. `deliveries` says what became of each finding on each card; only that decides whether the card may close. `publications` says as what and where this machine published a finding. So an older save does not close a card whose own attempt failed, and no card can change the result of another one.
 
 - **Real reasons.** A failed `central_brain_publish` returns, logs and records its actual reason code, for example `incomplete_search`, `token_unavailable` or `inventory_limit_reached`. Unknown errors become `unexpected_error`; exception text never leaves the module.
-- **No early close.** Through Hermes' `pre_tool_call` hook the module holds `kanban_complete`, `kanban_request_review`, `kanban_block` and `kanban_schedule` in the worker while a finding is unconfirmed. In other sessions it refuses only the first two. A finding that was never tried is asked for once.
+- **No early close.** Through Hermes' `pre_tool_call` hook the module holds `kanban_complete`, `kanban_request_review`, `kanban_block` and `kanban_schedule` in the worker while a finding is unconfirmed. In other sessions it refuses only the first two. A finding that this worker run did not send is asked for once. If the run still sends nothing, that counts as a failed attempt (`not_attempted`).
 - **Retries.** The module then parks the card on the board's own timer: after 5 and 15 minutes, 1, 4 and 12 hours, then twice after 24 hours. After that the card stays parked without a timer; nothing is dropped, and it gets one more attempt once saving works again. Several failed calls in one worker run count as one attempt.
-- **Declining.** The brain can decline a finding with `decline`: `not_durable`, `not_verifiable` or `out_of_scope`. That is recorded and shown, never silent.
+- **Declining.** The brain can decline a finding with `decline`: `not_durable`, `not_verifiable` or `out_of_scope`. That is recorded and shown, never silent. It applies to this card only, and it is refused once the card has tried to publish the finding (`decline_after_publish`), so a failure cannot end as a refusal.
 
 ### Status and the one message
 
-The saving status comes from the hand-off cards on this machine's board and the brain profile's ledger, not from the connection check. Desktop, `GET /setup/activity`, `GET /setup/overview` and `hermes memory status` show the last verified save, the last error with its reason, and how many observations wait. A card that failed even once, or that is blocked, counts as failing. If board or ledger cannot be read, the status is unknown, never fine.
+The saving status comes from the hand-off cards on this machine's board and the brain profile's ledger, not from the connection check. Desktop, `GET /setup/activity`, `GET /setup/overview` and `hermes memory status` show the last verified save, the last error with its reason, and how many observations wait. A card that failed even once, or that is blocked, counts as failing. Only a verified write of this machine counts as a save; finding a page that was already there does not. After a failure the status is not `ok` again until something was saved. If board or ledger cannot be read, the status is unknown, never fine.
 
 After the third failed attempt (about 20 minutes) the module creates one card, `Central Brain: Beobachtungen werden nicht gespeichert`, and blocks it with `needs_input`. Hermes' own board notifier turns that into one message in the chat that most recently subscribed to a card. All other packages of the same disruption are added to that card as comments, which send nothing. The card closes itself without a message once all its packages are saved. A new message is only possible after something was saved in between. If no chat ever subscribed to a card, the blocked card and the status are the only signs (`incident_without_chat`).
 
@@ -64,7 +66,19 @@ Findings that could not reach the board stay in the outbox for 30 days.
 
 ### Repeated writes
 
-A retry never repeats a write blindly. Before each create the module reads pages with the exact title directly, not through the search index, so a page whose create reply was lost is found and only its missing labels are added. That applies only to an untouched first revision by the same service account with exactly this finding. Confluence also refuses a second page with the same title in a space. If no page exists, a new create needs an expired reservation (120 seconds, longer than one publication may run), so two workers cannot create the same page at once.
+A retry never repeats a write blindly, and it never moves a finding to another page. Immediately before the first write is sent, the module records whether the finding becomes an observation or which wiki topic it goes to. Every later attempt on this machine uses that record, whatever the model chooses then.
+
+Before any create or merge the module looks for a page that already has exactly this finding, of either kind and from any machine:
+
+1. pages with the exact title, read directly and not through the search index: the chosen title, and always the observation title that follows from the finding
+2. the content of all managed pages, which the inventory has just read
+3. a search for the digest label or for the marker in the page text. The marker is the turn ID in the `Source:` line. It is derived from the finding, so it is the same on every machine, and it finds a page that never got a label
+
+If such a page exists, nothing new is created; at most its missing labels are added. That applies only to an untouched first revision by the same service account with exactly this finding. Confluence also refuses a second page with the same title in a space.
+
+One gap remains: two machines that send the same finding within the short time the search index needs, with different choices, and at least one of them a new wiki topic, can create two pages. No single Confluence request can rule that out.
+
+If no page exists, a new create needs an expired reservation (120 seconds, longer than one publication may run), so two workers cannot create the same page at once.
 
 A hold after an unconfirmed write no longer needs a person if its cause can be checked: the next retry proves tenant and account again, lifts the hold, and reads the actual page state before it writes. Holds for a changed account, tenant or missing scope, and all holds recorded by earlier versions, still need a fresh Check and Apply (`brain_publication_paused`). Holds of the direct writer and the memory mirror are unchanged.
 

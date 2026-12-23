@@ -26,7 +26,9 @@ SCHEMA = {
     'name': TOOL,
     'description': ('Publish one selected finding from the current Central Brain card. Omit topic for an immutable '
                     'observation. For a wiki merge supply the stable lowercase topic slug, using only words in '
-                    'the selected finding. The module verifies the destination and resolves any replacement. '
+                    'the selected finding. Choose before the first call: a finding is stored on exactly one page, and '
+                    'once a write may have been sent, every later call completes that first choice. '
+                    'The module verifies the destination and resolves any replacement. '
                     'Every finding needs a result before the card can close: publish it with a node, or decline it '
                     'when it must not be published. After a failed result, do not retry more than once in this run; '
                     'close the card and the module parks it and tries again later.'),
@@ -38,7 +40,7 @@ SCHEMA = {
 }
 _CODE = re.compile(r'[a-z][a-z0-9_]{2,63}(?::[a-z0-9:_-]{1,80})?')
 # The model can correct these in the same run, so they are not failed deliveries.
-_WRONG_ARGUMENTS = ('invalid_brain_selection', 'invalid_wiki_topic')
+_WRONG_ARGUMENTS = ('invalid_brain_selection', 'invalid_wiki_topic', 'decline_after_publish')
 
 
 def worker_context():
@@ -68,14 +70,17 @@ def _selection(args, findings, target):
     if topic is not None and (not isinstance(topic, str) or len(topic) > 64
                               or not set(topic.split('-')) <= set(re.findall('[a-z0-9]+', text.lower()))):
         raise ObservationError('invalid_wiki_topic')
-    return index, node, topic, text
+    return node, topic, text
 
 
 def _publish(home, config, generation, task, args, alive):
     target = config.target
     if not config.write_enabled or target.binding.identity != BRAIN_IDENTITY:
         raise ObservationError('brain_binding_required')
-    index, node, topic, text = _selection(args, auto_observe.task_findings(task, target), target)
+    node, topic, text = _selection(args, auto_observe.task_findings(task, target), target)
+    digest, book = delivery.finding_digest(auto_observe.destination_key(target), text), delivery.Ledger(home)
+    # The identity of a publication belongs to the finding. A repeated call may not move it to another page.
+    topic = book.choice(digest, topic)
     scope = Scope.bind(home, target)
     journal = Journal(home)
     deadline = time.monotonic() + 65
@@ -96,13 +101,15 @@ def _publish(home, config, generation, task, args, alive):
         related = search.brain_related(text, deadline - 20, MAX_CANDIDATES if topic is None else 0)
         if search.inventory_total >= WRITE_INVENTORY_WARN:
             _logger.warning('Central Brain publication: inventory_near_limit')
-        turn = str(uuid5(NAMESPACE_URL, f'{task.idempotency_key}:{index}'))
+        # The same on every card and machine, so the page can be found by its text before it has any label.
+        marker = str(uuid5(NAMESPACE_URL, 'central-brain:finding:' + digest))
         stamp = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-        finding = Finding(text, 'assumed', node, 'brain-auto-observe', turn, stamp, 'brain', revisions(text), related)
+        finding = Finding(text, 'assumed', node, 'brain-auto-observe', marker, stamp, 'brain', revisions(text), related)
         key = auto_observe._hash((auto_observe.destination_key(target), 'wiki' if topic else 'observation', topic or text))
         # The title was read directly just before, so an expired reservation cannot hide a landed create.
-        publisher = Publisher(config, scope, client, reserve=journal.reserve_again, reserved_reason='publication_in_progress')
-        return publisher.publish_brain(scope, finding, key, deadline, topic=topic)
+        publisher = Publisher(config, scope, client, reserve=journal.reserve_again, reserved_reason='publication_in_progress',
+                              before_write=lambda: book.commit_to(digest, topic))
+        return publisher.publish_brain(scope, finding, key, deadline, topic=topic, holding=search.holding)
 
 
 def _prove_binding(client, expected, journal, generation):
@@ -153,16 +160,17 @@ def _record(home, result, reason, page_id=None):
 
 
 @auto_observe.best_effort('delivery_ledger_failed')
-def _record_failure(home, digest, reason):
+def _record_failure(home, card, digest, reason):
     if digest is not None and reason not in _WRONG_ARGUMENTS:
-        delivery.Ledger(home).fail([digest], reason, delivery.worker_run())
+        delivery.Ledger(home).fail(card, digest, reason, delivery.worker_run())
 
 
-def _decline(home, digest, args):
+def _decline(home, card, digest, args):
     if digest is None or args.keys() != {'index', 'decline'} or args['decline'] not in DECLINED:
         raise ObservationError('invalid_brain_selection')
+    if not delivery.Ledger(home).decline(card, digest):
+        raise ObservationError('decline_after_publish')
     reason = 'declined_' + args['decline']
-    delivery.Ledger(home).settle(digest, 'declined')
     _record(home, 'skipped', reason)
     return json.dumps({'result': 'declined', 'reason': reason})
 
@@ -172,25 +180,25 @@ def handle(args, **_kwargs):
 
     if not worker_context():
         return json.dumps({'result': 'rejected', 'reason': 'brain_card_required'})
-    home, digest = get_hermes_home().resolve(), None
+    home, task, digest = get_hermes_home().resolve(), None, None
     try:
         task = auto_observe.current_task()
         if not _owns(task):
             raise ObservationError('brain_claim_required')
         digest = _selected(task, args)
         if 'decline' in args:
-            return _decline(home, digest, args)
+            return _decline(home, task.id, digest, args)
         config, generation = _setup()
         receipt = _publish(home, config, generation, task, args,
                            lambda: worker_context() and get_hermes_home().resolve() == home
                            and _same_card(task))
         # Before the model hears of success: without this row the card cannot close.
-        delivery.Ledger(home).settle(digest, 'confirmed', page_id=receipt.page_id)
+        delivery.Ledger(home).confirm(task.id, digest, receipt.page_id, seen=receipt.duplicate)
     except Exception as error:
         # Never return the exception payload, card contents or connection details to a model.
         reason = failure_code(error)
         _logger.warning('Central Brain publication failed: %s (%s)', reason, type(error).__name__)
-        _record_failure(home, digest, reason)
+        _record_failure(home, task and task.id, digest, reason)
         _record(home, 'failed', reason)
         return json.dumps({'result': 'failed', 'reason': reason})
     result, reason = ('skipped', 'already_published') if receipt.duplicate else ('written', 'published')

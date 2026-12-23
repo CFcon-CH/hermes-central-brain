@@ -8,7 +8,8 @@ from time import monotonic
 
 from .contracts import Candidate, EVIDENCE_LABELS, SearchResult, SearchState
 from .onboarding import SetupError, cql_string, numeric_id, obj, records
-from .publisher_v2 import MANAGED_LABEL, MARKER, OUTDATED, global_labels, latest_state, managed_content, numbered_state
+from .publisher_v2 import (MANAGED_LABEL, MARKER, OUTDATED, global_labels, latest_state, managed_content,
+                           managed_facts, numbered_state)
 from .search import INCOMPLETE_SEARCH, BoundedCalls, BoundSearch, SearchFailure, finish, remaining
 from .search_model import ModelSearch, snippet, text_filter, words
 from .setup_v2 import Destination, cursor, label_pairs, page_labels
@@ -137,6 +138,8 @@ class ConnectorSearch(BoundSearch):
         self.automatic = automatic
         self.for_write = for_write
         self.inventory_total: int | None = None
+        self.holding: list[str] = []  # Pages of the write inventory that already have the brief as a finding.
+        self._brief = ''
         self._check_scope = check_scope
         self._reads = BoundedCalls(READ_WORKERS)
         self._ranks = BoundedCalls(1)
@@ -166,6 +169,7 @@ class ConnectorSearch(BoundSearch):
                                            cap_selections=self.for_write)
 
     def _pool(self, query, deadline):
+        self.holding, self._brief = [], query
         condition, query_cut = ('', False) if self.for_write else text_filter(query)
         client = RecallReads(self.client, self._reads, deadline) if self.automatic else self.client
         try:
@@ -281,6 +285,8 @@ class ConnectorSearch(BoundSearch):
             candidate = self._candidate(page_id, page, names, row)
             if candidate is not None:
                 result.append(candidate)
+                if self.for_write and self._brief in managed_facts(managed_content(page)):
+                    self.holding.append(page_id)
         return result, skipped
 
     def _hydrate_page(self, destination, fetch, page_id, defer_labels):

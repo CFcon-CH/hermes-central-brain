@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 from types import SimpleNamespace
+from uuid import NAMESPACE_URL, uuid5
 import json
 import sys
 import unittest
@@ -26,6 +27,8 @@ class BrainPublicationTest(unittest.TestCase):
                                    fixtures.FakePublisherClient(fixture.dispatch, alias='example'), reserve=lambda *_: True)
 
     def publish(self, finding, topic):
+        # Like the publication tool: the marker belongs to the finding.
+        finding = replace(finding, turn_id=str(uuid5(NAMESPACE_URL, finding.observation)))
         return self.publisher.publish_brain(self.fixture.scope, finding, 'a' * 64, monotonic() + 10, topic=topic)
 
     def test_immutable_observation_deduplicates(self):
@@ -99,6 +102,7 @@ class BrainPublicationTest(unittest.TestCase):
             return dispatch(name, args, request)
 
         self.publish(self.fixture.finding, None)
+        self.fixture.known['title'] = 'Renamed by a person'  # Only the search still finds it, and names a second page.
         self.publisher.client.dispatch = ambiguous
         with self.assertRaisesRegex(ObservationError, 'ambiguous_fact'):
             self.publish(self.fixture.finding, None)
@@ -135,7 +139,7 @@ class BrainCardTest(unittest.TestCase):
         cards = {}
         outbox.flush('binding', cards.setdefault)
         key, body = next(iter(cards.items()))
-        self.task = SimpleNamespace(idempotency_key=key, body=body, assignee='brain', title=auto.TITLE, status='running',
+        self.task = SimpleNamespace(id='t_fixture', idempotency_key=key, body=body, assignee='brain', title=auto.TITLE, status='running',
                                     model_override=None, provider_override=None, current_run_id=2, claim_lock='test-claim')
 
     def test_card_to_observation_to_verified_receipt_never_writes_raw_text(self):

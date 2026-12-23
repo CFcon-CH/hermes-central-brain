@@ -23,6 +23,7 @@ MARKER = 'Central Brain observation v2'
 MANAGED_LABEL = 'cb-managed'
 WIKI_LABEL = 'type-wiki'
 WIKI_FACT = 'Wiki finding: '
+WIKI_TITLE = 'Central Brain wiki: '
 WIKI_TOPIC = re.compile(r'[a-z][a-z0-9]*(?:-[a-z0-9]+)*')
 STATES = ('assumed', 'confirmed', 'reconfirmed', OUTDATED)
 STATE_PREFIX = 'cb-state-'
@@ -90,6 +91,16 @@ def managed_content(page):
     return None
 
 
+def is_wiki_title(title):
+    return title.startswith(WIKI_TITLE) and WIKI_TOPIC.fullmatch(title[len(WIKI_TITLE):]) is not None
+
+
+def managed_facts(content):
+    """Every finding a managed page holds: its own, and on a wiki page those it had before."""
+    return (content[1].removeprefix('Finding: '),
+            *(line[len(WIKI_FACT):] for line in content[6:] if line.startswith(WIKI_FACT)))
+
+
 def content_lines(finding, state, page_id=None, *, memory=False, duplicate_cleanup=False):
     links = tuple('Related page ID: ' + item for item in finding.related_page_ids if item != page_id)
     origin = 'a Hermes memory write' if memory else 'a Hermes reply'
@@ -136,8 +147,9 @@ def publication_errors(*, enabled=True):
 
 class Publisher:
     def __init__(self, config, scope, client, *, reserve, legacy_turn_id=None,
-                 reserved_reason='publication_reconciliation_required'):
+                 reserved_reason='publication_reconciliation_required', before_write=lambda: None):
         self.config, self.scope, self.client, self.reserve = config, scope, client, reserve
+        self.before_write = before_write
         self.reserved_reason = reserved_reason
         self.legacy_turn_id = legacy_turn_id
 
@@ -146,14 +158,15 @@ class Publisher:
         with publication_errors(), client_budget(self.client, deadline):
             return publication.run()
 
-    def publish_brain(self, scope, finding, key, deadline, *, topic):
+    def publish_brain(self, scope, finding, key, deadline, *, topic, holding=()):
+        """``holding`` names managed pages whose verified content already has this finding."""
         if finding.replace_page_id is not None or finding.outdated or finding.reconfirmed:
             raise ObservationError('invalid_brain_publication')
         if topic is not None and (len(topic) > 64 or not WIKI_TOPIC.fullmatch(topic)):
             raise ObservationError('invalid_wiki_topic')
         publication = self.prepare(scope, finding, key, deadline)
         with client_budget(self.client, deadline):  # The caller reports the actual reason code.
-            return publication.run_brain(topic)
+            return publication.run_brain(topic, holding)
 
     def prepare(self, scope, finding, idempotency_key, deadline):
         target = self.config.target
@@ -210,6 +223,7 @@ class _Publication:
 
     def write(self, operation, verify, **args):
         remaining(self.deadline)
+        self.owner.before_write()
         client = self.owner.client
         if isinstance(client, ServiceConfluence):
             return client.write(self.target.binding, operation, args, verify=verify)
@@ -234,58 +248,92 @@ class _Publication:
             destination.page(related)
         return self.commit(destination, page_id)
 
-    def run_brain(self, topic):
+    def run_brain(self, topic, holding=()):
         remaining(self.deadline)
         destination = Destination(self.owner.client, self.target, publication=True)
         destination.node(self.finding.node, self.parent)
-        kind = OBSERVATION_LABEL if topic is None else WIKI_LABEL
-        digest = 'cb-digest-' + brief_digest(self.finding.observation)
+        own = self.title
         if topic is not None:
-            self.title = 'Central Brain wiki: ' + topic
+            self.title = WIKI_TITLE + topic
         # Not the search index: a retry must see a page whose create reply was lost a moment ago.
         titled = destination.titled(self.title)
         if len(titled) > 1:
             raise ObservationError('ambiguous_fact')
-        page_id = titled[0] if titled else None
-        if topic is None:
-            rows, more = destination.search(' AND label = ' + cql_string(digest), limit=2)
-            ids = [numeric_id(row['content']['id']) for row in rows]
-            if more or len(ids) > 1 or (page_id is not None and ids and page_id != ids[0]):
-                raise ObservationError('ambiguous_fact')
-            page_id = ids[0] if ids else page_id
+        receipt = self._already_there(destination, titled, holding, () if topic is None else destination.titled(own))
+        if receipt is not None:
+            return receipt
         for related in self.finding.related_page_ids:
             destination.page(related)
-        labels = (digest,) if topic is None else (WIKI_LABEL,)
-        if page_id is None:
+        labels = self._kind_labels(self.title)
+        if not titled:
             return self.commit(destination, None, extra_labels=labels)
-        page = destination.page(page_id)
-        names = global_labels(destination.labels(page_id))
-        previous = managed_content(page)
-        parent = numeric_id(page.get('parentId'))
-        # A retry may name another node than the attempt that created the page; any mapped parent is ours.
-        if (previous is None or page['title'] != self.title or parent not in self.target.nodes.values()
-                or previous[2] == OUTDATED_LINE):
+        page_id, = titled
+        page, previous, names = self._managed(destination, page_id)
+        if not self._current(page, previous, names):
             raise ObservationError('not_a_current_managed_topic')
-        if self._unfinished_create(page, previous, names):
-            self.add_labels(destination, page_id, page, extra_labels=labels)
-            return self.owner.receipt(page_id, self.key, False)
-        if not {MANAGED_LABEL, kind} <= names or latest_state(names)[1] not in ('confirmed', 'assumed'):
-            raise ObservationError('not_a_current_managed_topic')
-        facts = (previous[1].removeprefix('Finding: '),)
-        if topic is not None:
-            facts += tuple(line[len(WIKI_FACT):] for line in previous[6:] if line.startswith(WIKI_FACT))
-        if self.finding.observation in facts:
-            self._same_revision(destination, page_id, page)
-            return self.owner.receipt(page_id, self.key, True)
         if topic is None:
             raise ObservationError('title_conflict')
-        if parent != self.parent:
+        if numeric_id(page.get('parentId')) != self.parent:
             raise ObservationError('not_a_current_managed_topic')
+        facts = managed_facts(previous)
         if len(facts) >= 8 or not all(safe_candidate(fact) for fact in facts):
             raise ObservationError('wiki_merge_unavailable')
         self.finding = replace(self.finding, replace_page_id=page_id)
         return self.commit(destination, page_id, expected=page, extra_labels=labels,
                            body_suffix=tuple(WIKI_FACT + fact for fact in facts))
+
+    def _already_there(self, destination, *candidates):
+        """Finish or confirm the one page that has this finding, whichever kind or topic an earlier attempt chose.
+
+        That attempt may have run on another machine, or its reply was lost before the page got a label. So besides
+        both possible titles and the verified inventory, the digest label and the marker in the page text are searched.
+        """
+        for page_id in dict.fromkeys(page_id for group in candidates for page_id in group):
+            if (receipt := self._confirm(destination, page_id)) is not None:
+                return receipt
+        rows, more = destination.search(
+            f' AND (label = {cql_string(self._digest_label())} OR text ~ {cql_string(self.finding.turn_id)})', limit=2)
+        ids = [numeric_id(row['content']['id']) for row in rows]
+        if more or len(ids) > 1:
+            raise ObservationError('ambiguous_fact')
+        if not ids:
+            return None
+        receipt = self._confirm(destination, ids[0])
+        if receipt is None:
+            raise ObservationError('not_a_current_managed_topic')
+        return receipt
+
+    def _confirm(self, destination, page_id):
+        page, content, names = self._managed(destination, page_id)
+        if content is None or self.finding.observation not in managed_facts(content):
+            return None
+        # A retry may name another node than the attempt that created the page; any mapped parent is ours.
+        if self._mapped(page) and self._unfinished_create(page, content, names):
+            self.add_labels(destination, page_id, page, extra_labels=self._kind_labels(page['title']))
+            return self.owner.receipt(page_id, self.key, False)
+        if not self._current(page, content, names):
+            raise ObservationError('not_a_current_managed_topic')
+        self._same_revision(destination, page_id, page)
+        return self.owner.receipt(page_id, self.key, True)
+
+    def _digest_label(self):
+        return 'cb-digest-' + brief_digest(self.finding.observation)
+
+    def _kind_labels(self, title):
+        return (WIKI_LABEL,) if is_wiki_title(title) else (self._digest_label(),)
+
+    @staticmethod
+    def _managed(destination, page_id):
+        page = destination.page(page_id)
+        return page, managed_content(page), global_labels(destination.labels(page_id))
+
+    def _mapped(self, page):
+        return numeric_id(page.get('parentId')) in self.target.nodes.values()
+
+    def _current(self, page, content, names):
+        kind = WIKI_LABEL if is_wiki_title(page['title']) else OBSERVATION_LABEL
+        return (content is not None and content[2] != OUTDATED_LINE and self._mapped(page)
+                and {MANAGED_LABEL, kind} <= names and latest_state(names)[1] in ('confirmed', 'assumed'))
 
     def _unfinished_create(self, page, content, names):
         """Our own first revision with exactly this finding, whose label step never happened."""

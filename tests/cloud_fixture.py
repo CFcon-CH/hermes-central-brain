@@ -128,6 +128,8 @@ class Cloud:
         rows = [page for number, page in sorted(self.pages.items()) if number not in self.unindexed]
         for name in re.findall(r' AND label = "([^"]+)"', params['cql']):
             rows = [page for page in rows if name in self.labels[page['id']]]
+        for name, text in re.findall(r' AND \(label = "([^"]+)" OR text ~ "([^"]+)"\)', params['cql']):
+            rows = [page for page in rows if name in self.labels[page['id']] or text in page['body']['storage']['value']]
         for title in re.findall(r' AND title = "((?:[^"\\]|\\.)*)"', params['cql']):
             rows = [page for page in rows if page['title'].casefold() == title.replace('\\"', '"').casefold()]
         offset, limit = int(params.get('cursor', 'offset-0').removeprefix('offset-')), int(params['limit'])

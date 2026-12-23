@@ -75,28 +75,36 @@ class Package:
         return None
 
 
-def _packages(db, kanban_db, rows, since):
+def _again(body):
+    """The key of the one new card for an early closed one. It depends on the content only, so it cannot repeat."""
+    return auto_observe.KEY_PREFIX + auto_observe._hash(('again', body))
+
+
+def _reissued(db, task):
+    key = _again(task.body)
+    return key != task.idempotency_key and db.execute('SELECT 1 FROM tasks WHERE idempotency_key=?', (key,)).fetchone() is not None
+
+
+def _packages(db, kanban_db, cards, since):
     """Every open card, and cards that were closed around the gate since the ledger began, for example from the command line."""
-    found, seen = [], set()
+    found = []
     for card, closed in db.execute(
             "SELECT id, status IN ('done', 'archived') AS closed FROM tasks WHERE idempotency_key LIKE ? "
             "AND (status NOT IN ('done', 'archived') OR completed_at >= ?) ORDER BY closed, created_at, id",
             (auto_observe.KEY_PREFIX + '%', float('inf') if since is None else since)).fetchall():
-        task = kanban_db.get_task(db, card)
+        task, rows = kanban_db.get_task(db, card), cards.get(card, {})
         try:
             digests = set(delivery.package_digests(task))
         except ObservationError:
             digests = set() if closed else {card}  # Unreadable, so nothing on it can be confirmed.
-        if closed:
-            digests = {digest for digest in digests - seen if rows.get(digest, {}).get('state') not in delivery.SETTLED}
-            if not digests:
-                continue
-        seen |= digests
-        open_rows = [rows[digest] for digest in digests if digest in rows and rows[digest]['state'] not in delivery.SETTLED]
+        waiting = {digest for digest in digests if rows.get(digest, {}).get('state') not in delivery.SETTLED}
+        if closed and (not waiting or _reissued(db, task)):
+            continue
+        open_rows = [rows[digest] for digest in waiting if digest in rows]
         failed = max((row for row in open_rows if row['failed_at']), key=lambda row: row['failed_at'], default=None)
         found.append(Package(
             card, 'done' if closed else task.status, task.created_at, task.scheduled_until,
-            sum(rows.get(digest, {}).get('state') not in delivery.SETTLED for digest in digests),
+            len(waiting),
             max((row['attempts'] for row in open_rows), default=0),
             failed and failed['failure'], failed and failed['failed_at']))
     return found
@@ -123,14 +131,8 @@ def _incidents(db, kanban_db):
     return found
 
 
-def _last_saved(rows):
-    """The newest confirmed finding. A closed card alone proves nothing."""
-    return max((row for row in rows.values() if row['state'] == 'confirmed'), key=lambda row: row['settled_at'], default=None)
-
-
-def _saved_since(rows, moment):
-    saved = _last_saved(rows)
-    return saved is not None and saved['settled_at'] >= moment + 1  # The board keeps whole seconds.
+def _saved_since(saved, moment):
+    return saved is not None and saved[0] >= moment + 1  # The board keeps whole seconds.
 
 
 def explain(code):
@@ -166,18 +168,18 @@ def _stuck(packages, now):
             if card not in idle or seen - _idle_since.setdefault(card, seen) >= IDLE_PROOF}
 
 
-def _reissue(db, kanban_db, packages):
-    """Put the findings of an early closed card on a new one, once: the key depends on the content only."""
+def _reissue(db, kanban_db, book, packages):
+    """Put the findings of an early closed card on a new one, once."""
     for package in packages:
         if package.status == 'done':
             body = kanban_db.get_task(db, package.card).body
-            auto_observe.create_card(auto_observe.KEY_PREFIX + auto_observe._hash(('again', body)), body)
+            book.inherit(package.card, auto_observe.create_card(_again(body), body))
 
 
-def _cover(db, kanban_db, incidents, fresh, rows):
+def _cover(db, kanban_db, incidents, fresh, saved):
     """Attach newly stuck cards to the running disruption, or open a new incident. Returns a new card's ID."""
     cards = sorted(fresh)
-    if incidents and not _saved_since(rows, incidents[0].created_at):
+    if incidents and not _saved_since(saved, incidents[0].created_at):
         kanban_db.add_comment(db, incidents[0].card, AUTHOR, 'Auch betroffen: ' + ', '.join(cards))
         return None
     # A card is covered by one incident only, so its ID makes the key unique and a repeated attempt harmless.
@@ -215,12 +217,12 @@ def review():
     if not kanban_db.kanban_db_path().exists():
         return
     book, now = delivery.ledger(), time.time()
-    rows, since = book.rows(), book.started_at()
+    cards, saved, since = book.cards(), book.last_saved(), book.started_at()
     with closing(connect()) as db:
-        packages = _packages(db, kanban_db, rows, since)
+        packages = _packages(db, kanban_db, cards, since)
         if any(package.status == 'done' for package in packages):
-            _reissue(db, kanban_db, packages)
-            packages = _packages(db, kanban_db, rows, since)
+            _reissue(db, kanban_db, book, packages)
+            packages = _packages(db, kanban_db, book.cards(), since)
         if not packages:
             _idle_since.clear()
             if all(incident.status != 'blocked' for incident in _incidents(db, kanban_db)):
@@ -230,7 +232,7 @@ def review():
             covered = frozenset().union(*(incident.covers for incident in incidents))
             stuck = _stuck(packages, now)
             fresh = {card: reason for card, reason in stuck.items() if card not in covered}
-            opened = _cover(db, kanban_db, incidents, fresh, rows) if fresh else None
+            opened = _cover(db, kanban_db, incidents, fresh, saved) if fresh else None
         waiting = sum(package.waiting for package in packages)
         if opened is not None:
             _announce(db, kanban_db, opened, fresh[min(fresh)], waiting)
@@ -246,7 +248,7 @@ def review():
                                                              NOT_PROCESSED), waiting)
         for package in packages:
             if (package.status == 'scheduled' and package.until is None and package.failed_at is not None
-                    and package.attempts == len(delivery.RETRY_DELAYS) + 1 and _saved_since(rows, package.failed_at)):
+                    and package.attempts == len(delivery.RETRY_DELAYS) + 1 and _saved_since(saved, package.failed_at)):
                 kanban_db.unblock_task(db, package.card)
 
 
@@ -278,16 +280,19 @@ def _status(home, target):
     from hermes_cli.kanban_db_connect import connect
 
     book, packages = delivery.ledger(), []
-    rows = book.rows()
+    cards = book.cards()
     if kanban_db.kanban_db_path().exists():
         with closing(connect()) as db:
-            packages = _packages(db, kanban_db, rows, book.started_at())
+            packages = _packages(db, kanban_db, cards, book.started_at())
     waiting = sum(package.waiting for package in packages) + auto_observe.Outbox(Path(home)).pending_findings()
-    success = _last_saved(rows)
-    failure = max((row for row in rows.values() if row['failed_at']), key=lambda row: row['failed_at'], default=None)
+    saved = book.last_saved()
+    failure = max((row for rows in cards.values() for row in rows.values() if row['failed_at']),
+                  key=lambda row: row['failed_at'], default=None)
     now = time.time()
     failing = any(package.attempts or package.trouble(now) for package in packages)
-    return {'state': 'failing' if failing else 'waiting' if waiting else 'ok' if success else 'unproven', 'waiting': waiting,
-            'last_success': success and {'time': _iso(success['settled_at']), 'page_id': success['page_id'],
-                                         'url': activity.page_url(target.site, success['page_id'])},
+    # A save from before the last failure does not prove that saving works again.
+    proven = saved is not None and (failure is None or saved[0] >= failure['failed_at'])
+    return {'state': 'failing' if failing else 'waiting' if waiting else 'ok' if proven else 'unproven', 'waiting': waiting,
+            'last_success': saved and {'time': _iso(saved[0]), 'page_id': saved[1],
+                                       'url': activity.page_url(target.site, saved[1])},
             'last_failure': failure and {'time': _iso(failure['failed_at']), 'reason': failure['failure']}}

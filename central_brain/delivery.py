@@ -1,9 +1,9 @@
 """Delivery proof for brain packages: which finding is confirmed, which failed, and when it is tried again.
 
 The hand-off card stays the only copy of a package. The ledger beside the brain profile's journal holds
-opaque digests, fixed reason codes, page IDs and times, never finding text.
+card IDs, opaque digests, fixed reason codes, wiki topics, page IDs and times, never finding text.
 """
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import logging
 import os
@@ -34,59 +34,118 @@ def package_digests(task):
 
 
 class Ledger(Journal):
+    """Two separate records. ``deliveries``: what became of each finding on each card. ``publications``: where this
+    machine published a finding, and as what. No card can change another card's result, and seeing an old page again
+    is no new save.
+    """
+
     def __init__(self, home):
         self._path = home / 'central-brain-delivery.sqlite3'
 
     @staticmethod
     def _prepare(db):
         db.execute('BEGIN IMMEDIATE')
-        db.execute('CREATE TABLE IF NOT EXISTS findings (digest TEXT PRIMARY KEY NOT NULL, state TEXT NOT NULL, '
-                   'attempts INTEGER NOT NULL DEFAULT 0, run TEXT, page_id TEXT, settled_at REAL, '
-                   'failure TEXT, failed_at REAL)')
+        db.execute('CREATE TABLE IF NOT EXISTS deliveries (card TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL, '
+                   'attempts INTEGER NOT NULL DEFAULT 0, run TEXT, asked TEXT, failure TEXT, failed_at REAL, '
+                   'PRIMARY KEY (card, digest))')
+        # A row exists from the moment a write may have been sent. An empty topic means an observation page.
+        db.execute('CREATE TABLE IF NOT EXISTS publications (digest TEXT PRIMARY KEY NOT NULL, topic TEXT, '
+                   'page_id TEXT, saved_at REAL)')
         # Cards closed before this moment belong to a version that kept no proof.
         db.execute('CREATE TABLE IF NOT EXISTS ledger_start (at REAL NOT NULL)')
         db.execute('INSERT INTO ledger_start SELECT ? WHERE NOT EXISTS (SELECT 1 FROM ledger_start)', (time.time(),))
 
-    def _write(self, statement, rows):
+    @contextmanager
+    def _open(self):
         with self.transaction() as db:
             self._prepare(db)
-            db.executemany(statement, rows)
+            yield db
 
-    def fail(self, digests, reason, run):
-        """Count one attempt per finding and worker run; a settled finding stays settled."""
-        self._write("INSERT INTO findings (digest, state, attempts, run, failure, failed_at) VALUES (?, 'failed', 1, ?, ?, ?) "
-                    "ON CONFLICT(digest) DO UPDATE SET state='failed', attempts=attempts + (run IS NOT excluded.run), "
-                    "run=excluded.run, failure=excluded.failure, failed_at=excluded.failed_at "
-                    "WHERE state NOT IN ('confirmed', 'declined')",
-                    [(digest, run, reason, time.time()) for digest in digests])
+    # --- What happened on one card ---
 
-    def settle(self, digest, state, *, page_id=None):
-        self._write('INSERT INTO findings (digest, state, page_id, settled_at) VALUES (?, ?, ?, ?) '
-                    'ON CONFLICT(digest) DO UPDATE SET state=excluded.state, attempts=0, run=NULL, '
-                    'page_id=excluded.page_id, settled_at=excluded.settled_at', [(digest, state, page_id, time.time())])
+    def fail(self, card, digest, reason, run):
+        """A publish call failed. Several calls in one worker run count as one attempt."""
+        with self._open() as db:
+            db.execute("INSERT INTO deliveries (card, digest, state, attempts, run, failure, failed_at) VALUES (?, ?, 'failed', 1, ?, ?, ?) "
+                       "ON CONFLICT DO UPDATE SET state='failed', attempts=attempts + (run IS NOT excluded.run), "
+                       'run=excluded.run, failure=excluded.failure, failed_at=excluded.failed_at',
+                       (card, digest, run, reason, time.time()))
 
-    def ask(self, digests):
-        self._write("INSERT OR IGNORE INTO findings (digest, state) VALUES (?, 'asked')", [(digest,) for digest in digests])
+    def ask(self, card, digests, run):
+        with self._open() as db:
+            db.executemany("INSERT INTO deliveries (card, digest, state, asked) VALUES (?, ?, 'asked', ?) "
+                           'ON CONFLICT DO UPDATE SET asked=excluded.asked', [(card, digest, run) for digest in digests])
+
+    def ignored(self, card, digests, run):
+        """The run was asked and still sent nothing: an attempt as well, or the retries would never end."""
+        with self._open() as db:
+            db.executemany('UPDATE deliveries SET attempts=attempts + 1, run=?, failure=?, failed_at=? WHERE card=? AND digest=?',
+                           [(run, NOT_ATTEMPTED, time.time(), card, digest) for digest in digests])
+
+    def decline(self, card, digest):
+        """False once this card has tried to publish the finding: a failure must not end as a refusal."""
+        with self._open() as db:
+            return db.execute("INSERT INTO deliveries (card, digest, state) VALUES (?, ?, 'declined') "
+                              "ON CONFLICT DO UPDATE SET state='declined', attempts=0 WHERE state IN ('asked', 'declined')",
+                              (card, digest)).rowcount == 1
+
+    def confirm(self, card, digest, page_id, *, seen):
+        """``seen``: the page already had the finding. That is a save only if this machine had sent it before."""
+        with self._open() as db:
+            db.execute("INSERT INTO deliveries (card, digest, state) VALUES (?, ?, 'confirmed') "
+                       "ON CONFLICT DO UPDATE SET state='confirmed', attempts=0, run=NULL", (card, digest))
+            db.execute('UPDATE publications SET page_id=?, saved_at=CASE WHEN ? THEN COALESCE(saved_at, ?) ELSE ? END '
+                       'WHERE digest=?', (page_id, seen, time.time(), time.time(), digest))
+
+    def inherit(self, card, successor):
+        """A new card for an early closed one starts with the results that were already settled."""
+        with self._open() as db:
+            db.execute("INSERT OR IGNORE INTO deliveries (card, digest, state) SELECT ?, digest, state FROM deliveries "
+                       "WHERE card=? AND state IN ('confirmed', 'declined')", (successor, card))
+
+    def cards(self):
+        """``{card: {digest: row}}``"""
+        found = {}
+        if self.path.exists():
+            names = ('card', 'digest', 'state', 'attempts', 'run', 'asked', 'failure', 'failed_at')
+            with self._open() as db:
+                for row in db.execute(f'SELECT {", ".join(names)} FROM deliveries'):
+                    found.setdefault(row[0], {})[row[1]] = dict(zip(names, row))
+        return found
+
+    # --- Where a finding was published ---
+
+    def choice(self, digest, topic):
+        """The topic of an earlier write that may have been sent, otherwise the given one."""
+        with self._open() as db:
+            row = db.execute('SELECT topic FROM publications WHERE digest=?', (digest,)).fetchone()
+            return topic if row is None else row[0]
+
+    def commit_to(self, digest, topic):
+        """Fix the kind and topic of a finding immediately before a write is sent."""
+        with self._open() as db:
+            db.execute('INSERT OR IGNORE INTO publications (digest, topic) VALUES (?, ?)', (digest, topic))
+            if db.execute('SELECT topic FROM publications WHERE digest=?', (digest,)).fetchone()[0] != topic:
+                raise ObservationError('publication_in_progress')  # Another run chose first, a moment ago.
+
+    def last_saved(self):
+        """``(time, page_id)`` of the newest verified save, or None."""
+        if not self.path.exists():
+            return None
+        with self._open() as db:
+            return db.execute('SELECT saved_at, page_id FROM publications WHERE saved_at IS NOT NULL '
+                              'ORDER BY saved_at DESC LIMIT 1').fetchone()
 
     def start(self):
-        with self.transaction() as db:
-            self._prepare(db)
+        with self._open() as db:
             return db.execute('SELECT at FROM ledger_start').fetchone()[0]
 
     def started_at(self):
         return self.start() if self.path.exists() else None
 
-    def rows(self):
-        if not self.path.exists():
-            return {}
-        with self.transaction() as db:
-            self._prepare(db)
-            names = ('digest', 'state', 'attempts', 'page_id', 'settled_at', 'failure', 'failed_at')
-            return {row[0]: dict(zip(names, row)) for row in db.execute(f'SELECT {", ".join(names)} FROM findings')}
-
 
 def ledger():
-    """The brain profile's ledger. Only its workers write; other profiles read it for status and closing checks."""
+    """The brain profile's ledger. Other profiles read it for status and closing checks, and to reissue a card."""
     from hermes_cli.profiles import current_profile_name, get_profile_dir
     from hermes_constants import get_hermes_home
 
@@ -136,8 +195,8 @@ def gate(tool_name='', args=None, **_ids):
 
 def _refusal(task, tool_name, worker):
     digests = list(dict.fromkeys(package_digests(task)))
-    book = ledger()
-    rows = book.rows()
+    book, run = ledger(), worker_run()
+    rows = book.cards().get(task.id, {})
     unsettled = [digest for digest in digests if rows.get(digest, {}).get('state') not in SETTLED]
     if not unsettled:
         return None
@@ -145,16 +204,15 @@ def _refusal(task, tool_name, worker):
         # A block or a park keeps the card open, so only finishing it from outside is refused.
         return (f'{len(unsettled)} von {len(digests)} Befunden dieser Central-Brain-Karte haben kein bestätigtes Ergebnis. '
                 'Die Karte bleibt offen und wird automatisch erneut gesendet.') if tool_name in FINISHING_TOOLS else None
-    untried = [digest for digest in unsettled if digest not in rows]
-    if untried:
-        book.ask(untried)
-        indexes = ', '.join(f'index {digests.index(digest)}' for digest in untried)
+    silent = [digest for digest in unsettled if digest not in rows or rows[digest]['run'] != run]
+    if any(digest not in rows or rows[digest]['asked'] != run for digest in silent):
+        book.ask(task.id, silent, run)
+        indexes = ', '.join(f'index {digests.index(digest)}' for digest in silent)
         return (f'Noch kein Ergebnis für {indexes}. Rufe dafür jetzt central_brain_publish auf oder lehne den Befund dort '
                 'mit decline ab. Danach schliesst du die Karte.')
-    ignored = [digest for digest in unsettled if rows[digest]['state'] == 'asked']
-    if ignored:
-        book.fail(ignored, NOT_ATTEMPTED, worker_run())
-        rows = book.rows()
+    if silent:
+        book.ignored(task.id, silent, run)
+        rows = book.cards()[task.id]
     refusal = _park(task, len(digests), [rows[digest] for digest in unsettled])
     from . import watch
 
