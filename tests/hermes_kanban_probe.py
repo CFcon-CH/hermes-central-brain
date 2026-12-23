@@ -71,7 +71,7 @@ def verify_parking(home, board):
         kanban_db.recompute_ready(db)
         assert kanban_db.get_task(db, card).status == 'ready', 'The board timer must start the next attempt'
     digest, = delivery.package_digests(task)
-    delivery.Ledger(home).settle(digest, 'confirmed', page_id='1')
+    delivery.Ledger(home).confirm(card, digest, '1', seen=False)
     with closing(connect(board)) as db:
         claim = kanban_db.claim_task(db, card, expect_assignee='brain')
     with patch.dict(os.environ, {'HERMES_PROFILE_NAME': 'brain', 'HERMES_KANBAN_TASK': card,
@@ -89,12 +89,13 @@ def verify_incident(home, board):
 
     from central_brain import delivery, watch
 
-    chat = {'platform': 'telegram', 'chat_id': 'fixture-chat'}
+    chat, stranger = {'platform': 'telegram', 'chat_id': '4711'}, {'platform': 'telegram', 'chat_id': 'somebody-else'}
+    (home / 'config.yaml').write_text('memory:\n  central_brain_incident_chat:\n    platform: telegram\n    chat_id: 4711\n', encoding='utf-8')
     payload = '{"version":1,"findings":[["measured","%s"]],"destination":"fixture"}'
     texts = ('The first stuck package shares one message.', 'The second stuck package stays silent.')
     with closing(connect(board)) as db:
         ordinary = kanban_db.create_task(db, title='Ordinary', assignee='default')
-        add_notify_sub(db, task_id=ordinary, notifier_profile='default', delivery_mode='notify+wake', **chat)
+        add_notify_sub(db, task_id=ordinary, notifier_profile='default', delivery_mode='notify+wake', **stranger)
     cards = [auto_observe.create_card(auto_observe.KEY_PREFIX + mark * 64, auto_observe._CARD_INSTRUCTION + payload % text,
                                       board=board) for mark, text in zip('12', texts)]
     digests = [delivery.finding_digest('fixture', text) for text in texts]
@@ -107,16 +108,18 @@ def verify_incident(home, board):
 
     with patch.dict(os.environ, {'HERMES_PROFILE_NAME': 'brain'}):
         for run in range(1, 6):
-            for digest in digests:
-                delivery.Ledger(home).fail([digest], 'incomplete_search', str(run))
+            for card, digest in zip(cards, digests):
+                delivery.Ledger(home).fail(card, digest, 'incomplete_search', str(run))
                 watch.review()
             incidents, events = claimed()
+            with closing(connect(board)) as db:
+                assert all(row['chat_id'] == '4711' for card in incidents for row in list_notify_subs(db, card))
             assert len(events) == len(incidents) == int(run >= watch.REPORT_AFTER), (run, incidents, events)
         assert events[0].kind == 'blocked' and events[0].payload['kind'] == 'needs_input', events
         # The card of the first check waits as well, so the message counts three.
         assert events[0].payload['reason'] == watch.message('incomplete_search', 3), events
         for digest, card in zip(digests, cards):
-            delivery.Ledger(home).settle(digest, 'confirmed', page_id='1')
+            delivery.Ledger(home).confirm(card, digest, '1', seen=False)
             with closing(connect(board)) as db:
                 assert kanban_db.complete_task(db, card, summary='fixture')
         with closing(connect(board)) as db, kanban_db.write_txn(db):

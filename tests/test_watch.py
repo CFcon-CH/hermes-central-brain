@@ -12,18 +12,24 @@ from central_brain import auto_observe as auto, delivery, watch
 from central_brain.service_account import WireError
 
 FAILED_READ = ('search', 'before', WireError(500))
-CHAT = {'platform': 'local', 'chat_id': 'chat-of-the-owner', 'chat_type': 'dm', 'notifier_profile': 'default',
-        'delivery_mode': 'notify+wake'}
+OWNER = {'platform': 'telegram', 'chat_id': 4711}  # As `hermes config set` stores a numeric ID.
+STRANGER = {'platform': 'local', 'chat_id': 'chat-of-somebody-else', 'chat_type': 'dm', 'notifier_profile': 'default',
+            'delivery_mode': 'notify+wake'}
 
 
 class WatchCase(BrainCase):
     def setUp(self):
         super().setUp()
         watch._idle_since.clear()
+        self.memory = {watch.OWNER_CHAT: dict(OWNER)}
+        self.enterContext(patch.object(watch, 'memory_config', side_effect=lambda: self.memory))
+        self.subscribe_stranger()
+
+    def subscribe_stranger(self):
         with closing(self.board.connect()) as db:
             other = self.board.create_task(db, title='Ordinary', body='text', assignee='default', workspace_kind='scratch',
                                            idempotency_key=None)
-            self.board.add_notify_sub(db, task_id=other, **CHAT)
+            self.board.add_notify_sub(db, task_id=other, **STRANGER)
 
     def fail(self, *cards, times=1):
         for _ in range(times):
@@ -74,7 +80,7 @@ class IncidentTest(WatchCase):
         message, = self.messages()
         self.assertIn('nichts ist verloren', message['reason'])
         sub, = [row for row in self.board.all('SELECT * FROM subs') if row['task'] == incident['id']]
-        self.assertEqual((sub['platform'], sub['chat'], sub['mode'], sub['profile']), ('local', 'chat-of-the-owner', 'notify+wake', 'default'))
+        self.assertEqual((sub['platform'], sub['chat'], sub['profile']), ('telegram', '4711', 'default'))
 
     def test_many_packages_and_sessions_in_one_disruption_share_the_message(self):
         cards = [self.card(FINDINGS[index % 3], key='abcdef'[index]) for index in range(6)]
@@ -200,13 +206,50 @@ class IncidentTest(WatchCase):
         self.review()
         self.assertEqual(self.board.task(exhausted).status, 'scheduled', 'Only one extra attempt')
 
-    def test_message_without_a_known_chat_still_leaves_a_visible_card(self):
-        with closing(self.board.connect()) as db, db:
-            db.execute('DELETE FROM subs')
-        with self.assertLogs(watch.__name__, 'WARNING') as logs:
+    def recipients(self):
+        return [(row['platform'], row['chat']) for row in self.board.all(
+            'SELECT platform, chat FROM subs WHERE task IN (SELECT id FROM tasks WHERE idempotency_key LIKE ?)', watch.KEY_PREFIX + '%')]
+
+    def test_message_goes_to_the_owner_although_a_newer_subscription_of_somebody_else_exists(self):
+        card = self.card()
+        self.now += 60
+        self.subscribe_stranger()
+        self.fail(card, times=3)
+        self.assertEqual(self.recipients(), [('telegram', '4711')])
+        self.assertEqual(len(self.messages()), 1)
+
+    def test_without_a_released_chat_nobody_is_messaged_and_the_blocked_card_stays_visible(self):
+        for memory in ({}, {watch.OWNER_CHAT: None}, {watch.OWNER_CHAT: 'telegram:4711'}, {watch.OWNER_CHAT: {'platform': 'telegram'}},
+                       {watch.OWNER_CHAT: {'platform': '', 'chat_id': '4711'}}, {watch.OWNER_CHAT: {'platform': 'telegram', 'chat_id': True}},
+                       {watch.OWNER_CHAT: OWNER | {'user': 'x'}}, {watch.OWNER_CHAT: {'platform': 'telegram', 'chat_id': '47\n11'}}):
+            with self.subTest(memory=memory):
+                self.setUp()
+                self.memory = memory
+                with self.assertLogs(watch.__name__, 'WARNING') as logs:
+                    self.fail(self.card(), times=4)
+                    self.now += watch.GRACE + 1
+                    self.review()
+                self.assertEqual([record.getMessage() for record in logs.records].count(
+                    'Central Brain watch: incident_without_owner_chat'), 1)
+                self.assertEqual((self.recipients(), self.messages()), ([], []))
+                incident, = self.incidents()
+                self.assertEqual(incident['status'], 'blocked')
+                self.assertIn('Confluence antwortet nicht', incident['body'])
+
+    def test_unreadable_configuration_leaves_the_card_visible_as_well(self):
+        with patch.object(watch, 'memory_config', side_effect=watch.SetupError('profile_config_unavailable')):
             self.fail(self.card(), times=3)
-        self.assertIn('incident_without_chat', str(logs.output))
-        self.assertEqual(self.incidents()[0]['status'], 'blocked')
+            self.assertEqual((self.recipients(), self.incidents()[0]['status']), ([], 'blocked'))
+
+    def test_chat_released_during_a_disruption_gets_its_one_message(self):
+        self.memory = {}
+        card = self.card()
+        self.fail(card, times=3)
+        self.memory = {watch.OWNER_CHAT: OWNER | {'thread_id': '7'}}
+        self.now += watch.GRACE + 1
+        for _ in range(3):
+            self.review()
+        self.assertEqual((len(self.messages()), self.recipients()), (1, [('telegram', '4711')]))
 
     def test_quiet_board_is_never_locked_or_created(self):
         with patch.object(self.board, 'connect', side_effect=AssertionError('opened')) as connect:

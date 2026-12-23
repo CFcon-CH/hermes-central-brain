@@ -13,8 +13,11 @@ import time
 
 from . import activity, auto_observe, delivery
 from .observation_writer import ObservationError
+from .onboarding import SetupError
+from .profile_setup import memory_config
 
 KEY_PREFIX = 'central-brain:incident:v1:'
+OWNER_CHAT = 'central_brain_incident_chat'  # Below ``memory`` in the profile's config.yaml.
 AUTHOR = 'central-brain'
 TITLE = 'Central Brain: Beobachtungen werden nicht gespeichert'
 REPORT_AFTER = 3  # Failed attempts, about 20 minutes after the first one.
@@ -42,8 +45,6 @@ EXPLAIN = {
     CLOSED_EARLY: 'Übergabekarten wurden ohne Nachweis geschlossen',
 }
 _CARD = re.compile(r'\bt_[0-9a-f]+\b')
-_SUBSCRIPTION = ('platform', 'chat_id', 'thread_id', 'user_id', 'user_id_alt', 'chat_type', 'notifier_profile',
-                 'delivery_mode', 'delivery_metadata')
 _logger = logging.getLogger(__name__)
 _next_review = 0.0
 _idle_since = {}
@@ -187,16 +188,27 @@ def _cover(db, kanban_db, incidents, fresh, saved):
                                  workspace_kind='scratch', idempotency_key=KEY_PREFIX + cards[0], initial_status='blocked')
 
 
+def _owner_chat():
+    """The one chat the owner released for this message, or None. Subscriptions of other cards prove no permission."""
+    try:
+        chat = memory_config().get(OWNER_CHAT)
+    except (SetupError, OSError):
+        return None
+    if not isinstance(chat, dict) or not {'platform', 'chat_id'} <= chat.keys() <= {'platform', 'chat_id', 'thread_id'}:
+        return None
+    chat = {name: str(value) if type(value) is int else value for name, value in chat.items()}
+    return chat if all(isinstance(value, str) and value and value.isprintable() for value in chat.values()) else None
+
+
 def _announce(db, kanban_db, card, code, waiting):
-    """Turn the silent card into the one message, in the chat that received the board's latest messages."""
+    """Turn the silent blocked card into the one message. Without a released chat it stays a blocked card on the board."""
     from hermes_cli import kanban_db_notify as notify
 
-    chat = max(notify.list_notify_subs(db), key=lambda row: row.get('created_at') or 0, default=None)
+    chat = _owner_chat()
     if chat is None:
-        _logger.warning('Central Brain watch: incident_without_chat')
-    else:
-        notify.add_notify_sub(db, task_id=card, **{name: chat[name] for name in _SUBSCRIPTION if chat.get(name)})
-    kanban_db.block_task(db, card, reason=message(code, waiting), kind='needs_input')
+        return False
+    notify.add_notify_sub(db, task_id=card, notifier_profile=auto_observe.KANBAN_PROFILE, **chat)
+    return kanban_db.block_task(db, card, reason=message(code, waiting), kind='needs_input')
 
 
 def _close(db, kanban_db, card):
@@ -234,8 +246,8 @@ def review():
             fresh = {card: reason for card, reason in stuck.items() if card not in covered}
             opened = _cover(db, kanban_db, incidents, fresh, saved) if fresh else None
         waiting = sum(package.waiting for package in packages)
-        if opened is not None:
-            _announce(db, kanban_db, opened, fresh[min(fresh)], waiting)
+        if opened is not None and not _announce(db, kanban_db, opened, fresh[min(fresh)], waiting):
+            _logger.warning('Central Brain watch: incident_without_owner_chat')
         still_open = {package.card for package in packages}
         for incident in incidents:
             if incident.status != 'blocked' or now - incident.created_at <= GRACE:
@@ -243,7 +255,7 @@ def review():
             affected = incident.covers & still_open
             if not affected:
                 _close(db, kanban_db, incident.card)
-            elif not incident.announced:  # Its creator died before the message was out.
+            elif not incident.announced:  # Its creator died before the message was out, or no chat was released yet.
                 _announce(db, kanban_db, incident.card, next((stuck[card] for card in sorted(affected) if card in stuck),
                                                              NOT_PROCESSED), waiting)
         for package in packages:

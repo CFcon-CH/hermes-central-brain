@@ -54,7 +54,18 @@ The file keeps two records apart. `deliveries` says what became of each finding 
 
 The saving status comes from the hand-off cards on this machine's board and the brain profile's ledger, not from the connection check. Desktop, `GET /setup/activity`, `GET /setup/overview` and `hermes memory status` show the last verified save, the last error with its reason, and how many observations wait. A card that failed even once, or that is blocked, counts as failing. Only a verified write of this machine counts as a save; finding a page that was already there does not. After a failure the status is not `ok` again until something was saved. If board or ledger cannot be read, the status is unknown, never fine.
 
-After the third failed attempt (about 20 minutes) the module creates one card, `Central Brain: Beobachtungen werden nicht gespeichert`, and blocks it with `needs_input`. Hermes' own board notifier turns that into one message in the chat that most recently subscribed to a card. All other packages of the same disruption are added to that card as comments, which send nothing. The card closes itself without a message once all its packages are saved. A new message is only possible after something was saved in between. If no chat ever subscribed to a card, the blocked card and the status are the only signs (`incident_without_chat`).
+After the third failed attempt (about 20 minutes) the module creates one card, `Central Brain: Beobachtungen werden nicht gespeichert`, as a blocked card. If the owner released a chat for it, the card is subscribed to exactly that chat, and Hermes' own board notifier sends one message there. All other packages of the same disruption are added to that card as comments, which send nothing. The card closes itself without a message once all its packages are saved. A new message is only possible after something was saved in between.
+
+The chat is an explicit setting of the owner, below `memory` in `config.yaml` of the profiles `default` and `brain`, because either of them can be the first to notice the disruption:
+
+```sh
+hermes config set memory.central_brain_incident_chat.platform telegram
+hermes config set memory.central_brain_incident_chat.chat_id 123456789
+hermes -p brain config set memory.central_brain_incident_chat.platform telegram
+hermes -p brain config set memory.central_brain_incident_chat.chat_id 123456789
+```
+
+`thread_id` is optional. Subscriptions of other cards are never used instead, since they say nothing about who may read this. Without the setting, or with an incomplete one, nobody is messaged: the blocked card and the status are the only signs, and the log says `incident_without_owner_chat`. If the chat is released during a disruption, its one message follows with the next check.
 
 The same message also covers cards that no worker finishes: blocked ones at once, untouched ones after six hours, as soon as one running process has watched them for 30 minutes. A card in `todo` was put behind another card on purpose; it counts as waiting, not as a disruption. Sessions of the source profile check this at most every ten minutes, so it also works when the `brain` profile does not run at all.
 
