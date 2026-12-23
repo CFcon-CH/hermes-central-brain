@@ -227,7 +227,7 @@ def _close(db, kanban_db, card):
 
 @auto_observe.best_effort('review_failed')
 def review():
-    """Report what is newly stuck, close what recovered, and give exhausted packages one more attempt."""
+    """Report what is newly stuck, close what recovered, and give exhausted packages another attempt."""
     from hermes_cli import kanban_db
     from hermes_cli.kanban_db_connect import connect
 
@@ -265,8 +265,9 @@ def review():
                 _announce(db, kanban_db, incident.card, next((stuck[card] for card in sorted(affected) if card in stuck),
                                                              NOT_PROCESSED), waiting)
         for package in packages:
+            # Twice at most. A worker that dies before it can park has used up the first one.
             if (package.status == 'scheduled' and package.until is None and package.failed_at is not None
-                    and package.attempts == len(delivery.RETRY_DELAYS) + 1 and _saved_since(saved, package.failed_at)):
+                    and package.attempts - len(delivery.RETRY_DELAYS) in (1, 2) and _saved_since(saved, package.failed_at)):
                 kanban_db.unblock_task(db, package.card)
 
 

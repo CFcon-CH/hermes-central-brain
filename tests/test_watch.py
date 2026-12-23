@@ -201,10 +201,15 @@ class IncidentTest(WatchCase):
         self.review()
         self.assertEqual(self.board.task(exhausted).status, 'ready')
         self.fail(exhausted)
-        self.now += 60
-        self.succeed(self.card(FINDINGS[2], key='c'))
         self.review()
-        self.assertEqual(self.board.task(exhausted).status, 'scheduled', 'Only one extra attempt')
+        self.assertEqual(self.board.task(exhausted).status, 'scheduled', 'Nothing was saved since')
+        for key, status in (('c', 'ready'), ('d', 'scheduled')):
+            self.now += 60
+            self.succeed(self.card(FINDINGS[2], key=key) if key == 'c' else self.card('Another save after the last extra attempt.', key=key))
+            self.review()
+            self.assertEqual(self.board.task(exhausted).status, status, 'Two extra attempts at most')
+            if status == 'ready':
+                self.fail(exhausted)
 
     def recipients(self):
         return [(row['platform'], row['chat']) for row in self.board.all(
