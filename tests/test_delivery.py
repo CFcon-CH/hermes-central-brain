@@ -329,9 +329,8 @@ class DeliveryTest(BrainCase):
         self.assertEqual((result['result'], closed, self.holding()), ('written', 'closed', [FINDINGS[0].rstrip('.')]))
 
     def test_second_machine_with_another_choice_finds_the_same_page(self):
-        choices = ({}, {'topic': 'verification'}, {'topic': 'result'})
-        for first in choices:
-            for second in choices:
+        for first in self.CHOICES:
+            for second in self.CHOICES:
                 for reply in ('received', 'lost'):
                     with self.subTest(first=first, second=second, reply=reply):
                         self.setUp()
@@ -347,12 +346,38 @@ class DeliveryTest(BrainCase):
                             'already_published' if reply == 'received' else 'published', 'closed'))
                         self.assertEqual(self.holding(), title)
 
-    def test_another_card_on_this_machine_completes_the_first_choice(self):
-        self.cloud.faults.append(('create', 'after', WireError(0)))
-        self.worker(self.card(), lambda: self.publish(topic='verification'), self.close)
-        self.cloud.unindexed.update(page['id'] for page in self.cloud.created())
-        result, closed = self.worker(self.card(key='b'), self.publish, self.close)
-        self.assertEqual((result['result'], closed, self.holding()), ('written', 'closed', ['Central Brain wiki: verification']))
+    CHOICES = ({}, {'topic': 'verification'}, {'topic': 'result'})
+
+    def test_another_card_on_this_machine_never_makes_a_second_page(self):
+        for first in self.CHOICES:
+            for second in self.CHOICES:
+                for reply in ('received', 'lost'):
+                    with self.subTest(first=first, second=second, reply=reply):
+                        self.setUp()
+                        if reply == 'lost':
+                            self.cloud.faults.append(('create', 'after', WireError(0)))
+                        self.worker(self.card(), lambda: self.publish(**first), self.close)
+                        self.cloud.unindexed.update(page['id'] for page in self.cloud.created())
+                        title, = self.holding()
+                        result, closed = self.worker(self.card(key='b'), lambda: self.publish(**second), self.close)
+                        self.assertEqual((result['result'], closed, self.holding()),
+                                         ('written' if reply == 'lost' else 'skipped', 'closed', [title]))
+
+    def test_second_machine_needs_no_search_index_for_an_observation_or_the_same_topic(self):
+        # The remaining cases, a new wiki page and another choice, are the gap described in OBSERVATION-WRITER.md.
+        for first, second in [({}, second) for second in self.CHOICES] + [(topic, topic) for topic in self.CHOICES[1:]]:
+            for reply in ('received', 'lost'):
+                with self.subTest(first=first, second=second, reply=reply):
+                    self.setUp()
+                    if reply == 'lost':
+                        self.cloud.faults.append(('create', 'after', WireError(0)))
+                    self.worker(self.card(), lambda: self.publish(**first), self.close)
+                    cloud = self.cloud
+                    cloud.unindexed.update(page['id'] for page in cloud.created())
+                    self.setUp()  # Another home, board and ledger; the same Confluence.
+                    self.cloud = cloud
+                    self.assertEqual(self.worker(self.card(), lambda: self.publish(**second), self.close)[1], 'closed')
+                    self.assertEqual(len(self.holding()), 1)
 
     def test_two_runs_with_different_choices_cannot_both_write(self):
         book = delivery.Ledger(self.home)

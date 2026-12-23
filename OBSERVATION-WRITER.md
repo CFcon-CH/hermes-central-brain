@@ -10,7 +10,7 @@ Auto-Write is off by default. Enable it for the intended Hermes profile, map at 
 |---|---|---|
 | Chat in the terminal, Desktop, phone or web | yes | A person wrote the turn. |
 | Kanban runs of the `default` profile | yes | Hermes signs them as `kanban:dispatcher`. That one author is accepted, and only inside a worker process. No nudge, no recall, no mirror. |
-| Kanban runs of other profiles | no | Intended for now. They need the plugin in their profile and a separate decision of the owner. |
+| Kanban runs of other profiles | no | Intended for now, and a known limit: their `[obs]` blocks are not collected at all. The plugin only sees the profiles it is installed in, and of the board's runs it accepts only those of `default`. Adding a profile needs both changed and a separate decision of the owner. |
 | Cards for `brain` | no | Intended. They would feed their own output back. |
 | Cron | no | Intended. Scheduled runs repeat themselves. An observation line in a cron prompt has no effect. |
 | Subagents | no | Intended. The calling session reports the result. |
@@ -49,6 +49,7 @@ The file keeps two records apart. `deliveries` says what became of each finding 
 - **Real reasons.** A failed `central_brain_publish` returns, logs and records its actual reason code, for example `incomplete_search`, `token_unavailable` or `inventory_limit_reached`. Unknown errors become `unexpected_error`; exception text never leaves the module.
 - **No early close.** Through Hermes' `pre_tool_call` hook the module holds `kanban_complete`, `kanban_request_review`, `kanban_block` and `kanban_schedule` in the worker while a finding is unconfirmed. In other sessions it refuses only the first two. A finding that this worker run did not send is asked for once. If the run still sends nothing, that counts as a failed attempt (`not_attempted`).
 - **Retries.** The module then parks the card on the board's own timer: after 5 and 15 minutes, 1, 4 and 12 hours, then twice after 24 hours. After that the card stays parked without a timer; nothing is dropped, and it gets one more attempt once saving works again. Several failed calls in one worker run count as one attempt.
+- **Parked or blocked.** A hand-off whose publish failed is parked (`scheduled`), never `done`. If its worker dies, Hermes starts the card again. The hand-off itself becomes `blocked` if it cannot be parked and the worker reports that, if Hermes gives up on it because its workers keep failing to finish, or by hand. What the owner sees as blocked after the third failed attempt is the [separate card for the disruption](#status-and-the-one-message); the hand-off keeps its timer meanwhile.
 - **Declining.** The brain can decline a finding with `decline`: `not_durable`, `not_verifiable` or `out_of_scope`. That is recorded and shown, never silent. It applies to this card only. It is refused once a publish has failed or a write may have been sent (`decline_after_publish`). The module notes that on the card immediately before it sends anything, so it also holds when the worker dies before the reply, and on the new card for one that was closed early. From then on only a verified result settles the finding.
 
 ### Status and the one message
@@ -88,7 +89,14 @@ Before any create or merge the module looks for a page that already has exactly 
 
 If such a page exists, nothing new is created; at most its missing labels are added. That applies only to an untouched first revision by the same service account with exactly this finding. Confluence also refuses a second page with the same title in a space.
 
-One gap remains: two machines that send the same finding within the short time the search index needs, with different choices, and at least one of them a new wiki topic, can create two pages. No single Confluence request can rule that out.
+On one machine the same finding never gets a second page, on whichever card it arrives: every card uses the recorded first choice, and that page is read by its title.
+
+One gap remains between two machines. Both hand over the same finding, word for word, and they choose differently: an observation and a wiki topic, or two topics. Then the finding can end on two pages in two ways:
+
+- The first machine has put it on a **new** wiki page, and the search index does not show that page yet. The runs do not have to overlap, and it makes no difference whether the first machine received the reply to its create or lost it. An observation, or a page with the same topic, is found by its title without the index.
+- Both run at the same moment, and each looks before the other has written.
+
+Nothing is lost, and later attempts add no further page. No single Confluence request can rule this out; closing the gap would need a reservation that both machines can read directly.
 
 If no page exists, a new create needs an expired reservation (120 seconds, longer than one publication may run), so two workers cannot create the same page at once.
 
