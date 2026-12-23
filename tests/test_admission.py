@@ -20,7 +20,8 @@ class AdmissionTest(unittest.TestCase):
 
     def test_short_or_bracketed_messages_keep_a_valid_block(self):
         for user in ('beide ja', 'ja', 'Ok, mach das.', '1', '[kanban] t_12345678 ist fertig und wartet auf dich.',
-                     '[kanban]', '  [Board] neue Karte', '[System] Worker beendet'):
+                     '[kanban]', '  [Board] neue Karte', '# Kanban task t_12345678: Export prüfen\n\nwork kanban task t_12345678',
+                     'work kanban task t_12345678', '[Tue 2026-12-22 10:00:00 CET] beide ja'):
             with self.subTest(user=user):
                 self.assertEqual(self.admit(user), ADMITTED)
 
@@ -42,8 +43,22 @@ class AdmissionTest(unittest.TestCase):
                 self.assertEqual(self.admit(user, 'Done.'), ('agent_message', ()))
         self.assertEqual(self.admit(long_text(3000) + ' Why does the log say [A2A inbound here?'), ADMITTED)
 
-    def test_commands_small_talk_and_runtime_markup_still_block_when_short(self):
-        for user in ('/new', '/compress now', '  /model x', 'Thanks!', 'hello', '<system-reminder> x', '<b>'):
+    def test_text_that_hermes_wrote_itself_is_no_message_of_a_person(self):
+        for head in ('[System] Worker beendet', '[System: Your previous response was truncated', '<system-reminder> x',
+                     '[OUT-OF-BAND USER MESSAGE - a direct message', '[Kanban task t_12345678] claimed', '[Hermes note] x',
+                     '[Continued from the previous session]', '[Background process 7 finished]', '[Cronjob report] x', '[Tool result x]',
+                     '[IMPORTANT: Background process 7 completed.', '[ASYNC DELEGATION BATCH COMPLETE - x]', '[CONTEXT COMPACTION] x',
+                     '[PRIOR CONTEXT] x', '[Note: model was just switched', '[Your active task list was preserved',
+                     '[Planning state preserved', '[Continuing toward your standing goal]', '[USER INITIATED SKILLS RELOAD: x]',
+                     'Central Brain capture: Review the deployment.', 'Central Brain capture: ja'):
+            for stamp in ('', '[Tue 2026-12-22 10:00:00 CET] ', '[2026-12-22T10:00:00+0100] '):
+                for rest in ('', '\nPlease review the database migration and deploy the release of the gateway plugin.'):
+                    with self.subTest(head=head, stamp=stamp, rest=bool(rest)):
+                        self.assertEqual(self.admit(stamp + head + rest), ('runtime_notice', ()))
+                        self.assertEqual(self.admit(stamp + head + rest, 'Done.'), ('runtime_notice', ()))
+
+    def test_commands_small_talk_and_markup_still_block_when_short(self):
+        for user in ('/new', '/compress now', '  /model x', 'Thanks!', 'hello', '<b>', '[Tue 2026-12-22 10:00:00 CET] /new'):
             with self.subTest(user=user):
                 self.assertEqual(self.admit(user), ('trivial_turn', ()))
 

@@ -15,9 +15,10 @@ Auto-Write is off by default. Enable it for the intended Hermes profile, map at 
 | Cron | no | Intended. Scheduled runs repeat themselves. An observation line in a cron prompt has no effect. |
 | Subagents | no | Intended. The calling session reports the result. |
 | Messages from other bots or agents (A2A) | no | Intended. Their author collects on their own side. Recognized by the bot author or by the `[A2A inbound` marker, which is recorded as `agent_message`. |
+| Notices Hermes writes itself, such as `[System: …]`, `[OUT-OF-BAND …]`, `[ASYNC DELEGATION …]` or `[IMPORTANT: Background process …]` | no | Intended. No person wrote them. Recorded as `runtime_notice`. The board's own `[kanban]` notices and the cards of `default` workers are the exception the owner decided on. |
 | Interrupted replies | no | Intended. Hermes does not treat partial output as settled. |
 
-Apart from `agent_message`, a source that is excluded on purpose writes no activity entry.
+Apart from `agent_message` and `runtime_notice`, a source that is excluded on purpose writes no activity entry.
 
 ## Admission and model routes
 

@@ -134,6 +134,11 @@ def _echo(text, references):
 # Hermes puts this in front of a message from another agent (plugins/platforms/a2a/security.py). Its command-line
 # route names no bot author, so the text is the only sign. A timestamp may come first.
 _AGENT_MESSAGE = re.compile(r'\[A2A inbound\b', re.I)
+# Heads of texts that Hermes itself puts in the place of a user message. Together with the runtime heads that recall
+# skips, they exclude the turn: nobody asked for it, and nobody could object. A default worker's card starts with neither.
+_NOTICE = re.compile(r'\s*\[(?:important|async|(?:prior )?context|note|your active task list|planning state|continuing|user initiated)\b', re.I)
+# The gateway can put the time in front of a message.
+_STAMP = re.compile(r'\s*\[(?:[A-Z][a-z]{2} )?\d{4}-\d{2}-\d{2}[^\]\n]{0,40}\]\s*')
 
 
 def _references(text):
@@ -148,11 +153,15 @@ def admit(user, reply, source_titles=()):
     normalized, unchecked = write_input(user)
     if normalized is None:
         return unchecked, ()
+    if stamp := _STAMP.match(normalized):
+        normalized = normalized[stamp.end():]
     blocked = write_input_skip(normalized)
     if _OPT_OUT.search(normalized):
         return 'user_opt_out', ()
     if _AGENT_MESSAGE.search(normalized[:200]):
         return 'agent_message', ()
+    if blocked == 'runtime' or _NOTICE.match(normalized):
+        return 'runtime_notice', ()
     slight = False
     if blocked is not None:
         if blocked == 'private_input':

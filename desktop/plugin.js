@@ -34,6 +34,7 @@ const reasons = new Map(Object.entries({
   trivial_turn: 'short message without findings',
   user_opt_out: 'you asked not to save it',
   agent_message: 'message from another agent',
+  runtime_notice: 'notice from Hermes itself',
   privacy_skip: 'held back by the privacy filter',
   echo_skip: 'repeats the question or a known page',
   brief_invalid: 'findings were not in the expected form',
