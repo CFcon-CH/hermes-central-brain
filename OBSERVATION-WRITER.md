@@ -14,10 +14,10 @@ Auto-Write is off by default. Enable it for the intended Hermes profile, map at 
 | Cards for `brain` | no | Intended. They would feed their own output back. |
 | Cron | no | Intended. Scheduled runs repeat themselves. An observation line in a cron prompt has no effect. |
 | Subagents | no | Intended. The calling session reports the result. |
-| Messages from other bots or agents (A2A) | no | Intended. Their author collects on their own side. |
+| Messages from other bots or agents (A2A) | no | Intended. Their author collects on their own side. Recognized by the bot author or by the `[A2A inbound` marker, which is recorded as `agent_message`. |
 | Interrupted replies | no | Intended. Hermes does not treat partial output as settled. |
 
-A source that is excluded on purpose writes no activity entry.
+Apart from `agent_message`, a source that is excluded on purpose writes no activity entry.
 
 ## Admission and model routes
 

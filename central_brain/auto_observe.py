@@ -131,6 +131,11 @@ def _echo(text, references):
     return any(len(tokens & reference) >= threshold for reference in references)
 
 
+# Hermes puts this in front of a message from another agent (plugins/platforms/a2a/security.py). Its command-line
+# route names no bot author, so the text is the only sign. A timestamp may come first.
+_AGENT_MESSAGE = re.compile(r'\[A2A inbound\b', re.I)
+
+
 def _references(text):
     """Word sets of the user text. A long text is compared in overlapping passages: over a whole card nearly
     every finding would share its common words."""
@@ -146,6 +151,8 @@ def admit(user, reply, source_titles=()):
     blocked = write_input_skip(normalized)
     if _OPT_OUT.search(normalized):
         return 'user_opt_out', ()
+    if _AGENT_MESSAGE.search(normalized[:200]):
+        return 'agent_message', ()
     slight = False
     if blocked is not None:
         if blocked == 'private_input':
