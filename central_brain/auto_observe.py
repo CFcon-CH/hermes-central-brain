@@ -19,7 +19,7 @@ from weakref import ref
 
 from .observation_runtime import Journal
 from .observation_writer import ObservationError, safe_candidate
-from .recall_input import normalize_input, write_input_skip
+from .recall_input import MAX_INPUT_CHARS, write_input, write_input_skip
 
 TITLE = 'Central Brain observation hand-off'
 KEY_PREFIX = 'central-brain:auto-observe:v1:'
@@ -44,8 +44,28 @@ _LINE = re.compile(r'(measured|relayed): (.+)')
 _NONE = re.compile(r'\[obs: none - [^\[\]\r\n]{1,120}\]')
 _SMALL_TALK = re.compile(r'(?:thanks|thank you|hello|hi|good (?:morning|afternoon|evening))'
                          r'(?: (?:very much|so much|for (?:all )?your help|today|again))*[.! ]*', re.I)
-_OPT_OUT = re.compile(r'\[no[- _]?(?:observe|save)\]|\b(?:do not|don[’\']t|never)\s+'
-                      r'(?:save|store|record|remember|share|publish|observe)\b', re.I)
+# German puts the negation before or after the verb, and often names only the place. When in doubt a phrase counts.
+_NOT = r'\b(?:nichts?|nie(?:mals)?|nirgend(?:s|wo))'
+_KEEP = (r'(?:(?:ab|ein|mit)?speichern|merken|notieren|protokollieren|aufzeichnen|festhalten|erfassen|behalten|ablegen|'
+         r'eintragen|teilen|weitergeben|publizieren|ver(?:ö|oe)ffentlichen)')
+_KEEP_NOW = r'(?:speicher[en]?|merke?|notiere?|protokolliere?|halte?|behalte?|teile?|zeichne|ver(?:ö|oe)ffentliche?)'
+_PLACE = r'(?:brain|gehirn|ged(?:ä|ae)chtnis|confluence|wiki)'
+_NOTE = r'(?:beobachtung(?:en)?|observations?|obs|notiz(?:en)?|aufzeichnung(?:en)?|eintr(?:ag|(?:ä|ae)ge))'
+_OPT_OUT = re.compile('|'.join((
+    r'\[(?:no|kein)[- _]?(?:observe|save|obs)\]',
+    r'\b(?:do not|don[’\']t|never)\s+(?:save|store|record|remember|share|publish|observe)\b',
+    _NOT + r'\s+(?:\w+\s+){0,4}' + _KEEP + r'\b',
+    r'\b' + _KEEP_NOW + r'\s+(?:\w+\s+){0,5}(?:nichts?|nie(?:mals)?|nirgend(?:s|wo))\b',
+    r'\bohne\s+(?:\w+\s+){0,4}zu\s+' + _KEEP + r'\b',
+    r'(?:' + _NOT + r'|\b(?:keine?[nrms]?|ohne))\s+(?:\w+\s+){0,3}(?:ins?|im|nach|auf|zum|f(?:ü|ue)rs)\s+'
+    r'(?:(?:das|den|die|dem|der)\s+)?(?:[\w-]+\s+){0,2}' + _PLACE + r'\b',
+    r'\bohne\s+(?:\w+\s+){0,2}(?:' + _PLACE + '|' + _NOTE + r')\b',
+    r'\b' + _PLACE + r'\s+(?:\w+\s+){0,2}(?:he)?raus\b',
+    r'\bkeine?n?\s+(?:\w+\s+){0,2}' + _NOTE + r'\s+(?:\w+\s+){0,3}(?:schreiben|anlegen|machen|erstellen|' + _KEEP + r')\b',
+    r'\bvergiss\s+(?:das|es|dies\w*)\b',
+    r'\bunter\s+uns\b', r'\bbehalte?\s+(?:\w+\s+){0,4}f(?:ü|ue)r\s+dich\b',
+    r'\b(?:ist|sind|bleibt|bleiben|bitte|streng|absolut)\s+(?:\w+\s+){0,2}(?:vertraulich|geheim)\b',
+)), re.I)
 _TOKEN = re.compile(r'[^\W_]+')
 
 # Native memory activation and general hook discovery can import the plugin
@@ -105,30 +125,42 @@ def _echo(text, references):
     return any(len(tokens & reference) >= threshold for reference in references)
 
 
+def _references(text):
+    """Word sets of the user text. A long text is compared in overlapping passages: over a whole card nearly
+    every finding would share its common words."""
+    step = MAX_INPUT_CHARS // 2
+    return [_tokens(text[start:start + MAX_INPUT_CHARS]) for start in range(0, max(1, len(text) - step), step)]
+
+
 def admit(user, reply, source_titles=()):
     """Inspect the original input only locally; return safe reason codes or a final brief."""
-    normalized = normalize_input(user)
+    normalized, unchecked = write_input(user)
+    if normalized is None:
+        return unchecked, ()
     blocked = write_input_skip(normalized)
-    if normalized is not None and _OPT_OUT.search(normalized):
+    if _OPT_OUT.search(normalized):
         return 'user_opt_out', ()
+    slight = False
     if blocked is not None:
         if blocked == 'private_input':
             return 'privacy_skip', ()
-        if (len(normalized.split()) < 6 or normalized.lstrip().startswith(('/', '[', '<'))
-                or _SMALL_TALK.fullmatch(' '.join(normalized.split()))):
+        if normalized.lstrip().startswith(('/', '<')) or _SMALL_TALK.fullmatch(' '.join(normalized.split())):
             return 'trivial_turn', ()
+        # A short answer or a board message can still end in substantial work. Only a missing block makes it trivial.
+        slight = len(normalized.split()) < 6 or normalized.lstrip().startswith('[')
+    missing = 'trivial_turn' if slight else 'brief_missing'
     if not isinstance(reply, str) or len(reply) > 32768:
-        return 'brief_missing', ()
+        return missing, ()
     lines = reply.rstrip().splitlines()
     markers = [i for i, line in enumerate(lines) if line.startswith(('[obs', '[/obs'))]
     if not markers:
-        return 'brief_missing', ()
+        return missing, ()
     if markers == [len(lines) - 1] and _NONE.fullmatch(lines[-1]):
         return 'no_finding', ()
     start, end = markers[0], len(lines) - 1
     if markers != [start, end] or lines[start] != '[obs]' or lines[end] != '[/obs]' or not 1 <= end - start - 1 <= MAX_LINES:
         return 'brief_invalid', ()
-    references = [_tokens(text) for text in (normalized, *source_titles)]
+    references = [*_references(normalized), *(_tokens(title) for title in source_titles)]
     findings = []
     for line in lines[start + 1:end]:
         match = _LINE.fullmatch(line)

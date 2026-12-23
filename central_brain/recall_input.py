@@ -7,6 +7,9 @@ from .search_model import words
 
 MAX_INPUT_CHARS = 4000
 MAX_QUERY_CHARS = 320
+# Kanban cards with their comments are far longer than a chat message. Up to here the whole text is checked.
+MAX_WRITE_INPUT_CHARS = 400_000
+MAX_WRITE_WORD_CHARS = 2000
 _BRIEF = re.compile(r'^(?:arbeitsbrief|work(?:[- ]|\s+)brief)\s*:\s*', re.IGNORECASE)
 _PRIVATE = re.compile(
     r'\[(?:private|privat|no[- _]?(?:recall|search|memory)|(?:redacted|filtered|masked)[^\]\n]{0,80})\]'
@@ -52,9 +55,33 @@ def normalize_input(text):
     return unicodedata.normalize('NFKC', text)
 
 
+def _has_control(text):
+    return any(unicodedata.category(c).startswith('C') and c not in '\r\n\t' for c in text)
+
+
 def private_input(text):
-    return (text is None or _PRIVATE.search(text) is not None or
-            any(unicodedata.category(c).startswith('C') and c not in '\r\n\t' for c in text))
+    return text is None or _PRIVATE.search(text) is not None or _has_control(text)
+
+
+def write_input(text):
+    """``(text, None)`` for a complete local check, or ``(None, reason)``. Never returns a shortened text.
+
+    The patterns can take quadratic time on long blank or unbroken runs. So a long text gets its blank runs
+    collapsed, which only lets more patterns match, and an unbroken run beyond the bound is not checked at all.
+    """
+    if not isinstance(text, str):
+        return None, 'privacy_skip'
+    if len(text) <= MAX_INPUT_CHARS:
+        return normalize_input(text), None
+    if len(text) > MAX_WRITE_INPUT_CHARS:
+        return None, 'input_unchecked'
+    text = unicodedata.normalize('NFKC', text)
+    if _has_control(text):
+        return None, 'privacy_skip'  # Before collapsing: vertical tabs and the like count as blanks.
+    text = re.sub(r'\s+', lambda run: '\n' if '\n' in run[0] else ' ', text)
+    if len(text) > MAX_WRITE_INPUT_CHARS or any(len(word) > MAX_WRITE_WORD_CHARS for word in text.split()):
+        return None, 'input_unchecked'
+    return text, None
 
 
 def _input_skip(text):
