@@ -215,9 +215,11 @@ def _refusal(task, tool_name, worker):
         book.ask(task.id, silent, run)
         indexes = ', '.join(f'index {digests.index(digest)}' for digest in silent)
         begun = any(rows.get(digest, {}).get('state') in ('sending', 'failed') for digest in silent)
-        return (f'Noch kein Ergebnis für {indexes}. Rufe dafür jetzt central_brain_publish auf'
-                + (', ein früherer Versuch ist noch ungeklärt' if begun else ' oder lehne den Befund dort mit decline ab')
-                + '. Danach schliesst du die Karte.')
+        return (f'Noch kein Ergebnis für {indexes}. Rufe dafür jetzt central_brain_publish auf. Ziel, vorhandene Seiten und '
+                'Dubletten prüft das Modul selbst, eigene Lesewerkzeuge brauchst du nicht. Unbelegtes speichert es als Annahme. '
+                + ('Ein früherer Versuch ist noch ungeklärt. ' if begun
+                   else 'Nur was nicht dauerhaft gilt oder nicht in den Space gehört, lehnst du dort mit decline ab. ')
+                + 'Danach schliesst du die Karte.')
     if silent:
         book.ignored(task.id, silent, run)
         rows = book.cards()[task.id]

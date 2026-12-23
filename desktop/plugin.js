@@ -59,7 +59,6 @@ const reasons = new Map(Object.entries({
   publication_readback_mismatch: 'Confluence did not confirm the write',
   not_attempted: 'the brain run did not send the finding',
   declined_not_durable: 'the brain judged it not durable',
-  declined_not_verifiable: 'the brain could not verify it',
   declined_out_of_scope: 'the brain judged it out of scope',
 }));
 export const reasonText = (code) => reasons.get(code) ?? code;

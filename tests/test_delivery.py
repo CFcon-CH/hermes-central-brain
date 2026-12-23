@@ -560,15 +560,35 @@ class DeliveryTest(BrainCase):
         self.assertIn('not_attempted', parked)
         self.assertEqual(self.board.task(card).status, 'scheduled')
 
+    def test_worker_that_cannot_read_confluence_has_no_way_to_close_the_card(self):
+        """Seen on a real board: no read tools, so the worker wrote a draft into a comment and closed the card."""
+        for tool in ('kanban_complete', 'kanban_block'):
+            with self.subTest(tool=tool):
+                self.setUp()
+                card = self.card(*FINDINGS)
+                *refused, asked, parked = self.worker(
+                    card, *[lambda index=index: self.decline(index, 'not_verifiable') for index in range(3)],
+                    lambda: self.close(tool), lambda: self.close(tool))
+                self.assertEqual(refused, [{'result': 'failed', 'reason': 'invalid_brain_selection'}] * 3)
+                self.assertIn('index 0, index 1, index 2', asked)
+                self.assertIn('Lesewerkzeuge', asked)
+                self.assertIn('not_attempted', parked)
+                self.assertEqual(self.board.task(card).status, 'scheduled')
+                self.now = self.board.task(card).scheduled_until + 1
+                self.board.tick()
+                self.assertEqual(self.run_card(card, 3)[-1], 'closed')
+                self.assertEqual(len(self.cloud.created()), 3)
+        self.assertNotIn('not_verifiable', json.dumps(brain.SCHEMA))
+
     def test_brain_can_decline_a_finding_visibly(self):
         card = self.card(*FINDINGS[:2])
         written, declined, closed = self.worker(
-            card, self.publish, lambda: json.loads(brain.handle({'index': 1, 'decline': 'not_verifiable'})), self.close)
+            card, self.publish, lambda: self.decline(1), self.close)
         self.assertEqual((written['result'], closed), ('written', 'closed'))
-        self.assertEqual(declined, {'result': 'declined', 'reason': 'declined_not_verifiable'})
-        self.assertEqual(self.history()[0]['reason'], 'declined_not_verifiable')
-        for args in ({'index': 0, 'decline': 'because'}, {'index': 9, 'decline': 'not_verifiable'},
-                     {'index': 0, 'decline': 'not_verifiable', 'node': 'Operations'}):
+        self.assertEqual(declined, {'result': 'declined', 'reason': 'declined_not_durable'})
+        self.assertEqual(self.history()[0]['reason'], 'declined_not_durable')
+        for args in ({'index': 0, 'decline': 'because'}, {'index': 9, 'decline': 'not_durable'},
+                     {'index': 0, 'decline': 'not_durable', 'node': 'Operations'}):
             with self.subTest(args=args):
                 card = self.card(FINDINGS[2], key='bcd'[len(args) - 2] if 'node' in args else 'be'[args['index'] > 0])
                 refused, = self.worker(card, lambda args=args: json.loads(brain.handle(args)))

@@ -81,6 +81,65 @@ def verify_parking(home, board):
     print(f'Native board: {card} parked while unconfirmed, woken by its timer, closable once confirmed')
 
 
+def verify_no_publish_call(home, board):
+    """The worker of a real loss: it reads the card, leaves a draft in a comment and completes, and never publishes.
+
+    Through Hermes' own tool dispatcher. Without the gate this closes the card, which must still count as undelivered.
+    """
+    import json
+
+    from hermes_cli import kanban_db, plugins
+    from hermes_cli.kanban_db_connect import connect
+    from tools.calls import handle_function_call
+    from tools.registry import discover_builtin_tools
+
+    from central_brain import delivery, watch
+
+    discover_builtin_tools()
+    findings = [['relayed', f'The hand-off number {number} waits for its page.'] for number in range(3)]
+
+    def run(mark, *calls):
+        payload = json.dumps({'version': 1, 'findings': findings, 'destination': 'fixture-' + mark}, separators=(',', ':'))
+        card = auto_observe.create_card(auto_observe.KEY_PREFIX + mark * 64, auto_observe._CARD_INSTRUCTION + payload, board=board)
+        with closing(connect(board)) as db:
+            claim = kanban_db.claim_task(db, card, expect_assignee='brain')
+        with patch.dict(os.environ, {'HERMES_PROFILE_NAME': 'brain', 'HERMES_KANBAN_TASK': card, 'HERMES_KANBAN_BOARD': '',
+                                     'HERMES_KANBAN_RUN_ID': str(claim.current_run_id),
+                                     'HERMES_KANBAN_CLAIM_LOCK': claim.claim_lock}):
+            assert json.loads(handle_function_call('kanban_show', {}))['task']['id'] == card
+            assert json.loads(handle_function_call('kanban_comment', {'task_id': card, 'body': 'Draft, not published.'}))['ok']
+            replies = [handle_function_call(tool, args) for tool, args in calls]
+        with closing(connect(board)) as db:
+            return card, replies, kanban_db.get_task(db, card).status
+
+    def packages():
+        with closing(connect(board)) as db:
+            book = delivery.Ledger(home)
+            return {package.card: package for package in watch._packages(db, kanban_db, book.cards(), book.started_at())}
+
+    done = ('kanban_complete', {'summary': 'Draft stored.', 'metadata': {}})
+    with patch.object(plugins, '_dispatch_pre_tool_call_hooks', return_value=(None, None)):
+        early, replies, status = run('6', done)
+    assert json.loads(replies[0]).get('ok') and status == 'done', (replies, status)
+    assert (packages()[early].status, packages()[early].waiting) == ('done', 3), packages()
+    with patch.dict(os.environ, {'HERMES_PROFILE_NAME': 'brain'}):
+        watch.review()
+        watch.review()
+    with closing(connect(board)) as db:
+        body = kanban_db.get_task(db, early).body
+        again = [tuple(row) for row in db.execute('SELECT id, status FROM tasks WHERE body=? AND id != ?', (body, early))]
+    assert [status for _, status in again] == ['ready'], again
+
+    card, replies, status = run('7', done, done)
+    assert 'index 0, index 1, index 2' in replies[0] and 'geparkt' in replies[1] and status == 'scheduled', (replies, status)
+    assert (packages()[card].waiting, packages()[card].failure) == (3, 'not_attempted'), packages()
+    blocked = ('kanban_block', {'reason': 'No read tools.', 'kind': 'needs_input'})
+    _, replies, status = run('8', blocked, blocked)
+    assert 'index 0' in replies[0] and 'geparkt' in replies[1] and status == 'scheduled', (replies, status)
+    print(f'Native tools: {card} without any publish call is parked with 3 waiting findings; {early}, closed without the gate, '
+          f'still counts as undelivered and is issued once more as {again[0][0]}')
+
+
 def verify_incident(home, board):
     """What the native notifier would claim: one owner question per disruption, nothing for retries or recovery."""
     from hermes_cli import kanban_db
@@ -192,6 +251,7 @@ def main():
               'one row after external-commit retry; raw text absent')
         verify_parking(home, board)
         verify_incident(home, board)
+        verify_no_publish_call(home, board)
         verify_boundary_lease()
 
 

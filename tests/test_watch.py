@@ -379,6 +379,31 @@ class StatusTest(WatchCase):
     def test_nothing_recorded_is_not_reported_as_working(self):
         self.assertEqual(self.status(), {'state': 'unproven', 'waiting': 0, 'last_success': None, 'last_failure': None})
 
+    def test_card_with_no_or_only_some_publish_calls_counts_as_undelivered(self):
+        for sent in ((), (0,), (0, 2)):
+            with self.subTest(sent=sent):
+                self.setUp()
+                card = self.card(*FINDINGS)
+                steps = [lambda index=index: self.publish(index) for index in sent]
+                *_, asked, parked = self.worker(card, *steps, self.close, self.close)
+                missing = [index for index in range(3) if index not in sent]
+                self.assertIn(', '.join(f'index {index}' for index in missing) + '.', asked)
+                self.assertIn(f'{len(missing)} von 3', parked)
+                self.assertEqual(self.board.task(card).status, 'scheduled')
+                status = self.status()
+                self.assertEqual((status['state'], status['waiting'], status['last_failure']['reason']),
+                                 ('failing', len(missing), 'not_attempted'))
+                for _ in range(watch.REPORT_AFTER - 1):
+                    self.wake_up()
+                    self.worker(card, self.close, self.close)
+                self.assertEqual((self.board.task(card).status, len(self.messages())), ('scheduled', 1))
+                self.wake_up()
+                self.succeed_all(card)
+                self.assertEqual((self.status()['state'], self.status()['waiting'], len(self.cloud.created())), ('ok', 0, 3))
+
+    def succeed_all(self, card):
+        self.assertEqual(self.run_card(card, 3)[-1], 'closed')
+
     def test_waiting_failing_and_recovered(self):
         card = self.card(*FINDINGS)
         self.assertEqual((self.status()['state'], self.status()['waiting']), ('waiting', 3))

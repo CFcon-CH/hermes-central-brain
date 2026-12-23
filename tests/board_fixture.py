@@ -214,7 +214,7 @@ class BrainCase(unittest.TestCase):
     def publish(self, index=0, **args):
         return json.loads(brain.handle({'index': index, 'node': NODE} | args))
 
-    def decline(self, index=0, reason='not_verifiable'):
+    def decline(self, index=0, reason='not_durable'):
         return json.loads(brain.handle({'index': index, 'decline': reason}))
 
     def kill(self, card, step, kind, moment, skip=0):

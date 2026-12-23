@@ -21,16 +21,21 @@ from .transport import BRAIN_IDENTITY, ConnectionNeedsAttention, ConnectorError
 
 TOOL = 'central_brain_publish'
 _logger = logging.getLogger(__name__)
-DECLINED = ('not_durable', 'not_verifiable', 'out_of_scope')
+# Reasons in the content only. "Could not verify it" is none: a finding is stored as assumed, and a worker without
+# read tools would refuse everything with it.
+DECLINED = ('not_durable', 'out_of_scope')
 SCHEMA = {
     'name': TOOL,
     'description': ('Publish one selected finding from the current Central Brain card. Omit topic for an immutable '
                     'observation. For a wiki merge supply the stable lowercase topic slug, using only words in '
                     'the selected finding. Choose before the first call: a finding is stored on exactly one page, and '
                     'once a write may have been sent, every later call completes that first choice. '
-                    'The module verifies the destination and resolves any replacement. '
+                    'The module itself verifies the card, the destination, existing pages and duplicates, and resolves '
+                    'any replacement. You need no Confluence read tools for it, and an unverified or relayed finding is '
+                    'stored as assumed, so neither is a reason to leave one out. '
                     'Every finding needs a result before the card can close: publish it with a node, or decline it '
-                    'when it must not be published. After a failed result, do not retry more than once in this run; '
+                    'when its content is not durable or out of scope. A draft in a comment is no result. '
+                    'After a failed result, do not retry more than once in this run; '
                     'close the card and the module parks it and tries again later.'),
     'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['index'],
                    'properties': {'index': {'type': 'integer', 'minimum': 0, 'maximum': auto_observe.MAX_LINES - 1},
