@@ -148,16 +148,16 @@ class Destination:
 
     def search_page(self, condition, *, limit, start, expand='content.space', after=None):
         cql = f'type = page AND space = {cql_string(self.target.space_key)}' + condition
-        # On a cursor request, start is a logical offset used only for validation.
+        # On a cursor request, start is only the local count of rows already read. Confluence
+        # reports start=0 on every cursor page, so the reply can confirm it on the first page only.
         selector = {'start': start} if after is None else {'cursor': after}
         data = self.read('CQL_SEARCH', cql=cql, limit=limit, expand=expand, **selector)
         rows = records(data)
         total = data.get('totalSize')
         next_link = obj(data.get('_links', {})).get('next')
         more = next_link is not None
-        reported_start = data.get('start') if after is None else data.get('start', start)
         if (type(total) is not int or total < start + len(rows) or data.get('size') != len(rows)
-                or reported_start != start or len(rows) > limit
+                or (after is None and data.get('start') != start) or len(rows) > limit
                 or more != (total > start + len(rows)) or (more and (not rows or not isinstance(next_link, str)))):
             raise SetupError('Incomplete or inconsistent CQL results')
         for row in rows:
