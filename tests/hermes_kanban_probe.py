@@ -124,13 +124,36 @@ def verify_no_publish_call(home, board):
         early, replies, status = run('6', done)
     assert json.loads(replies[0]).get('ok') and status == 'done', (replies, status)
     assert (packages()[early].status, packages()[early].waiting) == ('done', 3), packages()
-    with patch.dict(os.environ, {'HERMES_PROFILE_NAME': 'brain'}):
-        watch.review()
-        watch.review()
+
+    def reissued():
+        with closing(connect(board)) as db:
+            body = kanban_db.get_task(db, early).body
+            return [tuple(row) for row in db.execute('SELECT id, status FROM tasks WHERE body=? AND id != ?', (body, early))]
+
     with closing(connect(board)) as db:
-        body = kanban_db.get_task(db, early).body
-        again = [tuple(row) for row in db.execute('SELECT id, status FROM tasks WHERE body=? AND id != ?', (body, early))]
+        digest = delivery.package_digests(kanban_db.get_task(db, early))[0]
+    delivery.Ledger(home).commit_to(early, digest, None)  # As if the worker had died during this write.
+    inherit = delivery.Ledger.inherit
+
+    def dies(book, *cards):
+        seen.append(reissued())
+        inherit(book, *cards)
+        raise KeyboardInterrupt
+
+    seen = []
+    with patch.dict(os.environ, {'HERMES_PROFILE_NAME': 'brain'}):
+        with patch.object(delivery.Ledger, 'inherit', dies):
+            try:
+                watch.review()
+            except KeyboardInterrupt:
+                seen.append(reissued())
+        assert seen == [[], []] and packages()[early].waiting == 3, 'The new card must not be visible before its state is stored'
+        watch.review()
+        watch.review()
+    again = reissued()
     assert [status for _, status in again] == ['ready'], again
+    states = delivery.Ledger(home).cards()[again[0][0]]
+    assert {key: row['state'] for key, row in states.items()} == {digest: 'sending'}, states
 
     card, replies, status = run('7', done, done)
     assert 'index 0, index 1, index 2' in replies[0] and 'geparkt' in replies[1] and status == 'scheduled', (replies, status)

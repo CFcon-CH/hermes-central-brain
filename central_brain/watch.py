@@ -76,14 +76,13 @@ class Package:
         return None
 
 
-def _again(body):
-    """The key of the one new card for an early closed one. It depends on the content only, so it cannot repeat."""
-    return auto_observe.KEY_PREFIX + auto_observe._hash(('again', body))
+def _again(card):
+    """The key of the one new card for an early closed one."""
+    return auto_observe.KEY_PREFIX + auto_observe._hash(('again', card))
 
 
-def _reissued(db, task):
-    key = _again(task.body)
-    return key != task.idempotency_key and db.execute('SELECT 1 FROM tasks WHERE idempotency_key=?', (key,)).fetchone() is not None
+def _reissued(db, card):
+    return db.execute('SELECT 1 FROM tasks WHERE idempotency_key=?', (_again(card),)).fetchone() is not None
 
 
 def _packages(db, kanban_db, cards, since):
@@ -99,7 +98,7 @@ def _packages(db, kanban_db, cards, since):
         except ObservationError:
             digests = set() if closed else {card}  # Unreadable, so nothing on it can be confirmed.
         waiting = {digest for digest in digests if rows.get(digest, {}).get('state') not in delivery.SETTLED}
-        if closed and (not waiting or _reissued(db, task)):
+        if closed and (not waiting or _reissued(db, card)):
             continue
         open_rows = [rows[digest] for digest in waiting if digest in rows]
         failed = max((row for row in open_rows if row['failed_at']), key=lambda row: row['failed_at'], default=None)
@@ -169,12 +168,18 @@ def _stuck(packages, now):
             if card not in idle or seen - _idle_since.setdefault(card, seen) >= IDLE_PROOF}
 
 
-def _reissue(db, kanban_db, book, packages):
-    """Put the findings of an early closed card on a new one, once."""
-    for package in packages:
-        if package.status == 'done':
-            body = kanban_db.get_task(db, package.card).body
-            book.inherit(package.card, auto_observe.create_card(_again(body), body))
+def _reissue(db, kanban_db, book, card):
+    """Put the findings of an early closed card on a new one, once, together with what is known about them.
+
+    The ledger commits while the board's transaction is still open. So nobody can see or start the new card before its
+    state is stored. A crash in between leaves no new card, and the next review starts over.
+    """
+    with kanban_db.write_txn(db):
+        task = kanban_db.get_task(db, card)
+        if task.created_by != AUTHOR and not _reissued(db, card):  # A new card that is closed early too is reported.
+            book.inherit(card, kanban_db.create_task(
+                db, title=task.title, body=task.body, assignee=task.assignee, created_by=AUTHOR,
+                workspace_kind='scratch', idempotency_key=_again(card)))
 
 
 def _cover(db, kanban_db, incidents, fresh, saved):
@@ -232,8 +237,9 @@ def review():
     cards, saved, since = book.cards(), book.last_saved(), book.started_at()
     with closing(connect()) as db:
         packages = _packages(db, kanban_db, cards, since)
-        if any(package.status == 'done' for package in packages):
-            _reissue(db, kanban_db, book, packages)
+        if early := [package.card for package in packages if package.status == 'done']:
+            for card in early:
+                _reissue(db, kanban_db, book, card)
             packages = _packages(db, kanban_db, book.cards(), since)
         if not packages:
             _idle_since.clear()

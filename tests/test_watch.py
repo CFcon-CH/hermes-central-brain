@@ -7,7 +7,7 @@ import re
 import unittest
 from unittest.mock import patch
 
-from board_fixture import FINDINGS, BrainCase
+from board_fixture import FINDINGS, BrainCase, Killed
 from central_brain import auto_observe as auto, delivery, watch
 from central_brain.service_account import WireError
 
@@ -323,6 +323,112 @@ class ClosedEarlyTest(WatchCase):
                 self.assertEqual(self.run_card(again)[1], 'closed')
                 page, = self.cloud.created()
                 self.assertIn('cb-managed', self.cloud.labels[page['id']])
+
+    def begun(self, key='a'):
+        """A card whose worker died around the create, and that was then closed from outside."""
+        card = self.card(key=key)
+        self.assertTrue(self.kill(card, self.publish, 'create', 'after'))
+        self.now += 1000
+        self.close_outside(card)
+        return card
+
+    def test_new_card_and_its_state_appear_together_or_not_at_all(self):
+        inherit = delivery.Ledger.inherit
+
+        def dies(book, card, successor):
+            seen.append(self.board.task(successor))  # As every other process sees the board at this moment.
+            if moment == 'after':
+                inherit(book, card, successor)
+            raise Killed
+
+        for moment in ('before', 'after'):
+            with self.subTest(moment=moment):
+                self.doCleanups()
+                self.setUp()
+                card, seen = self.begun(), []
+                with patch.object(delivery.Ledger, 'inherit', dies):
+                    for _ in range(2):
+                        self.assertRaises(Killed, watch.review)
+                self.assertEqual((seen, self.handoffs()), ([None, None], [card]))
+                self.assertEqual(watch.status(self.root, self.cloud.target)['waiting'], 1)
+                self.review()
+                self.review()
+                again, = set(self.handoffs()) - {card}
+                self.assertEqual(self.worker(again, self.decline)[0]['reason'], 'decline_after_publish')
+                self.assertEqual(watch.status(self.root, self.cloud.target)['waiting'], 1)
+                self.reclaim(again)
+                self.assertEqual((self.run_card(again)[1], len(self.cloud.created())), ('closed', 1))
+
+    def test_ledger_that_cannot_be_written_leaves_no_new_card(self):
+        card = self.begun()
+        with patch.object(delivery.Ledger, 'inherit', side_effect=delivery.ObservationError('publication_journal_unavailable')), \
+                self.assertLogs(auto.__name__, 'WARNING'):
+            self.review()
+        self.assertEqual(self.handoffs(), [card])
+        self.review()
+        self.assertEqual(len(self.handoffs()), 2)
+
+    def test_dispatcher_that_starts_the_new_card_at_once_finds_its_state(self):
+        """A second process claims the new card in the moment it can see it, while several reviews run."""
+        for _ in range(10):
+            self.doCleanups()
+            self.setUp()
+            card = self.begun()
+            with ThreadPoolExecutor(4) as pool:
+                reviews = [pool.submit(watch.review) for _ in range(3)]
+                while len(self.handoffs()) < 2:
+                    self.assertFalse(all(review.done() for review in reviews) and len(self.handoffs()) < 2)
+                again, = set(self.handoffs()) - {card}
+                self.assertEqual(self.worker(again, self.decline)[0]['reason'], 'decline_after_publish')
+            self.assertEqual(len(self.handoffs()), 2)
+
+    def test_two_cards_with_the_same_text_each_keep_their_own_state(self):
+        for order in ((0, 1), (1, 0)):
+            with self.subTest(order=order):
+                self.doCleanups()
+                self.setUp()
+                untouched, begun = self.card(), self.card(key='b')
+                self.assertTrue(self.kill(begun, self.publish, 'create', 'after'))
+                self.now += 1000
+                for card in ((untouched, begun)[index] for index in order):
+                    self.close_outside(card)
+                    self.review()
+                new = self.handoffs()[2:]
+                self.assertEqual((len(new), watch.status(self.root, self.cloud.target)['waiting']), (2, 2))
+                states = [delivery.Ledger(self.home).cards().get(card, {}) for card in new]
+                self.assertEqual([[row['state'] for row in rows.values()] for rows in states], [[['sending'], []][index] for index in order[::-1]])
+                for card in new:
+                    self.assertEqual(self.run_card(card)[1], 'closed')
+                self.assertEqual((len(self.cloud.created()), watch.status(self.root, self.cloud.target)['waiting']), (1, 0))
+
+    def test_card_closed_during_its_write_hands_on_that_the_write_had_begun(self):
+        """The old worker is still alive. Whether it may send is checked after its note, so the new card knows, or nothing is sent."""
+        for moment in ('noted', 'sending'):
+            with self.subTest(moment=moment):
+                self.doCleanups()
+                self.setUp()
+                card, commit_to, request = self.card(), delivery.Ledger.commit_to, self.cloud.request
+
+                def close_now():
+                    if len(self.handoffs()) == 1:
+                        self.close_outside(card)
+                        self.review()
+
+                def noted(*args):
+                    if moment == 'noted':
+                        close_now()
+                    commit_to(*args)
+
+                def sending(method, url, **kwargs):
+                    if moment == 'sending' and method == 'POST' and url.endswith('/pages'):
+                        close_now()
+                    return request(method, url, **kwargs)
+
+                with patch.object(delivery.Ledger, 'commit_to', noted), patch.object(self.cloud, 'request', sending):
+                    self.worker(card, self.publish)
+                again = self.handoffs()[1]
+                self.assertEqual(len(self.cloud.created()), int(moment == 'sending'))
+                self.assertEqual(self.worker(again, self.decline)[0]['result'], 'failed' if moment == 'sending' else 'declined')
 
     def test_second_early_close_is_reported_instead_of_looping(self):
         card = self.card()

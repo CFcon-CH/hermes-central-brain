@@ -71,7 +71,7 @@ hermes -p brain config set memory.central_brain_incident_chat.chat_id 123456789
 
 The same message also covers cards that no worker finishes: blocked ones at once, untouched ones after six hours, as soon as one running process has watched them for 30 minutes. A card in `todo` was put behind another card on purpose; it counts as waiting, not as a disruption. Sessions of the source profile check this at most every ten minutes, so it also works when the `brain` profile does not run at all.
 
-Hermes' command line can close a card without any tool call, so the hook does not see it. The next check finds such a card, because its findings have no proof, and puts them on a new card once. If that one is closed the same way, the message is sent. Cards closed before the ledger began, and cards archived without completion, are left alone.
+Hermes' command line can close a card without any tool call, so the hook does not see it. The next check finds such a card, because its findings have no proof, and puts them on a new card once. The new card appears on the board together with what is known about its findings, for example that a write had begun, or not at all. If that one is closed the same way, the message is sent. Cards closed before the ledger began, and cards archived without completion, are left alone.
 
 When saving works again, a package whose automatic attempts were used up gets one more. To send any parked package at once, run `hermes kanban unblock <card>`.
 
