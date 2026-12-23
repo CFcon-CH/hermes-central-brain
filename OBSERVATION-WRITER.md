@@ -198,3 +198,15 @@ Immediately before **every** create, update, and label addition, the publisher i
 Every mutation uses one write hold from dispatch through independent readback. The readback rechecks the pinned tenant and account, then proves the page author for a create or the author of the exact submitted revision for an update. The page creator can be another account when updating. A label addition needs a positive integer revision before dispatch; readback must prove the same valid managed revision and the resulting global labels. A label-only write does not claim body authorship. Any failed dispatch or incomplete proof, including an unusable create response, stops Auto-Write for that setup generation and leaves the claim intact. Ordinary pre-write conflicts do not latch the hold; failed identity or authorization checks still do. Before repairing labels on a pending mirror body write or keyed lifecycle directive, the same write hold covers proof of the managed finding, destination and placement, event marker, exact revision, and pinned author. Only a fresh Check and explicit Apply resume writing, except for the [recoverable holds of brain packages](#delivery-proof-and-retries); independently verified recall can continue.
 
 The profile journal stores opaque create reservations, a random local instance ID and the writing-suspension marker, not brief text or credentials. It also binds each unfinished fact claim to the checked service identity, account and tenant. A different binding cannot resume the claim or repair its labels (`publication_claim_binding_mismatch`), and a legacy unfinished claim without binding proof is not adopted. Completed facts still deduplicate across bindings. OAuth behavior is verified offline; deployment must run the live setup Check before enabling automation.
+
+## Going back to a version without delivery proof
+
+Such a version closes a card although nothing was saved. Before it runs again, every open hand-off has to be held, including those with a timer, those that wait for a parent card and those whose worker is gone. Stop Hermes completely, then run with the folder that contains `kanban.db`:
+
+```sh
+hermes --run-module pm._venv_entry scripts scripts/handoffs.py hold ~/.hermes
+```
+
+`hold` parks them without a timer and then checks the result. It changes nothing while a gateway or a `brain` worker is running. After the plugin files are replaced, `check` instead of `hold` repeats the check without changing anything. Start Hermes only if the last exit code was 0. It also fails if the outbox still holds a package without a card: start the current version once more, let it hand the package over, and repeat.
+
+To release a held hand-off later, with this version installed again: `hermes kanban unblock <card>`.
