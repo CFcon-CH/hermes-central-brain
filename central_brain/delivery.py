@@ -63,7 +63,7 @@ def _homes():
     from hermes_cli.profiles import get_profile_dir
 
     root = get_profile_dir('default')
-    return root, *sorted((root / 'profiles').glob('*'))
+    return root, *old_handoffs.entries(root / 'profiles')
 
 
 def packages():

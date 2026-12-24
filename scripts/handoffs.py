@@ -56,8 +56,8 @@ def loose(board):
 
 
 def outboxes(home):
-    folders = home, *sorted((home / 'profiles').glob('*'))
-    return [path for path in (folder / 'central-brain-outbox.sqlite3' for folder in folders) if old_handoffs.there(path)]
+    found = (folder / 'central-brain-outbox.sqlite3' for folder in (home, *old_handoffs.entries(home / 'profiles')))
+    return [path for path in found if old_handoffs.there(path)]
 
 
 def require_stopped(home):

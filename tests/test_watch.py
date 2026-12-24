@@ -18,7 +18,7 @@ from test_host_integration import module
 
 FAILED_READ = ('search', 'before', WireError(500))
 UNAVAILABLE = ObservationError('publication_journal_unavailable')
-STAT = Path.stat
+STAT, ITERDIR = Path.stat, Path.iterdir
 NOTHING = {'state': 'unproven', 'waiting': 0, 'last_success': None, 'last_failure': None, 'overdue': [], 'declined': [], 'old': None}
 CARD_STATES = ('todo', 'ready', 'running', 'scheduled', 'blocked', 'triage', 'done', 'archived')
 
@@ -297,6 +297,14 @@ class WaitingTest(WatchCase):
             with self.assertRaises(PermissionError):
                 self.check()
             self.assertEqual(self.status()['state'], 'unknown')
+        for folder in ('profiles', 'kanban/boards', 'kanban/boards/_archived'):
+            with self.subTest(folder=folder):
+                (self.root / folder).mkdir(parents=True, exist_ok=True)
+                with patch.object(Path, 'iterdir', autospec=True, side_effect=lambda path: (_ for _ in ()).throw(PermissionError(path))
+                                  if path == (self.root / folder).resolve() or path == self.root / folder else ITERDIR(path)):
+                    with self.assertRaises(PermissionError):
+                        self.check()
+                    self.assertEqual(self.status()['state'], 'unknown')
 
     def test_collection_switched_off_is_the_result_of_what_has_no_card(self):
         sent = self.card(FINDINGS[2], key='b')

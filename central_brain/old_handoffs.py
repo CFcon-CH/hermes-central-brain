@@ -37,6 +37,11 @@ def there(path):
     return True
 
 
+def entries(folder):
+    """What is in a folder, nothing if there is none. An error if nobody may list it, where a glob would find nothing."""
+    return sorted(folder.iterdir()) if there(folder) else []
+
+
 def _in_use(folder):
     """What Hermes notes about a board. The note of an archived one stays behind, and the main board has its file elsewhere."""
     try:
@@ -54,10 +59,8 @@ def boards(home):
     A board that Hermes knows is named even if its file is gone, so looking at it fails instead of finding nothing.
     """
     root = home / 'kanban' / 'boards'
-    folders = sorted(root.iterdir()) if there(root) else []
-    archive = root / '_archived'
-    return ([home / 'kanban.db', *(folder / 'kanban.db' for folder in folders if there(folder / 'kanban.db') or _in_use(folder))],
-            [folder / 'kanban.db' for folder in (sorted(archive.iterdir()) if there(archive) else []) if there(folder / 'kanban.db')])
+    return ([home / 'kanban.db', *(folder / 'kanban.db' for folder in entries(root) if there(folder / 'kanban.db') or _in_use(folder))],
+            [folder / 'kanban.db' for folder in entries(root / '_archived') if there(folder / 'kanban.db')])
 
 
 def cards(board):
