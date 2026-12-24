@@ -125,7 +125,7 @@ Only a verified write of this machine counts as a save; finding a page that was 
 - **Removing a profile** also removes its outbox, and with it the text of what still waits there. Send it first.
 - **Closing a card in the second in which its page is created** pauses all publications of the `brain` profile until Check and Apply (`brain_publication_paused`). The module cannot tell this from Auto-Write being switched off. The finding is listed as overdue, the page is completed afterwards, and no second one appears.
 - **A session that dies right after its reply**, before the outbox has the finding, hands nothing over and reports nothing.
-- **A hand-off of an older version that was never listed** can be noticed only as long as something still knows it: a card on any board, or a key in an outbox. If somebody deletes its card or its whole board for good, and its outbox forgot the key before this version started, nothing is left to tell.
+- **A hand-off of an older version that was never listed** can be noticed only as long as something still knows it: a card on any board, or a key in an outbox. If somebody deletes its card or its whole board for good, and its outbox forgot the key before this version started, nothing is left to tell. The same goes for a board outside the Hermes folder (`HERMES_KANBAN_DB` set by hand): it is searched only for the cards of packages that were handed over there.
 
 ### Repeated writes
 

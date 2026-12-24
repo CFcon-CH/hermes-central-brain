@@ -59,7 +59,7 @@ def _look():
     packages, cards, keys, unread = delivery.packages(), {}, delivery.forgotten(), []
     used, archived = old_handoffs.boards(kanban_home().resolve())
     own = [Path(package.board) for package in packages.values() if package.board and package.waiting]
-    for board in dict.fromkeys([*used, auto_observe.board_path(), *own, *archived]):
+    for board in dict.fromkeys([*used, *own, *archived]):
         try:
             found = old_handoffs.cards(board)
         except (OSError, sqlite3.Error):
