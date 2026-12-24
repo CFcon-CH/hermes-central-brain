@@ -119,7 +119,7 @@ class RandomOrderCase(BrainCase):
 
         self.participants, self.hasty, self.lagging = [], [], False
         self.expected, self.declined, self.attempts, self.sessions = {}, set(), {}, 0
-        self.old, self.old_pages, self.late, self.away, self.switched_off = None, 0, 0, False, False
+        self.old, self.old_pages, self.late, self.away, self.switched_off = None, 0, [], False, False
         for owner, name, wrapper in ((Board, 'write_txn', write_txn), (Cloud, 'request', request),
                                      (Board, 'connect', lambda board, *args, **kwargs: fast(CONNECT(board, *args, **kwargs))),
                                      (Journal, 'transaction', lambda journal, deadline=None: step(TRANSACTION(journal, deadline)))):
@@ -216,7 +216,9 @@ class RandomOrderCase(BrainCase):
     def old_is_said(self, line):
         """What there is to say about the cards an older version left, and about a board nobody can read."""
         old, _, board = (line or '').partition('; ') if 'Board' not in (line or '')[:5] else ('', '', line)
-        self.assertEqual(old, ', '.join(['1 ohne Ergebnis'] * (self.old == 'recorded') + [f'{self.late} Karte(n) fehlen in der Liste'] * bool(self.late)),
+        # Nobody can count the cards on a board that is gone. Then the board itself has to be named, see below.
+        late = sum(not self.away or known or board_of_it != self.side for board_of_it, known in self.late)
+        self.assertEqual(old, ', '.join(['1 ohne Ergebnis'] * (self.old == 'recorded') + [f'{late} Karte(n) fehlen in der Liste'] * bool(late)),
                          'A hand-off of an older version went out of sight')
         if board or self.away:  # An archived board is named as long as a package waits for its card there.
             self.assertEqual((board, self.away or not self.side.exists()), ('Board fehlt oder ist nicht lesbar: second', True), 'A board nobody can read')
@@ -326,13 +328,14 @@ class RandomOrderCase(BrainCase):
         with closing(self.board.connect(board)) as db:
             card = self.board.create_task(db, title=auto.TITLE, body='unreadable', assignee='brain', workspace_kind='scratch', idempotency_key=key)
         self.put(card, status=rng.choice(CARD_STATES))
-        if rng.random() < 0.3:
+        known = rng.random() < 0.3
+        if known:
             with self.outbox.transaction() as db:
                 self.outbox._prepare(db)
                 db.execute('INSERT INTO packages VALUES (?, ?, ?, NULL, ?)', (key, 'session', self.now, 'scope'))
             if rng.random() < 0.5:
                 self.on(board, self.board.delete, card)
-        self.late += 1
+        self.late.append((board, known))
 
     def move_board(self, rng):
         """The file of the second board is gone for a while, or Hermes archives it for good. Nobody works on it just then."""
@@ -436,7 +439,7 @@ class RandomOrderCase(BrainCase):
             self.somebody_else(rng)
         elif event == 'caught up' and self.old:
             self.catch_up()
-        elif event == 'late' and self.late < 2:
+        elif event == 'late' and len(self.late) < 2:
             self.come_late(rng)
         elif event == 'board':
             self.move_board(rng)
@@ -520,8 +523,9 @@ class RandomOrderCase(BrainCase):
         if self.away:
             self.move_board(None)
         if self.late:
+            self.alone('session', self.session)  # The recording asks for it if one died between a card and its note.
             self.record_old()
-            self.late, self.old = 0, self.old or 'caught up'
+            self.late, self.old = [], self.old or 'caught up'
             self.catch_up()
         self.generation = 'applied again'  # A write that lost its card holds all others until Check and Apply.
         for day in range(4):
