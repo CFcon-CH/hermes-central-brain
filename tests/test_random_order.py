@@ -218,18 +218,20 @@ class RandomOrderCase(BrainCase):
         texts = self.expected.get(self.key_of(card), ())
         return texts[index] if index < len(texts) else None
 
+    def refused(self, key, text):
+        """A model asked for it, and it was stored. A model that dies in between leaves the finding open."""
+        outcome = delivery.ledger().outcome(key, delivery.finding_digest(auto.destination_key(self.cloud.target), text))
+        return (key, text) in self.declined and outcome is not None and outcome['result'] == 'declined'
+
     def worker(self, card, order):
         """A model that may repeat a call, change its mind, decline or forget a finding, and close whenever it likes."""
         def decide(index, action):
             args = {'index': index, 'decline': 'not_durable'} if action == 'decline' else {'index': index, 'node': NODE}
             if action not in ('decline', 'observation'):
                 args['topic'] = action
-            finding = self.key_of(card), self.text_at(card, index)
-            new = action == 'decline' and finding not in self.declined
-            if new:  # From here on it may be settled, whether or not the model lives to hear of it.
-                self.declined.add(finding)
-            if json.loads(brain.handle(args))['result'] != 'declined' and new:
-                self.declined.remove(finding)
+            if action == 'decline':
+                self.declined.add((self.key_of(card), self.text_at(card, index)))
+            brain.handle(args)
 
         def body():
             for index, action in order:
@@ -251,7 +253,7 @@ class RandomOrderCase(BrainCase):
             texts = self.expected.get(key)
             self.assertIsNotNone(texts, 'A worker finished a card of an older version')
             for text in texts:
-                self.assertTrue((key, text) not in self.declined and self.pages(text), 'A worker finished a card with an open finding')
+                self.assertTrue(self.pages(text) and not self.refused(key, text), 'A worker finished a card with an open finding')
 
     # --- The other hands ---
 
@@ -321,7 +323,7 @@ class RandomOrderCase(BrainCase):
         for text in TEXTS:
             self.assertLessEqual(len(self.pages(text)), 1, 'Two pages for one finding')
         unsaved = {(key, text) for key, texts in self.expected.items() for text in texts
-                   if (key, text) not in self.declined and not self.pages(text)}
+                   if not self.pages(text) and not self.refused(key, text)}
         self.assertGreaterEqual(self.waiting(), len(unsaved), 'A finding without a page is not counted as waiting')
         self.every_finding_is_accounted_for()
 
@@ -459,7 +461,7 @@ class RandomOrderCase(BrainCase):
         self.nobody_is_alarmed()
         for key, texts in self.expected.items():
             for text in texts:
-                if (key, text) not in self.declined:
+                if not self.refused(key, text):
                     page, = self.pages(text)
                     self.assertIn('cb-managed', self.cloud.labels[page['id']])
 
