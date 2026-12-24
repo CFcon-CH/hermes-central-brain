@@ -25,7 +25,9 @@ const historyUnavailable = 'Gateway activity is unavailable';
 const missingPluginLabel = 'Plugin not available for this agent';
 const historyEmpty = 'No activity recorded';
 const historyNotStarted = 'No agent turn since the gateway started';
-const savingFails = 'Observations are not being saved right now. They are kept and sent again automatically.';
+const savingFails = 'Some observations are not saved yet. Retries follow the dates on the board. '
+  + 'To send everything that waits again now, run: hermes central-brain resend';
+const checkOverdue = 'Nothing has looked for stuck observations for too long, so some may be unreported.';
 const savingLabels = { failing: 'Connected, but saving fails', unproven: 'Connected, saving not proven yet',
   unknown: 'Connected, saving status unavailable' };
 const reasons = new Map(Object.entries({
@@ -648,8 +650,10 @@ function savingRows(delivery, link = (_url, text) => text) {
   if (!delivery) return [];  // An older agent does not report it.
   if (delivery.state === 'unknown') return [['Saving status', 'Unavailable']];
   const success = delivery.last_success;
+  const check = delivery.last_check;
   return [['Last saved', success ? link(success.url, localActivityTime(success.time)) : 'Nothing recorded yet'],
-    ['Last save error', saveError(delivery.last_failure)], ['Waiting to be saved', delivery.waiting]];
+    ['Last save error', saveError(delivery.last_failure)], ['Waiting to be saved', delivery.waiting],
+    ['Last check for stuck ones', check ? localActivityTime(check.time) + (check.late ? ' · overdue' : '') : 'None yet']];
 }
 
 function localActivityTime(timestamp) {
@@ -831,6 +835,7 @@ export function Settings({ ctx, scope = '' }) {
       data?.auto_write_block_reason && alert(`Automatic writing is blocked (${data.auto_write_block_reason}).`),
       data?.writing_paused && alert(writingPaused),
       delivery?.state === 'failing' && alert(savingFails),
+      delivery?.last_check?.late && alert(checkOverdue),
       data?.configured && details([...savingRows(delivery, (url, text) => externalLink(ctx, url, text)), ...overviewRows(data, ctx)]),
       jsxs('footer', { className: footer, children: [
         data?.configured && button('Change setup', () => setEditing(true), false, 'default'),
