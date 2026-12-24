@@ -318,12 +318,26 @@ class IncidentTest(WatchCase):
             self.disrupt(self.card(), times=2)
             self.assertEqual((self.recipients(), self.incidents()[0]['status']), ([], 'blocked'))
 
-    def test_chat_released_during_a_disruption_gets_its_message(self):
-        self.memory = {}
-        self.disrupt(self.card(), times=2)
-        self.memory = {watch.OWNER_CHAT: OWNER | {'thread_id': '7'}}
-        self.review(3)
-        self.assertEqual((len(self.messages()), self.recipients()), (1, [('telegram', '4711')]))
+    def test_chat_released_during_a_disruption_gets_its_message_whatever_somebody_did_with_the_card(self):
+        def blocked_again(incident):
+            with closing(self.board.connect()) as db:
+                self.assertTrue(self.board.block_task(db, incident, reason='Seen, waiting for the owner.', kind='needs_input'))
+
+        for name, change in (('untouched', lambda incident: None), ('blocked with another reason', blocked_again),
+                             ('scheduled', lambda incident: self.set(incident, status='scheduled')),
+                             ('triage', lambda incident: self.set(incident, status='triage')),
+                             ('closed', self.close_outside)):
+            with self.subTest(name=name):
+                self.setUp()
+                self.memory = {}
+                self.disrupt(self.card(), times=2)
+                change(self.incidents()[0]['id'])
+                self.review()
+                self.memory = {watch.OWNER_CHAT: OWNER | {'thread_id': '7'}}
+                self.review(3)
+                message, = self.messages()
+                self.assertIn('Confluence antwortet nicht', message['reason'])
+                self.assertEqual((self.recipients(), self.incidents()[0]['status']), ([('telegram', '4711')], 'blocked'))
 
     def test_quiet_board_is_never_locked_or_created(self):
         with patch.object(self.board, 'connect', side_effect=AssertionError('opened')) as connect:

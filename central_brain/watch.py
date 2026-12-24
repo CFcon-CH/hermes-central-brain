@@ -145,6 +145,11 @@ def _owner_chat():
     return chat if all(isinstance(value, str) and value and value.isprintable() for value in chat.values()) else None
 
 
+def _told(db, card, incident):
+    return any(f'Störung {incident}: ' in ((json.loads(payload) or {}).get('reason') or '') for payload, in db.execute(
+        "SELECT payload FROM task_events WHERE task_id=? AND kind='blocked' AND payload IS NOT NULL", (card,)))
+
+
 def _report(db, kanban_db, incident, affected, *, reported=False):
     """The card first, then the message. True once it was sent. Without a released chat the blocked card is the only sign."""
     from hermes_cli import kanban_db_notify as notify
@@ -158,8 +163,11 @@ def _report(db, kanban_db, incident, affected, *, reported=False):
     if chat is None:
         return False
     notify.add_notify_sub(db, task_id=card, notifier_profile=auto_observe.KANBAN_PROFILE, **chat)
+    text = message(incident, cards)
     # The board types a blocked card once. Repeated after a crash, this changes nothing and sends nothing.
-    kanban_db.block_task(db, card, reason=message(incident, cards), kind='needs_input')
+    if not kanban_db.block_task(db, card, reason=text, kind='needs_input') and not _told(db, card, incident):
+        with kanban_db.write_txn(db):  # Somebody else had blocked or moved the card before the message was possible.
+            _reopen(db, card, 'blocked', 'blocked', {'reason': text, 'kind': 'needs_input'})
     return True
 
 

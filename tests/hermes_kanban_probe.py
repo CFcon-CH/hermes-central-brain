@@ -206,6 +206,14 @@ def verify_incident(home, board):
         # The card of the first check waits as well, so the message counts three.
         incident = book.waiting()[0]['incident']
         assert events[0].payload['reason'] == watch.message(incident, dict.fromkeys('123', 'incomplete_search')), events
+        # A person has blocked the card with a reason of their own before the message was possible: it is still sent, once.
+        with closing(connect(board)) as db, kanban_db.write_txn(db):
+            db.execute('DELETE FROM task_events WHERE task_id=?', (incidents[0],))
+        book._write('UPDATE incidents SET reported=NULL', ())
+        with patch.object(time, 'time', lambda: now() + watch.LONGEST_WAIT + 60):
+            for _ in range(2):
+                watch.review()
+        assert [event.payload['reason'] for event in claimed()[1]] == [watch.message(incident, dict.fromkeys('123', 'incomplete_search'))]
         for row in book.waiting():
             book.confirm(row['card'], row['digest'], None, '1', seen=False)
         watch.review()
