@@ -10,23 +10,15 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from board_fixture import FINDINGS, BrainCase
-from central_brain import auto_observe as auto, delivery, watch
+from board_fixture import FINDINGS, BrainCase, handoffs
+from central_brain import auto_observe as auto, delivery, old_handoffs, watch
 from central_brain.observation_writer import ObservationError
 from central_brain.service_account import WireError
 from test_host_integration import module
 
 FAILED_READ = ('search', 'before', WireError(500))
 UNAVAILABLE = ObservationError('publication_journal_unavailable')
-NOTHING = {'state': 'unproven', 'waiting': 0, 'last_success': None, 'last_failure': None, 'overdue': [], 'declined': []}
-# What earlier versions of the ledger can have left in the same file: their tables, and whether they noted a topic.
-OLD_LEDGERS = {
-    'none': (),
-    'by state': ('CREATE TABLE deliveries (card TEXT, digest TEXT, state TEXT, attempts INTEGER, run TEXT, asked TEXT, failure TEXT, failed_at REAL)',
-                 'CREATE TABLE publications (digest TEXT PRIMARY KEY, topic TEXT, page_id TEXT, saved_at REAL)'),
-    'by result': ('CREATE TABLE findings (card TEXT, digest TEXT, since REAL, board TEXT, attempts INTEGER, attempt TEXT, expires REAL, '
-                  'run TEXT, failure TEXT, failed_at REAL, incident TEXT)', 'CREATE TABLE results (card TEXT, digest TEXT)',
-                  'CREATE TABLE choices (digest TEXT PRIMARY KEY NOT NULL, topic TEXT)')}
+NOTHING = {'state': 'unproven', 'waiting': 0, 'last_success': None, 'last_failure': None, 'overdue': [], 'declined': [], 'old': None}
 CARD_STATES = ('todo', 'ready', 'running', 'scheduled', 'blocked', 'triage', 'done', 'archived')
 
 
@@ -68,19 +60,6 @@ class WatchCase(BrainCase):
 
     def hand_off_cards(self):
         return self.board.all('SELECT id, status, body FROM tasks WHERE idempotency_key LIKE ? ORDER BY rowid', auto.KEY_PREFIX + '%')
-
-    def seed_old_ledger(self, name, card, state, topic):
-        """One begun write of an earlier version. The board card is all it left of the text."""
-        digest, = delivery.package_digests(self.board.task(card))
-        with delivery.ledger().transaction() as db:
-            for statement in OLD_LEDGERS[name]:
-                db.execute(statement)
-            if name == 'by state':
-                db.execute('INSERT INTO deliveries VALUES (?, ?, ?, 1, NULL, NULL, NULL, NULL)', (card, digest, state))
-                db.execute('INSERT INTO publications VALUES (?, ?, NULL, NULL)', (digest, topic))
-            elif name == 'by result':
-                db.execute('INSERT INTO findings (card, digest, attempts) VALUES (?, ?, 1)', (card, digest))
-                db.execute('INSERT INTO choices VALUES (?, ?)', (digest, topic))
 
 
 class CheckTest(WatchCase):
@@ -220,18 +199,18 @@ class WaitingTest(WatchCase):
     def test_text_leaves_the_outbox_once_every_finding_has_a_result(self):
         card = self.card(*FINDINGS[:2])
         self.worker(card, self.publish)
-        delivery.forget_saved(self.outbox)
+        delivery.forget_saved()
         self.assertEqual(len(self.outbox.unsaved()), 1, 'One of two is saved')
         self.reclaim(card)
         self.run_card(card, 2)
-        delivery.forget_saved(self.outbox)
+        delivery.forget_saved()
         self.assertEqual(self.outbox.unsaved(), [])
         self.assertNotIn(FINDINGS[0], str(self.outbox.unsaved()))
         self.assertFalse(self.outbox.enqueue('scope', 'a', [('measured', text) for text in FINDINGS[:2]],
                                              auto.destination_key(self.cloud.target)), 'Its key still prevents a second hand-over')
         self.card(FINDINGS[2], key='c')
         with patch.object(delivery.Ledger, 'waiting', side_effect=UNAVAILABLE), self.assertLogs(auto.__name__, 'WARNING'):
-            delivery.forget_saved(self.outbox)
+            delivery.forget_saved()
         self.assertEqual(len(self.outbox.unsaved()), 1)
 
     def test_every_profile_that_hands_over_is_asked(self):
@@ -265,46 +244,6 @@ class WaitingTest(WatchCase):
         self.succeed(moved)
         self.assertEqual(self.status()['waiting'], 0)
 
-    def test_every_state_an_older_version_can_have_left_counts_and_can_be_sent(self):
-        """From the review: a begun write in an older ledger, with its topic, on a card that was closed. It had become invisible."""
-        for ledger in OLD_LEDGERS:
-            for state in ('asked', 'sending', 'failed') if ledger == 'by state' else (None,):
-                for topic in (None, 'verification') if ledger != 'none' else (None,):
-                    for card_state in CARD_STATES:
-                        with self.subTest(ledger=ledger, state=state, topic=topic, card=card_state):
-                            self.setUp()
-                            card = self.old_card()
-                            self.set(card, status=card_state)
-                            self.seed_old_ledger(ledger, card, state, topic)
-                            self.assertEqual(self.status()['waiting'], 1)
-                            self.now += watch.LONGEST_WAIT + 1
-                            self.assertIn(card, self.check())
-                            self.assertEqual(watch.resend(), ([card], []))
-                            self.set(card, status='ready')  # The board starts what is still queued, and reclaims what died.
-                            if ledger != 'none':
-                                refused, = self.worker(card, self.decline)
-                                self.assertEqual(refused['reason'], 'decline_after_publish')
-                                self.reclaim(card)
-                            self.succeed(card)
-                            page, = self.cloud.created()
-                            self.assertEqual(page['title'].startswith('Central Brain wiki: '), topic is not None, 'The first choice stays')
-                            self.assertEqual((self.status()['waiting'], self.check()), (0, ''))
-
-    def test_page_an_older_version_never_heard_back_about_is_found_although_the_search_does_not_know_it(self):
-        for topic in (None, 'verification'):
-            with self.subTest(topic=topic):
-                self.setUp()
-                card = self.old_card()
-                self.kill(card, lambda: self.publish(**({'topic': topic} if topic else {})), 'create', 'after')
-                delivery.ledger().path.unlink()
-                self.cloud.unindexed.update(page['id'] for page in self.cloud.created())
-                self.seed_old_ledger('by state', card, 'sending', topic)
-                self.close_outside(card)
-                self.now += 1000
-                watch.resend()
-                self.succeed(card)
-                self.assertEqual((len(self.cloud.created()), self.status()['waiting']), (1, 0))
-
     def test_changed_card_waits_and_is_sent_with_the_original_text(self):
         card = self.card()
         body = self.board.task(card).body
@@ -314,13 +253,17 @@ class WaitingTest(WatchCase):
         self.assertEqual(self.board.task(card).body, body)
         self.succeed(card)
 
-    def test_changed_card_of_an_older_version_waits_until_a_person_closes_it(self):
-        card = self.old_card()
-        self.set(card, body='Changed by somebody')
-        self.now += watch.LONGEST_WAIT + 1
-        self.assertEqual(self.overdue(), [(card, 'not_processed')])
-        self.close_outside(card)  # Its text is nowhere any more, so there is nothing left to send.
-        self.assertEqual(self.status()['waiting'], 0)
+    def test_text_this_version_does_not_take_waits_as_a_whole_and_stops_nothing_else(self):
+        """A filter that became stricter since the finding was accepted."""
+        with patch.object(auto, 'safe_candidate', return_value=True):
+            refused = self.card('Too short', key='b')
+        saved = self.card()
+        self.assertEqual(self.status()['waiting'], 2)
+        self.succeed(saved)
+        result, asked, parked = self.worker(refused, self.publish, self.close, self.close)
+        self.assertEqual((result['result'], self.board.task(refused).status, self.status()['waiting']), ('failed', 'scheduled', 1))
+        self.assertIn('index 0', asked)
+        self.assertIn('1 von 1', parked)
 
     def test_note_on_a_card_is_no_new_finding_once_the_package_is_settled(self):
         """Found by the random order: a refused package was forgotten, and a changed card brought it back for good."""
@@ -328,8 +271,9 @@ class WaitingTest(WatchCase):
             for result in ('decline', 'publish'):
                 with self.subTest(settled=settled, result=result):
                     self.setUp()
-                    card = self.old_card(*FINDINGS[:2])
+                    card = self.card(*FINDINGS[:2])
                     self.worker(card, *[lambda index=index: getattr(self, result)(index) for index in range(settled)])
+                    delivery.forget_saved()
                     self.set(card, status='blocked', body='A person has noted something here.')
                     self.assertEqual(self.status()['waiting'], waiting)
 
@@ -387,8 +331,6 @@ class ResendTest(WatchCase):
         dated = self.card('A finding that waits for its date.', key='b')
         self.cloud.faults.append(FAILED_READ)
         self.run_card(dated)
-        old = self.old_card('A finding of an older version.', key='5')
-        self.close_outside(old)
         others = {status: self.card(f'A finding on a card that is {status}.', key=key)
                   for key, status in zip('cdef', ('blocked', 'triage', 'done', 'archived'))}
         for status, card in others.items():
@@ -403,7 +345,7 @@ class ResendTest(WatchCase):
 
         with patch.object(self, 'profile', 'default'):
             sent, left = watch.resend()
-        known = {parked, dated, running, old, *others.values()}
+        known = {parked, dated, running, *others.values()}
         self.assertEqual((known - set(sent), left), (set(), []))
         self.assertEqual(len(set(sent) - known), 2, 'New cards for the deleted one and for the one that never had any')
         self.assertEqual([self.board.task(card).status for card in (running, saved, declined)], ['running', 'done', 'blocked'])
@@ -429,10 +371,10 @@ class ResendTest(WatchCase):
         """From the review: a check that was overtaken opened a settled incident again, for good."""
         card = self.card()
         self.set(card, status='blocked')
-        old = watch._waiting()
+        old = watch._look()
         watch.resend()
         self.succeed(card)
-        with patch.object(watch, '_waiting', return_value=old):
+        with patch.object(watch, '_look', return_value=old):
             self.assertEqual(watch.resend(), ([card], []))
         self.assertEqual((self.status()['waiting'], self.check()), (0, ''))
         self.assertEqual((self.run_card(card)[-1], len(self.cloud.created())), ('closed', 1))
@@ -485,6 +427,169 @@ class ResendTest(WatchCase):
                 self.assertIn('Left alone, because Auto-Observe is off or they belong to another profile: Paket 1', run('resend'))
             with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
                 parser.parse_args([])
+
+
+class OldHandoffTest(WatchCase):
+    """What an older version left behind is not sent and not closed here. It has a list, and that list may not lose anything."""
+    LINE = 'Altbestand: {} ohne Ergebnis'
+
+    @property
+    def path(self):
+        return self.home / old_handoffs.NAME
+
+    def old(self):
+        """What the status and the reminder say, which must be the same."""
+        shown = self.status()['old']
+        self.assertEqual([line for line in self.check().splitlines() if line.startswith('Altbestand')], ['Altbestand: ' + shown] if shown else [])
+        return shown
+
+    def enter(self, *results):
+        """The catch-up is the only one that does this."""
+        cards = old_handoffs.load(self.path)
+        found = iter(results)
+        for card in cards:
+            card['results'] = [next(found, result) for result in card['results']]
+        old_handoffs.save(self.path, cards)
+
+    def test_worker_neither_sends_nor_declines_nor_finishes_it_and_can_only_block(self):
+        for name, spoil in (('as it was', None), ('one finding taken off', lambda rows: rows.pop()), ('unreadable', 'nothing')):
+            for listed in (True, False):
+                with self.subTest(card=name, listed=listed):
+                    self.setUp()
+                    card = self.old_card(*FINDINGS[:2])
+                    if spoil:
+                        self.set(card, body=self.edited(card, spoil) if callable(spoil) else spoil)
+                    if listed:
+                        self.record_old()
+                    *replies, complete, review, blocked = self.worker(
+                        card, self.publish, self.decline, self.close, lambda: self.close('kanban_request_review'), lambda: self.close('kanban_block'))
+                    self.assertEqual([(reply['result'], reply['reason']) for reply in replies], [('failed', 'old_handoff')] * 2)
+                    for text in (replies[0]['message'], complete, review):
+                        self.assertIn('Alte Übergabe, läuft über das Nachholen', text)
+                    self.assertEqual((blocked, self.board.task(card).status, self.cloud.kinds), ('closed', 'blocked', {}))
+                    self.profile = 'default'
+                    self.assertIn('Alte Übergabe', self.close(task_id=card))
+
+    def test_nothing_that_happens_to_the_card_changes_the_line(self):
+        """From the review: an unreadable card left the status, the reminder and the command by being closed."""
+        for text, count in (('as it was', 2), ('unreadable', 1)):
+            for state in CARD_STATES:
+                with self.subTest(text=text, state=state):
+                    self.setUp()
+                    card = self.old_card(*FINDINGS[:2])
+                    self.set(card, status=state, **({'body': 'Changed by somebody'} if text == 'unreadable' else {}))
+                    shown = self.record_old()
+                    self.assertIn(f'1 hand-off(s) of an older version, {count} finding(s) without a result, {2 - count} card(s) unreadable', shown)
+                    before = self.board.task(card)
+                    for change in ({}, {'status': 'done'}, {'status': 'archived'}, {'body': 'Something else'}, {'status': 'blocked'}):
+                        self.set(card, **change or {'status': state})
+                        self.now += watch.LONGEST_WAIT + 1
+                        self.assertEqual((self.old(), self.check()), (f'{count} ohne Ergebnis', self.LINE.format(count)))
+                        self.assertEqual((self.status()['waiting'], self.status()['overdue'], watch.resend()), (0, [], ([], [])))
+                    self.assertEqual(self.board.task(card).status, 'blocked', 'The command leaves it alone')
+                    self.board.delete(card)
+                    self.assertEqual(self.old(), f'{count} ohne Ergebnis')
+                    recorded, = old_handoffs.load(self.path)
+                    self.assertEqual((recorded['card'], recorded['status'], recorded['text']), (card, state, before.body))
+
+    def test_only_complete_results_end_the_line_and_no_tool_closes_the_card(self):
+        card = self.old_card(*FINDINGS)
+        self.record_old()
+        written = {'result': 'written', 'page_id': '12'}
+        for incomplete in ({'result': 'written'}, {'result': 'written', 'page_id': None}, {'result': 'already_published', 'page_id': ''},
+                           {'result': 'sent'}, 'written', {}, None, 1):
+            with self.subTest(result=incomplete):
+                self.enter(written, {'result': 'already_published', 'page_id': '13'}, incomplete)
+                self.assertEqual(self.old(), '1 ohne Ergebnis')
+        for complete in (written, {'result': 'unreadable', 'note': 'Shown to the owner'}, {'result': 'left_out'}):
+            with self.subTest(result=complete):
+                self.enter(written, written, complete)
+                self.assertEqual((self.old(), self.check()), (None, ''))
+                self.assertIn('Nachholen', self.close(task_id=card))
+
+    def test_list_that_is_missing_or_damaged_or_incomplete_is_never_silence(self):
+        self.old_card(*FINDINGS[:2])
+        self.record_old()
+        whole = self.path.read_text(encoding='utf-8')
+        self.old_card(FINDINGS[2], key='b')
+        self.assertEqual(self.old(), '2 ohne Ergebnis, 1 Karte(n) fehlen in der Liste')
+        self.enter(*[{'result': 'left_out'}] * 2)
+        self.assertEqual(self.old(), '1 Karte(n) fehlen in der Liste')
+        without_a_card = json.loads(whole) | {'cards': []}
+        shortened = json.loads(whole)
+        shortened['cards'][0]['results'].pop()
+        for damaged in ('', '[]', '{}', 'null', whole[:-20], whole.replace(FINDINGS[0], FINDINGS[2]), json.dumps(without_a_card), json.dumps(shortened)):
+            with self.subTest(damaged=damaged[:20]):
+                self.path.write_text(damaged, encoding='utf-8')
+                self.assertEqual(self.old(), 'Liste beschädigt oder nicht lesbar')
+                with self.assertRaisesRegex(handoffs.NotSafe, 'damaged'):
+                    self.record_old()
+        self.path.unlink()
+        self.assertEqual(self.old(), 'Liste fehlt')
+        self.record_old()
+        self.assertEqual(self.old(), '3 ohne Ergebnis')
+        self.assertEqual(self.path.stat().st_mode & 0o077 if sys.platform != 'win32' else 0, 0, 'It holds finding texts')
+
+    def test_recording_again_adds_what_is_new_and_keeps_every_result(self):
+        """As after going back to an older version and installing this one once more."""
+        self.old_card()
+        self.record_old()
+        self.enter({'result': 'written', 'page_id': '12'})
+        saved, forgotten, open_, taken = (self.card(text, key=key) for text, key in zip((*FINDINGS[1:], 'A finding that waits here.', FINDINGS[0]), 'bcde'))
+        self.succeed(saved, forgotten)
+        delivery.forget_saved()
+        self.assertEqual(self.old(), None, 'Own packages are never old ones')
+        self.record_old()
+        self.assertEqual((self.old(), self.status()['waiting']), (None, 2))
+        with self.outbox.transaction() as db:  # What an older version does to a package it finds in the outbox.
+            db.execute('UPDATE packages SET payload=NULL WHERE key=?', (self.board.task(taken).idempotency_key,))
+        self.assertEqual((self.old(), self.status()['waiting']), ('1 Karte(n) fehlen in der Liste', 1))
+        self.old_card('A finding of the older version.', key='f')
+        self.record_old()
+        self.assertEqual((self.old(), self.status()['waiting']), ('2 ohne Ergebnis', 1))
+        self.assertEqual([card['results'] for card in old_handoffs.load(self.path)], [[{'result': 'written', 'page_id': '12'}], [None], [None]])
+        self.succeed(open_)
+        self.record_old()
+        self.assertEqual((self.old(), self.status()['waiting']), ('2 ohne Ergebnis', 0))
+
+    def test_deleted_card_of_an_older_version_is_listed_as_long_as_its_outbox_knows_it(self):
+        self.board.delete(self.old_card())
+        self.assertIn('1 card(s) unreadable', self.record_old())
+        self.assertEqual(self.old(), '1 ohne Ergebnis')
+        self.record_old()
+        self.assertEqual(self.old(), '1 ohne Ergebnis', 'Not listed twice')
+
+    def test_card_whose_hand_over_was_not_noted_belongs_to_nobody_yet(self):
+        card = self.card()
+        with self.outbox.transaction() as db:
+            db.execute('DROP TABLE handed_over')  # The older version died between the card and its note.
+        with self.assertRaisesRegex(handoffs.NotSafe, 'not noted'):
+            self.record_old()
+        self.board.delete(card)
+        self.record_old()
+        self.assertEqual((self.old(), self.status()['waiting']), (None, 1), 'Without a card it is an ordinary package')
+
+    def test_card_that_appears_during_the_look_is_not_taken_for_an_old_one(self):
+        look = watch._look
+
+        def overtaken():
+            found = look()
+            self.card()
+            return found[0], look()[1]
+
+        with patch.object(watch, '_look', overtaken):
+            self.assertIsNone(self.status()['old'])
+
+    def test_ledger_of_a_preview_version_changes_nothing(self):
+        with delivery.ledger().transaction() as db:
+            db.execute('CREATE TABLE findings (card TEXT, digest TEXT, since REAL, board TEXT, attempts INTEGER, attempt TEXT, expires REAL, '
+                       'run TEXT, failure TEXT, failed_at REAL, incident TEXT)')
+            db.execute('CREATE TABLE results (card TEXT, digest TEXT)')
+            db.execute('CREATE TABLE choices (digest TEXT PRIMARY KEY NOT NULL, topic TEXT)')
+            db.execute("INSERT INTO findings (card, digest, attempts) VALUES ('t_gone', 'digest', 1)")
+        self.assertEqual((self.status(), self.check(), watch.resend()), (NOTHING, '', ([], [])))
+        self.succeed(self.card())
+        self.assertEqual((self.status()['state'], self.status()['waiting']), ('ok', 0))
 
 
 class StatusTest(WatchCase):
@@ -585,7 +690,7 @@ class StatusTest(WatchCase):
     def test_unreadable_board_or_ledger_is_unknown_never_ok(self):
         self.run_card(self.card())
         self.assertEqual(self.status()['state'], 'ok')
-        for owner, broken in ((watch, '_cards'), (delivery, 'ledger')):
+        for owner, broken in ((watch, '_look'), (delivery, 'ledger')):
             with patch.object(owner, broken, side_effect=OSError('private path')), self.assertLogs(watch.__name__, 'WARNING') as logs:
                 self.assertEqual(self.status(), NOTHING | {'state': 'unknown', 'waiting': None})
             self.assertNotIn('private path', ' '.join(logs.output))

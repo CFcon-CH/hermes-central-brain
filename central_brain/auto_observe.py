@@ -518,6 +518,6 @@ class Collection:
             if self.outbox.flush(scope, still_enabled, board):
                 self.record('auto_observe', 'handed_over', 'kanban_created')
             from .delivery import forget_saved
-            forget_saved(self.outbox)
+            forget_saved()
         except (ObservationError, OSError, sqlite3.Error):
             self.record('auto_observe', 'failed', 'handoff_unavailable')

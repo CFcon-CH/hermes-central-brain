@@ -37,6 +37,7 @@ SCHEMA = {
                     'Every finding needs a result before the card can close: publish it with a node, or decline it '
                     'when its content is not durable or out of scope. A draft in a comment is no result. '
                     'A card with a declined finding ends with kanban_block, so that a person sees it. '
+                    'A result with a message says what to do instead. '
                     'After a failed or not_due result, do not repeat the same call in this run; '
                     'close the card and the module parks it and tries again later.'),
     'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['index'],
@@ -177,13 +178,13 @@ def handle(args, **_kwargs):
         task = auto_observe.current_task()
         if not _owns(task):
             raise ObservationError('brain_claim_required')
-        index, digests, book = args.get('index'), delivery.package_digests(task), delivery.Ledger(home)
-        if type(index) is not int or not 0 <= index < len(digests):
+        package, index, book = delivery.accepted(task), args.get('index'), delivery.Ledger(home)
+        if type(index) is not int or not 0 <= index < len(package.digests):
             raise ObservationError('invalid_brain_selection')
-        key, digest, size = task.idempotency_key, digests[index], len(set(digests))
+        key, digest, size = package.key, package.digests[index], len(set(package.digests))
         if 'decline' in args:
             return _decline(home, book, key, digest, size, args)
-        _, text = auto_observe.package(task)[1][index]
+        _, text = auto_observe.read_body(package.body)[1][index]
         node, topic = _selection(args, text)
         known = book.outcome(key, digest)
         if known and known['result'] == 'declined':
@@ -207,7 +208,8 @@ def handle(args, **_kwargs):
             with suppress(ObservationError):  # The attempt itself is noted already, and so is the next date.
                 book.fail(key, digest, number, reason)
         _record(home, 'failed', reason)
-        return json.dumps({'result': 'failed', 'reason': reason})
+        hint = {'message': delivery.EXPLAIN[reason]} if reason in delivery.EXPLAIN else {}
+        return json.dumps({'result': 'failed', 'reason': reason} | hint, ensure_ascii=False)
     result, reason = ('skipped', 'already_published') if duplicate else ('written', 'published')
     _record(home, result, reason, page_id)
     return json.dumps({'result': result, 'reason': reason, 'page_id': page_id})

@@ -12,7 +12,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from central_brain import auto_observe, watch  # noqa: E402
+from central_brain import auto_observe, old_handoffs, watch  # noqa: E402
 
 SCRIPT = 'central-brain-check.py'
 
@@ -42,6 +42,9 @@ def main():
 
         job = cron('create', '0 0,6,12,18 * * *', '--name', 'central-brain', '--no-agent', '--script', SCRIPT,
                    '--deliver', 'telegram:4711')['id']
+        old_list = home / 'profiles' / 'brain' / old_handoffs.NAME
+        old_list.parent.mkdir(parents=True)
+        old_handoffs.save(old_list, [])
         result, output = run()
         assert (result['last_status'], result['last_delivery_error']) == ('ok', None) and 'silent' in output, (result, output)
 
@@ -50,7 +53,11 @@ def main():
             assert outbox.enqueue('fixture', 'session', [('measured', 'The fixture export finishes in time.')], 'fixture')
         result, output = run()
         assert result['last_error'] is None and result['last_status'] == 'delivery_failed' and result['last_delivery_error'], result
-        assert watch.EXPLAIN[watch.NO_CARD] in output and 'fixture export' not in output, output
+        assert watch.EXPLAIN[watch.NO_CARD] in output and 'fixture export' not in output and 'Altbestand' not in output, output
+
+        old_list.unlink()
+        _, output = run()
+        assert 'Altbestand: Liste fehlt' in output, output
 
         outbox.path.write_bytes(b'This is no database. ' * 100)
         result, output = run()

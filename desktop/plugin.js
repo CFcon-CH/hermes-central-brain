@@ -63,6 +63,9 @@ const reasons = new Map(Object.entries({
   card_gone: 'the card was deleted',
   no_card: 'no card yet, check the setup of the profile',
   not_processed: 'nobody works on the card',
+  card_changed: 'the text of the card was changed after the hand-over',
+  old_handoff: 'a card of an older version, handled by the catch-up',
+  already_settled: 'every finding on the card already has a result',
   declined_not_durable: 'the brain judged it not durable',
   declined_out_of_scope: 'the brain judged it out of scope',
 }));
@@ -661,7 +664,8 @@ function savingRows(delivery, link = (_url, text) => text) {
   const success = delivery.last_success;
   return [['Last saved', success ? link(success.url, localActivityTime(success.time)) : 'Nothing recorded yet'],
     ['Last save error', saveError(delivery.last_failure)], ['Waiting to be saved', delivery.waiting],
-    ...stuckRow('Overdue', delivery.overdue), ...stuckRow('Declined by the brain', delivery.declined)];
+    ...stuckRow('Overdue', delivery.overdue), ...stuckRow('Declined by the brain', delivery.declined),
+    ...(delivery.old ? [['Altbestand', delivery.old]] : [])];
 }
 
 function localActivityTime(timestamp) {

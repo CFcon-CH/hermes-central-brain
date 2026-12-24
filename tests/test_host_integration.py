@@ -154,7 +154,7 @@ class HostTests(unittest.TestCase):
                                              'no_activity_since_setup': True})
         self.assertEqual(result['managed_pages'], {'total': 0})
         self.assertEqual(result['delivery'], {'state': 'unproven', 'waiting': 0, 'last_success': None, 'last_failure': None,
-                                              'overdue': [], 'declined': []})
+                                              'overdue': [], 'declined': [], 'old': 'Liste fehlt'})
         self.assertEqual(result['observations'], {'total': 0, 'newest': None, 'pages': []})
         self.save_config.assert_not_called()
         self.assertEqual(list(self.home.iterdir()), [self.path])
@@ -673,10 +673,12 @@ class HostTests(unittest.TestCase):
                      if state == 'failing']
             refused = [{'card': 't_3', 'reason': 'declined_not_durable', 'time': failure['time']}] if state == 'failing' else []
             with self.subTest(state=state), patch.object(plugin.watch, 'status', return_value={
-                    'state': state, 'waiting': 3, 'last_success': None, 'last_failure': failure, 'overdue': stuck, 'declined': refused}):
+                    'state': state, 'waiting': 3, 'last_success': None, 'last_failure': failure, 'overdue': stuck, 'declined': refused,
+                    'old': '4 ohne Ergebnis' if state == 'failing' else None}):
                 shown = plugin.CentralBrain().get_status_config(stored)
                 self.assertEqual((shown['overdue'], shown['declined']), ('t_1 (card_closed), t_2 (card_closed)', 't_3 (declined_not_durable)')
                                  if state == 'failing' else ('none known', 'none known'))
+                self.assertEqual(shown['old_handoffs'], '4 ohne Ergebnis' if state == 'failing' else 'none open')
                 self.assertEqual((shown['saving'], shown['observations_waiting'], shown['last_saved'], shown['last_save_error']),
                                  (text, 3, 'nothing recorded yet', '2026-12-22T00:00:00Z (incomplete_search)'))
 

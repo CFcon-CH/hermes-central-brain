@@ -1,18 +1,20 @@
 """Delivery proof for brain packages: what became of every finding, and when it may be tried again.
 
-The ledger beside the brain profile's journal holds package keys, opaque digests, fixed reason codes, wiki topics, page IDs
-and times, never finding text. A finding waits until the ledger has an outcome for it. What the board says about its card
-is never an outcome.
+``packages`` is the one answer to what waits: whatever an outbox has accepted, minus the outcomes in the ledger. What a card
+says or in which state it is never counts, neither as a finding nor as an outcome. The ledger beside the brain profile's
+journal holds package keys, opaque digests, fixed reason codes, wiki topics, page IDs and times, never finding text.
 """
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import json
 import logging
 import os
+from pathlib import Path
 import sqlite3
 import time
+from typing import NamedTuple
 
-from . import auto_observe
+from . import auto_observe, old_handoffs
 from .observation_runtime import Journal
 from .observation_writer import ObservationError
 
@@ -23,6 +25,11 @@ RETRY_DELAYS = (5 * 60, 15 * 60, 3600, 4 * 3600, 12 * 3600, 24 * 3600, 24 * 3600
 NOT_ATTEMPTED = 'not_attempted'
 CLOSING_TOOLS = ('kanban_complete', 'kanban_request_review', 'kanban_block', 'kanban_schedule')
 FINISHING_TOOLS = CLOSING_TOOLS[:2]
+EXPLAIN = {  # For the model, where a reason code alone would only make it try again.
+    'old_handoff': 'Alte Übergabe, läuft über das Nachholen. Hier wird sie nicht gesendet und nicht abgeschlossen. '
+                   'Schliesse sie mit kanban_block (kind needs_input) und diesem Grund.',
+    'card_changed': 'Der Text dieser Karte wurde nach der Übergabe geändert, deshalb wird nichts davon gesendet. '
+                    'Schliesse sie ab wie sonst, das Modul hält sie dann an.'}
 _UNTRIED = {'number': 0, 'due': 0, 'sent': 0, 'failure': None, 'failed_at': None, 'result': None, 'page_id': None}
 _asked = set()  # Runs of this process that were asked for their missing findings.
 _logger = logging.getLogger(__name__)
@@ -33,17 +40,49 @@ def finding_digest(destination, text):
     return auto_observe._hash((destination, 'finding', text))
 
 
-def _digests(content):
-    destination, findings = content
+class Package(NamedTuple):
+    key: str
+    since: float
+    body: str  # As accepted. The card is only a copy of it.
+    board: str | None  # Where it was handed over to, None before that.
+    home: Path  # The profile whose outbox has it.
+    digests: list  # One per finding, in the order of the card.
+    waiting: dict  # The state of every finding without an outcome, by digest.
+
+
+def _digests(key, body):
+    try:
+        destination, findings = auto_observe.read_body(body)
+    except ObservationError:
+        return [key]  # This version does not take the text any more, so nothing of it can be sent. It waits as a whole.
     return [finding_digest(destination, text) for _, text in findings]
 
 
-def package_digests(task):
-    return _digests(auto_observe.package(task))
+def packages():
+    """Every package an outbox on this machine still has, by key. Nothing else belongs to this module.
+
+    The outbox has a package from the first moment until all its findings have an outcome, whatever becomes of its card.
+    """
+    from hermes_cli.profiles import get_profile_dir
+
+    root = get_profile_dir('default')
+    rows = [(key, since, body, board, home, _digests(key, body)) for home in (root, *sorted((root / 'profiles').glob('*')))
+            for key, since, body, board, _ in auto_observe.Outbox(home).unsaved()]
+    waiting = ledger().waiting({key: digests for key, *_, digests in rows})
+    return {row[0]: Package(*row, waiting[row[0]]) for row in rows}
 
 
-def body_digests(body):
-    return _digests(auto_observe.read_body(body))
+def accepted(task):
+    """The package a worker may work on: its card must still say what was accepted, or the model judged something else."""
+    if not is_handoff(task):
+        raise ObservationError('brain_card_required')
+    package = packages().get(task.idempotency_key)
+    if package is None:
+        raise ObservationError('already_settled' if task.idempotency_key in ledger().settled() else 'old_handoff')
+    if task.body != package.body:
+        raise ObservationError('card_changed')
+    auto_observe.package(task)
+    return package
 
 
 class Ledger(Journal):
@@ -61,14 +100,12 @@ class Ledger(Journal):
             # No date after an attempt means parked. ``sent``: this package may have written, so it cannot be declined.
             db.execute('CREATE TABLE IF NOT EXISTS attempts (key TEXT NOT NULL, digest TEXT NOT NULL, number INTEGER NOT NULL, due REAL, '
                        'sent INTEGER NOT NULL, failure TEXT, failed_at REAL, PRIMARY KEY (key, digest))')
-            # ``size``: how many findings the package has, for the case that its text cannot be read any more.
+            # ``size``: how many findings the package has. Its text is gone once all of them have an outcome.
             db.execute('CREATE TABLE IF NOT EXISTS outcomes (key TEXT NOT NULL, digest TEXT NOT NULL, size INTEGER NOT NULL, '
                        'result TEXT NOT NULL, page_id TEXT, reason TEXT, at REAL NOT NULL, PRIMARY KEY (key, digest), '
                        "CHECK ((result = 'declined') = (page_id IS NULL)))")
             # A row exists from the moment a write may have been sent. An empty topic means an observation page.
             db.execute('CREATE TABLE IF NOT EXISTS choices (digest TEXT PRIMARY KEY NOT NULL, topic TEXT)')
-            if db.execute("SELECT 1 FROM sqlite_master WHERE name='publications'").fetchone():  # Its name in a preview version.
-                db.execute('INSERT OR IGNORE INTO choices SELECT digest, topic FROM publications')
             yield db
 
     def _rows(self, sql, *params):
@@ -82,21 +119,21 @@ class Ledger(Journal):
             return [dict(row) for row in db.execute(sql, params)]
 
     def waiting(self, digests):
-        """The one answer to what waits: ``{(key, digest): state}`` of ``{key: digests}`` without the findings that have an outcome."""
-        states = {(key, digest): dict(_UNTRIED) for key, names in digests.items() for digest in names}
+        """``{key: {digest: state}}`` of ``{key: digests}``, without the findings that have an outcome."""
+        states = {key: {digest: dict(_UNTRIED) for digest in names} for key, names in digests.items()}
         for row in self._rows('SELECT * FROM attempts'):
-            if (row['key'], row['digest']) in states:
-                states[row['key'], row['digest']].update(row)
+            if row['digest'] in states.get(row['key'], ()):
+                states[row['key']][row['digest']].update(row)
         for row in self._rows('SELECT key, digest FROM outcomes'):
-            states.pop((row['key'], row['digest']), None)
+            states.get(row['key'], {}).pop(row['digest'], None)
         return states
 
     def outcome(self, key, digest):
         return next(iter(self._rows('SELECT * FROM outcomes WHERE key=? AND digest=?', key, digest)), None)
 
-    def settled(self, key):
-        """Whether the whole package has outcomes, without knowing its text."""
-        return any(row['done'] for row in self._rows('SELECT count(*) >= max(size) AS done FROM outcomes WHERE key=?', key))
+    def settled(self):
+        """The keys of all packages with an outcome for each finding. The outbox may have forgotten these."""
+        return {row['key'] for row in self._rows('SELECT key FROM outcomes GROUP BY key HAVING count(*) >= max(size)')}
 
     def begin(self, key, digest, *, sent=True):
         """The one gate for every attempt. If the finding is due, count it and set its next date, all in one statement.
@@ -166,8 +203,8 @@ class Ledger(Journal):
             "SELECT at, page_id FROM outcomes WHERE result='written' ORDER BY at DESC LIMIT 1",
             'SELECT failed_at, failure FROM attempts WHERE failed_at IS NOT NULL ORDER BY failed_at DESC LIMIT 1')]
 
-    def declined(self, since):
-        return self._rows("SELECT key, reason, at FROM outcomes WHERE result='declined' AND at >= ? ORDER BY at DESC", since)
+    def declined(self, since, key=None):
+        return self._rows("SELECT * FROM outcomes WHERE result='declined' AND at >= ? AND key=ifnull(?, key) ORDER BY at DESC", since, key)
 
 
 def ledger():
@@ -178,13 +215,16 @@ def ledger():
     return Ledger(get_hermes_home() if current_profile_name() == BRAIN else get_profile_dir(BRAIN))
 
 
+def old_list():
+    return ledger().path.with_name(old_handoffs.NAME)
+
+
 @auto_observe.best_effort('forget_failed')
-def forget_saved(outbox):
-    """The outbox lets go of the text of every package that is completely settled."""
-    packages = {key: body_digests(body) for key, _, body, board, _ in outbox.unsaved() if board}
-    needed = {key for key, _ in ledger().waiting(packages)} if packages else ()
-    for key in packages.keys() - needed:
-        outbox.forget(key)
+def forget_saved():
+    """The outboxes let go of the text of every package that is completely settled."""
+    for package in packages().values():
+        if package.board and not package.waiting:
+            auto_observe.Outbox(package.home).forget(package.key)
 
 
 def is_handoff(task):
@@ -210,64 +250,70 @@ def gate(tool_name='', args=None, **_ids):
         return None
     from .brain_publication import worker_context
 
-    worker = card == own and worker_context()
+    worker = handoff = card == own and worker_context()
     try:
         task = _load(card, args.get('board'))
-        message = _refusal(task, tool_name, worker) if is_handoff(task) else None
+        handoff = is_handoff(task)
+        message = _refusal(task, tool_name, worker) if handoff else None
     except Exception:
-        # Never let an unreadable board or ledger stop unrelated board work in another profile.
+        # Never let an unreadable board stop unrelated board work in another profile.
         _logger.warning('Central Brain delivery: gate_unavailable')
-        if not worker or tool_name not in FINISHING_TOOLS:
+        if not handoff or tool_name not in FINISHING_TOOLS:
             return None
         message = ('Der Zustellnachweis dieser Karte ist gerade nicht lesbar oder die Karte liess sich nicht parken. Schliesse sie nicht '
                    'mit kanban_complete ab, sondern melde das mit kanban_block.')
     return None if message is None else {'action': 'block', 'message': message}
 
 
-def _indexes(digests, chosen):
-    return ', '.join(f'index {digests.index(digest)}' for digest in chosen)
+def _named(digests, chosen):
+    return ', '.join(f'index {digests.index(digest)}' for digest in dict.fromkeys(digests) if digest in chosen)
 
 
 def _refusal(task, tool_name, worker):
-    key, digests = task.idempotency_key, list(dict.fromkeys(package_digests(task)))
-    book = ledger()
-    waiting = book.waiting({key: digests})
-    if not waiting:
-        declined = [digest for digest in digests if book.outcome(key, digest)['result'] == 'declined']
-        if not declined or not worker or tool_name not in FINISHING_TOOLS:
+    key, book, finishing = task.idempotency_key, ledger(), tool_name in FINISHING_TOOLS
+    package = packages().get(key)
+    if package is None and key not in book.settled():
+        return EXPLAIN['old_handoff'] if finishing else None  # Whatever the list says: only a person closes it, on the board.
+    if package is None or not package.waiting:
+        declined = book.declined(0, key)
+        if not declined or not worker or not finishing:
             return None
-        return (f'Abgelehnt und damit nicht gespeichert: {_indexes(digests, declined)}. So eine Karte gilt nicht als erledigt. '
+        names = _named(package.digests, {row['digest'] for row in declined}) if package else f'{len(declined)} Befund(e)'
+        return (f'Abgelehnt und damit nicht gespeichert: {names}. So eine Karte gilt nicht als erledigt. '
                 'Schliesse sie mit kanban_block (kind needs_input) und nenne je Ablehnung den Grund, damit ein Mensch entscheidet.')
     if not worker:
         # A block or a park keeps the card open, so only finishing it from outside is refused.
-        return (f'{len(waiting)} von {len(digests)} Befunden dieser Central-Brain-Karte haben kein bestätigtes Ergebnis. '
-                'Die Karte bleibt offen und wird automatisch erneut gesendet.') if tool_name in FINISHING_TOOLS else None
+        return (f'{len(package.waiting)} von {len(set(package.digests))} Befunden dieser Central-Brain-Karte haben kein bestätigtes Ergebnis. '
+                'Die Karte bleibt offen und wird automatisch erneut gesendet.') if finishing else None
+    if task.body != package.body:
+        return _park(task, package, 'card_changed')  # No date: only a person can put the text back, by sending it again.
     now, run = time.time(), (task.id, os.environ.get('HERMES_KANBAN_RUN_ID'))
-    silent = [digest for (_, digest), state in waiting.items() if state['due'] is not None and state['due'] <= now]
+    silent = [digest for digest, state in package.waiting.items() if state['due'] is not None and state['due'] <= now]
     if silent and run not in _asked:
         _asked.add(run)
-        begun = any(waiting[key, digest]['sent'] for digest in silent)
-        return (f'Noch kein Ergebnis für {_indexes(digests, silent)}. Rufe dafür jetzt central_brain_publish auf. Ziel, vorhandene Seiten und '
+        begun = any(package.waiting[digest]['sent'] for digest in silent)
+        return (f'Noch kein Ergebnis für {_named(package.digests, silent)}. Rufe dafür jetzt central_brain_publish auf. Ziel, vorhandene Seiten und '
                 'Dubletten prüft das Modul selbst, eigene Lesewerkzeuge brauchst du nicht. Unbelegtes speichert es als Annahme. '
                 + ('Ein früherer Versuch ist noch ungeklärt. ' if begun
                    else 'Nur was nicht dauerhaft gilt oder nicht in den Space gehört, lehnst du dort mit decline ab. ')
                 + 'Danach schliesst du die Karte.')
     for digest in silent:  # Asked and still nothing sent. That counts too, or the retries would never end.
         book.fail(key, digest, book.begin(key, digest, sent=False), NOT_ATTEMPTED)
-    return _park(task, len(digests), list(book.waiting({key: digests}).values()))
+    return _park(task, package._replace(waiting=book.waiting({key: package.digests})[key]))
 
 
-def _park(task, total, waiting):
+def _park(task, package, reason=None):
     """Give the claim back and let the board's own timer start the next attempt, once everything on the card is due."""
     from hermes_cli import kanban_db
     from hermes_cli.kanban_db_connect import connect
 
-    until = max((int(state['due']) + 1 for state in waiting if state['due'] is not None), default=None)
-    reason = max(waiting, key=lambda state: state['failed_at'] or 0)['failure'] or 'publication_in_progress'
+    waiting = package.waiting.values()
+    until = None if reason else max((int(state['due']) + 1 for state in waiting if state['due'] is not None), default=None)
+    reason = reason or max(waiting, key=lambda state: state['failed_at'] or 0)['failure'] or 'publication_in_progress'
     when = ('Kein weiterer automatischer Termin' if until is None
             else 'Nächster Versuch ' + datetime.fromtimestamp(until).strftime('%d.%m., %H:%M Uhr'))
-    text = (f'Central Brain: {len(waiting)} von {total} Befunden noch nicht gespeichert (Grund: {reason}, '
-            f'Versuch {max(state["number"] for state in waiting)}). {when}. Das Paket bleibt auf dieser Karte erhalten.')
+    text = (f'Central Brain: {len(waiting)} von {len(set(package.digests))} Befunden noch nicht gespeichert (Grund: {reason}, '
+            f'Versuch {max(state["number"] for state in waiting)}). {when}. Das Paket bleibt in der Outbox erhalten.')
     with closing(connect()) as db:
         parked = kanban_db.schedule_task(
             db, task.id, reason=text, expected_run_id=task.current_run_id,

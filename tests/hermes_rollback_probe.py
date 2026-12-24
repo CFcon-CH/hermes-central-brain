@@ -1,4 +1,5 @@
 """Verify scripts/handoffs.py with the native Hermes board, dispatcher and gateway lock in a disposable home."""
+import json
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import os
@@ -12,7 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from central_brain import auto_observe  # noqa: E402
+from central_brain import auto_observe, old_handoffs  # noqa: E402
 
 GATEWAY = '''
 import sys
@@ -50,9 +51,9 @@ class Rehearsal:
         with closing(self.connect(self.board)) as db:
             return function(db, *args, **kwargs)
 
-    def card(self):
+    def card(self, body='synthetic'):
         self.number += 1
-        return auto_observe.create_card(f'{auto_observe.KEY_PREFIX}{self.number:064x}', 'synthetic', board=self.board)
+        return auto_observe.create_card(f'{auto_observe.KEY_PREFIX}{self.number:064x}', body, board=self.board)
 
     def ordinary(self):
         return self.call(self.kanban.create_task, title='Ordinary', assignee='default', workspace_kind='scratch')
@@ -127,13 +128,12 @@ def verify(home):
     assert rehearsal.call(rehearsal.kanban.complete_task, done, summary='fixture')
     gateway = subprocess.Popen([sys.executable, '-c', GATEWAY], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     assert gateway.stdout.readline().strip() == 'True'
-    for command in ('hold', 'check'):
+    for command in ('record', 'hold', 'check'):
         rehearsal.refused(command, 'gateway is still running')
     finish(gateway)
-    for command in ('idle', 'hold', 'check'):
+    for command in ('record', 'hold', 'check'):
         rehearsal.refused(command, f'still running, wait until it has finished: {cards["running"]}')
     finish(worker)
-    assert rehearsal.tool('idle')[0] == 0
     rehearsal.refused('check', f'{cards["timed"]} (scheduled, timed)')
 
     outbox = auto_observe.Outbox(home)
@@ -165,13 +165,43 @@ def verify(home):
           'refused while a gateway or worker runs or a package has no card')
 
 
+def verify_list(home):
+    """What an older version left is recorded once, with every state of a card, and repeating it keeps the results."""
+    rehearsal = Rehearsal(home)
+    body = auto_observe._CARD_INSTRUCTION + json.dumps({'version': 1, 'destination': 'fixture', 'findings': [
+        ['measured', 'The older version has handed this over.'], ['relayed', 'It has handed over a second finding as well.']]})
+    readable, unreadable = rehearsal.card(body), rehearsal.card()
+    assert rehearsal.call(rehearsal.kanban.complete_task, readable, summary='fixture')
+    before, path = rehearsal.states(), home / 'profiles' / 'brain' / old_handoffs.NAME
+    outbox = auto_observe.Outbox(home)
+    assert outbox.enqueue('fixture', 'session', (('measured', 'This package waits in the outbox and is no old one.'),))
+    for _ in range(2):
+        code, output = rehearsal.tool('record')
+        assert code == 0 and 'Recorded: 2 hand-off(s) of an older version, 3 finding(s) without a result, 1 card(s) unreadable' in output, output
+        listed = old_handoffs.load(path)
+        assert [(card['card'], card['status'], card['results']) for card in listed] == [
+            (readable, 'done', [None, None]), (unreadable, 'ready', [None])], listed
+        assert listed[0]['text'] == body and rehearsal.states() == before, 'Only read, apart from the list itself'
+    listed[0]['results'][0] = {'result': 'already_published', 'page_id': '12'}
+    old_handoffs.save(path, listed)
+    late = rehearsal.card(body)
+    code, output = rehearsal.tool('record')
+    assert code == 0 and '3 hand-off(s)' in output and '4 finding(s) without a result' in output, output
+    assert [card['card'] for card in old_handoffs.load(path)] == [readable, unreadable, late]
+    path.write_text('damaged', encoding='utf-8')
+    rehearsal.refused('record', 'damaged')
+    print('Native board: hand-offs of an older version recorded, results kept, own packages left out, board untouched')
+
+
 def main():
     with TemporaryDirectory(prefix='cb-rollback-probe-') as directory:
         for key in tuple(os.environ):
             if key.startswith(('HERMES_KANBAN_', 'HERMES_GATEWAY_', 'HERMES_DELEGATED_', 'HERMES_PROFILE')):
                 del os.environ[key]
-        os.environ.update(HERMES_HOME=directory, HERMES_REAL_HOME=directory)
-        verify(Path(directory).resolve())
+        for part in (verify, verify_list):
+            home = Path(directory).resolve() / part.__name__
+            os.environ.update(HERMES_HOME=str(home), HERMES_REAL_HOME=str(home))
+            part(home)
 
 
 if __name__ == '__main__':

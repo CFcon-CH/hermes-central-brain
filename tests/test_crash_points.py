@@ -136,7 +136,7 @@ class CrashCase(WatchCase):
         """A turn of the default profile: hand over what waits, and let go of what is saved."""
         self.profile = 'default'
         self.outbox.flush('scope', auto.create_card, self.board.path)
-        delivery.forget_saved(self.outbox)
+        delivery.forget_saved()
         self.profile = 'brain'
 
     def brain(self, card, refuse=()):

@@ -1,11 +1,12 @@
 """No silent loss: a package stays open until every finding has a verified result."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 import re
 import unittest
 from unittest.mock import patch
 
-from board_fixture import FINDINGS, BrainCase
+from board_fixture import FINDINGS, BrainCase, Killed
 from central_brain import activity, brain_publication as brain, delivery, watch
 from central_brain.observation_runtime import RESERVATION_SECONDS, Journal
 from central_brain.service_account import WireError
@@ -97,7 +98,7 @@ class DeliveryTest(BrainCase):
                     self.assertIn(reason, closed)
                     self.assertEqual(self.board.task(card).status, 'scheduled')
                     self.assertEqual([self.cloud.kinds[kind] for kind in ('create', 'update', 'label')], [0, 0, 0])
-                    self.assertEqual(delivery.Ledger(self.home).choice(delivery.package_digests(self.board.task(card))[0], 'open'),
+                    self.assertEqual(delivery.ledger().choice(self.package(card).digests[0], 'open'),
                                      'open', 'Nothing was sent, so the choice is still open')
 
     def test_every_closing_tool_is_held_while_a_finding_is_unconfirmed(self):
@@ -164,8 +165,15 @@ class DeliveryTest(BrainCase):
         self.assertEqual(self.worker(card, self.publish, self.close)[0]['result'], 'not_due')
         self.assertEqual(self.status()['overdue'][0]['reason'], 'read_unavailable')
 
+    def put(self, card, **values):
+        with closing(self.board.connect()) as db, db:
+            db.execute(f'UPDATE tasks SET {", ".join(name + "=?" for name in values)} WHERE id=?', (*values.values(), card))
+
+    def package(self, card):
+        return delivery.packages()[self.board.task(card).idempotency_key]
+
     def states(self, card):
-        return list(delivery.ledger().waiting({self.board.task(card).idempotency_key: delivery.package_digests(self.board.task(card))}).values())
+        return list(self.package(card).waiting.values())
 
     def status(self):
         return watch.status(self.cloud.target)
@@ -193,10 +201,10 @@ class DeliveryTest(BrainCase):
         self.now += delivery.RETRY_DELAYS[0]
         self.assertEqual(book.begin(*finding), late + 1)
         book.fail(*finding, late, 'timeout')
-        self.assertIsNone(book.waiting({'key': ['digest']})[finding]['failed_at'])
+        self.assertIsNone(book.waiting({'key': ['digest']})['key']['digest']['failed_at'])
         book.confirm(*finding, 1, '12', seen=False)
         book.confirm(*finding, 1, '13', seen=False)
-        self.assertEqual((book.outcome(*finding)['page_id'], book.waiting({'key': ['digest']})), ('12', {}))
+        self.assertEqual((book.outcome(*finding)['page_id'], book.waiting({'key': ['digest']})), ('12', {'key': {}}))
         self.now += 90_000
         self.assertIsNone(book.begin(*finding), 'Settled for good')
 
@@ -204,7 +212,7 @@ class DeliveryTest(BrainCase):
         book = delivery.ledger()
         with self.assertRaisesRegex(brain.ObservationError, 'publication_journal_unavailable'):
             book.confirm('key', 'digest', 1, None, seen=False)
-        self.assertEqual(len(book.waiting({'key': ['digest']})), 1)
+        self.assertEqual(len(book.waiting({'key': ['digest']})['key']), 1)
 
     def test_lost_create_reply_is_reconciled_without_a_second_page(self):
         for error in (WireError(0), WireError(500), WireError(200)):
@@ -707,6 +715,69 @@ class DeliveryTest(BrainCase):
             self.profile = 'default'
             self.assertIsNone(delivery.gate(tool_name='kanban_complete', args={'task_id': card}))
 
+    def test_nobody_finishes_a_hand_off_whose_proof_cannot_be_read(self):
+        card = self.card()
+        for profile in ('brain', 'default'):
+            self.profile = profile
+            for broken in ('packages', 'ledger'):
+                with self.subTest(profile=profile, broken=broken), patch.object(delivery, broken, side_effect=OSError('private path')):
+                    message = self.close(task_id=card)
+                    self.assertIn('nicht lesbar', message)
+                    self.assertNotIn('private path', message)
+                    self.assertIsNone(delivery.gate(tool_name='kanban_block', args={'task_id': card}))
+
+    EDITS = {'removed': lambda rows: rows.pop(0), 'last removed': lambda rows: rows.pop(),
+             'changed': lambda rows: rows[0].__setitem__(1, 'Somebody wrote another finding here.'),
+             'added': lambda rows: rows.append(['measured', 'Somebody added a finding here.']), 'swapped': lambda rows: rows.reverse()}
+
+    def test_card_with_another_text_is_neither_sent_nor_finished_and_the_original_can_still_be_saved(self):
+        """From the review: a failed finding was taken off the card, the other one saved, and the card closed as done."""
+        for name, change in (*self.EDITS.items(), ('unreadable', None)):
+            for tool in delivery.CLOSING_TOOLS:
+                with self.subTest(edit=name, tool=tool):
+                    self.setUp()
+                    card = self.card(*FINDINGS[:2])
+                    original = self.board.task(card).body
+                    body = self.edited(card, change) if change else 'A person has noted something here.'
+                    self.cloud.faults.append(FAILED_READ)
+                    first, _, *refused, parked = self.worker(
+                        card, self.publish, lambda body=body: self.put(card, body=body), self.publish, lambda: self.publish(1), self.decline,
+                        lambda tool=tool: self.close(tool))
+                    self.assertEqual(first['reason'], 'read_unavailable')
+                    self.assertEqual({(reply['result'], reply['reason']) for reply in refused}, {('failed', 'card_changed')})
+                    self.assertIn('geändert', refused[0]['message'])
+                    self.assertIn('2 von 2 Befunden noch nicht gespeichert (Grund: card_changed', parked)
+                    task = self.board.task(card)
+                    self.assertEqual((task.status, task.scheduled_until, self.cloud.created()), ('scheduled', None, []))
+                    status = self.status()
+                    self.assertEqual((status['waiting'], [(row['card'], row['reason']) for row in status['overdue']]), (2, [(card, 'card_changed')]))
+                    self.assertEqual(watch.resend(), ([card], []))
+                    self.assertEqual(self.board.task(card).body, original)
+                    self.now += 1000
+                    self.assertEqual(self.run_card(card, 2)[-1], 'closed')
+                    self.assertEqual((len(self.cloud.created()), self.status()['waiting']), (2, 0))
+
+    def test_finding_that_was_saved_before_the_edit_stays_saved_and_the_other_one_open(self):
+        card = self.card(*FINDINGS[:2])
+        _, _, parked = self.worker(card, self.publish, lambda: self.put(card, body=self.edited(card, lambda rows: rows.pop())), self.close)
+        self.assertIn('1 von 2', parked)
+        self.assertEqual((self.board.task(card).status, self.status()['waiting']), ('scheduled', 1))
+
+    def test_edit_after_every_finding_has_a_result_keeps_nothing_open(self):
+        for forgotten in (False, True):
+            with self.subTest(forgotten=forgotten):
+                self.setUp()
+                card = self.card(*FINDINGS[:2])
+
+                def change():
+                    if forgotten:
+                        delivery.forget_saved()
+                    self.put(card, body=self.edited(card, self.EDITS['changed']))
+
+                *_, again, closed = self.worker(card, self.publish, lambda: self.publish(1), change, self.publish, self.close)
+                self.assertEqual((again['reason'], closed), ('already_settled' if forgotten else 'card_changed', 'closed'))
+                self.assertEqual((self.status()['waiting'], len(self.cloud.created())), (0, 2))
+
     def test_failed_park_allows_only_a_block(self):
         card = self.card()
         self.cloud.faults.append(FAILED_READ)
@@ -715,11 +786,26 @@ class DeliveryTest(BrainCase):
         self.assertIn('kanban_block', refused)
         self.assertEqual((blocked, self.board.task(card).status), ('closed', 'blocked'))
 
-    def test_waiting_card_from_the_previous_version_is_still_accepted(self):
-        # Cards that still wait on a board carry this exact text.
-        self.assertTrue(self.board.task(self.card()).body.startswith(
-            'Process this Central Brain package using the Central Brain publishing tools only. '))
-        self.assertEqual(self.run_card('t_1')[1], 'closed')
+    def test_restart_after_the_page_was_written_but_not_noted_finds_it_without_the_search_index(self):
+        """Whatever the model chooses then: the first choice was noted before the write, and its title is read directly."""
+        for first, second in (({}, {'topic': 'verification'}), ({'topic': 'verification'}, {}), ({'topic': 'verification'}, {'topic': 'result'})):
+            for state in ('open', 'done', 'archived', 'deleted'):
+                with self.subTest(first=first, second=second, card=state):
+                    self.setUp()
+                    card = self.card()
+                    with patch.object(delivery.Ledger, 'confirm', side_effect=Killed), self.assertRaises(Killed):
+                        self.worker(card, lambda: self.publish(**first))
+                    page, = self.cloud.created()
+                    self.cloud.unindexed.add(page['id'])
+                    self.reclaim(card)
+                    if state == 'deleted':
+                        self.board.delete(card)
+                    elif state != 'open':
+                        self.put(card, status=state)
+                    self.assertEqual(self.status()['waiting'], 1)
+                    (card,), _ = watch.resend()
+                    result, closed = self.worker(card, lambda: self.publish(**second), self.close)
+                    self.assertEqual((result['page_id'], closed, len(self.cloud.created())), (page['id'], 'closed', 1))
 
     def test_ledger_and_messages_contain_no_finding_text(self):
         card = self.card()

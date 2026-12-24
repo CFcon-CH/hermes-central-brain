@@ -356,6 +356,7 @@ class CentralBrain(MemoryProvider):
                 'saving': SAVING[saving['state']], 'observations_waiting': 'unknown' if saving['waiting'] is None else saving['waiting'],
                 'last_saved': success['time'] if success else 'nothing recorded yet',
                 'last_save_error': f"{failure['time']} ({failure['reason']})" if failure else 'none recorded',
+                'old_handoffs': saving['old'] or 'none open',
                 'overdue': ', '.join(f"{row['card']} ({row['reason']})" for row in saving['overdue']) or 'none known',
                 'declined': ', '.join(f"{row['card']} ({row['reason']})" for row in saving['declined']) or 'none known'}
 

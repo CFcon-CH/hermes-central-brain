@@ -1,18 +1,18 @@
-"""Hold every open Central Brain hand-off before an older plugin version is put back.
+"""The hand-offs around a change of the plugin version. Not part of the running plugin: it is started with Hermes' own Python.
 
-Versions without delivery proof close a card although nothing was saved. So before such a version runs again, no
-hand-off may be left that a dispatcher, a timer or a finished parent card can start. Not part of the running plugin:
-it is started with Hermes' own Python, whichever plugin version is installed.
+    hermes --run-module pm._venv_entry <folder of this file> <this file> record|hold|check <Hermes folder>
 
-    hermes --run-module pm._venv_entry <folder of this file> <this file> idle|hold|check <Hermes folder>
-
-idle   no worker of the brain profile is running (before the plugin files are replaced)
-hold   with Hermes stopped: park every open hand-off without a timer, then check
-check  with Hermes stopped: only read, and fail if an older version could take over a hand-off
+record  with Hermes stopped, before this version starts for the first time: list every hand-off of an older version.
+        Such a version stored no results, so this one does not touch them. Repeating it adds what is new and keeps
+        every result that is already entered
+hold    with Hermes stopped, before an older version is put back: park every open hand-off without a timer, then check.
+        Such a version closes a card although nothing was saved, so nothing may be left that can start one
+check   with Hermes stopped: only read, and fail if an older version could take over a hand-off
 
 Exit code 0 means safe. Anything else, including a crash, means: do not go on, do not start Hermes.
 """
 from contextlib import closing
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -48,9 +48,19 @@ def loose(board):
                        'ORDER BY created_at, id', KEYS)
 
 
-def require_idle(home):
+def outboxes(home):
+    return [path for path in (home / 'central-brain-outbox.sqlite3', *sorted((home / 'profiles').glob('*/central-brain-outbox.sqlite3')))
+            if path.is_file()]
+
+
+def require_stopped(home):
+    from gateway.status import is_gateway_runtime_lock_active
     from hermes_cli.kanban_db_dispatch import _worker_alive
 
+    running = [str(lock.parent) for lock in (home / 'gateway.lock', *sorted((home / 'profiles').glob('*/gateway.lock')))
+               if is_gateway_runtime_lock_active(lock)]
+    if running:
+        raise NotSafe('a Hermes gateway is still running for ' + ', '.join(running))
     alive = {card for board in boards(home) for card, pid, started in rows(
         board, 'SELECT t.id, r.worker_pid, r.worker_started_at FROM task_runs r JOIN tasks t ON t.id = r.task_id '
                "WHERE r.worker_pid IS NOT NULL AND (r.profile = 'brain' OR t.assignee = 'brain' OR t.idempotency_key LIKE ?) "
@@ -59,14 +69,46 @@ def require_idle(home):
         raise NotSafe('a brain worker is still running, wait until it has finished: ' + ', '.join(sorted(alive)))
 
 
-def require_stopped(home):
-    from gateway.status import is_gateway_runtime_lock_active
+def findings(text):
+    """How many findings a card has, None if nobody can tell any more."""
+    try:
+        rows = json.loads(text[text.index('{'):])['findings']
+        return len(rows) if isinstance(rows, list) and rows else None
+    except (AttributeError, LookupError, TypeError, ValueError, RecursionError):
+        return None
 
-    running = [str(lock.parent) for lock in (home / 'gateway.lock', *sorted((home / 'profiles').glob('*/gateway.lock')))
-               if is_gateway_runtime_lock_active(lock)]
-    if running:
-        raise NotSafe('a Hermes gateway is still running for ' + ', '.join(running))
-    require_idle(home)
+
+def record(home):
+    require_stopped(home)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from central_brain import delivery, old_handoffs
+
+    brain = home / 'profiles' / 'brain'
+    path = brain / old_handoffs.NAME
+    try:
+        listed = old_handoffs.load(path) if path.exists() else []
+    except ValueError:
+        raise NotSafe(f'{path} is damaged, put it aside and repeat') from None
+    kept, queued, gone = set(), set(), {}
+    for outbox in outboxes(home):
+        texts = dict(rows(outbox, 'SELECT key, payload FROM packages WHERE scope IS NOT NULL'))
+        gone |= {key: ('', 'Paket ' + key[-8:], key, 'deleted', None) for key in texts if texts[key] is None}
+        kept |= texts.keys() - gone.keys()
+        noted = rows(outbox, "SELECT 1 FROM sqlite_master WHERE name = 'handed_over'")
+        queued |= texts.keys() - gone.keys() - ({key for key, in rows(outbox, 'SELECT key FROM handed_over')} if noted else set())
+    cards = [(str(board), *row) for board in boards(home) for row in rows(
+        board, 'SELECT id, idempotency_key, status, body FROM tasks WHERE idempotency_key LIKE ? ORDER BY created_at, id', KEYS)]
+    present = {card[2] for card in cards}
+    if queued & present:
+        raise NotSafe('a card was created, but its outbox has not noted that yet. Start the installed version once more, stop it and repeat')
+    known = {(card['board'], card['card']) for card in listed}
+    ours = kept | delivery.Ledger(brain).settled()
+    for card in cards + [gone[key] for key in sorted(gone.keys() - present)]:
+        if card[:2] not in known and card[2] not in ours:
+            listed.append(dict(zip(old_handoffs.RECORDED, card)) | {'results': [None] * (findings(card[4]) or 1)})
+    old_handoffs.save(path, listed)
+    print(f'Recorded: {len(listed)} hand-off(s) of an older version, {sum(map(old_handoffs.without_result, listed))} finding(s) '
+          f'without a result, {sum(findings(card["text"]) is None for card in listed)} card(s) unreadable. {path}')
 
 
 def check(home):
@@ -74,11 +116,10 @@ def check(home):
     # An outbox keeps the text until everything is saved. An older version takes that for a package without a card. It would
     # find the card there is, in whichever state, and leave it alone. Only without any card it would create one, and start it.
     cards = {key for board in boards(home) for key in rows(board, 'SELECT idempotency_key FROM tasks WHERE idempotency_key LIKE ?', KEYS)}
-    for outbox in (home / 'central-brain-outbox.sqlite3', *sorted((home / 'profiles').glob('*/central-brain-outbox.sqlite3'))):
-        if outbox.is_file():
-            missing = set(rows(outbox, 'SELECT key FROM packages WHERE payload IS NOT NULL AND scope IS NOT NULL')) - cards
-            if missing:
-                raise NotSafe(f'{len(missing)} package(s) in {outbox} have no card, an older version would create one')
+    for outbox in outboxes(home):
+        missing = set(rows(outbox, 'SELECT key FROM packages WHERE payload IS NOT NULL AND scope IS NOT NULL')) - cards
+        if missing:
+            raise NotSafe(f'{len(missing)} package(s) in {outbox} have no card, an older version would create one')
     left = [f'{card} ({status}{", timed" if until else ""})' for board in boards(home) for card, status, until in loose(board)]
     if left:
         raise NotSafe('an older version could take over: ' + ', '.join(left))
@@ -110,7 +151,7 @@ def hold(home):
 
 
 def main(arguments):
-    commands = {'idle': require_idle, 'hold': hold, 'check': check}
+    commands = {'record': record, 'hold': hold, 'check': check}
     if len(arguments) != 2 or arguments[0] not in commands:
         raise SystemExit(__doc__)
     home = Path(arguments[1]).resolve()

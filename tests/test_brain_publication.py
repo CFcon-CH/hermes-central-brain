@@ -123,7 +123,7 @@ class BrainCardTest(unittest.TestCase):
         self.profile = 'brain'
         self.enterContext(patch.dict(sys.modules, {
             'hermes_constants': module('hermes_constants', get_hermes_home=lambda: self.home),
-            'hermes_cli.profiles': module('hermes_cli.profiles', current_profile_name=lambda: self.profile),
+            'hermes_cli.profiles': module('hermes_cli.profiles', current_profile_name=lambda: self.profile, get_profile_dir=lambda name: self.home),
             'hermes_cli.kanban_db': module('hermes_cli.kanban_db', kanban_db_path=lambda: self.home / 'kanban.db'),
         }))
         self.enterContext(patch.dict('os.environ', {'HERMES_KANBAN_TASK': 't_fixture', 'HERMES_KANBAN_RUN_ID': '2',
@@ -132,7 +132,7 @@ class BrainCardTest(unittest.TestCase):
         self.open = self.enterContext(patch.object(brain, 'profile_client', return_value=self.client))
         self.current_task = self.enterContext(patch.object(auto, 'current_task', side_effect=lambda: self.task))
         self.args = {'index': 0, 'node': fixture.finding.node}
-        outbox = auto.Outbox(self.home)
+        self.outbox = outbox = auto.Outbox(self.home)
         reply = 'Unmarked private codename Velvet Umbrella.\n' + candidate()
         reason, findings = auto.admit(SUBSTANTIAL, reply)
         self.assertIsNone(reason)
@@ -200,8 +200,13 @@ class BrainCardTest(unittest.TestCase):
                         json.dumps(payload | {'destination': 'wrong'}), json.dumps(payload | {'findings': False}),
                         json.dumps(payload | {'findings': ['text']}), json.dumps(payload | {'findings': [[1]]}),
                         json.dumps(payload | {'findings': [['measured', 'My password is not for sharing.']]})):
-            with patch.object(self.task, 'body', prefix + invalid):
-                self.assertEqual(json.loads(brain.handle(self.args))['result'], 'failed')
+            with self.subTest(invalid=invalid[:40]), patch.object(self.task, 'body', prefix + invalid):
+                self.assertEqual(json.loads(brain.handle(self.args))['reason'], 'card_changed')
+                with self.outbox.transaction() as db:  # The same text in the outbox: a filter that has changed, or a damaged file.
+                    db.execute('UPDATE packages SET payload=?', (invalid,))
+                self.assertEqual(self.when_due(self.args), {'result': 'failed', 'reason': 'invalid_brain_package'})
+                with self.outbox.transaction() as db:
+                    db.execute('UPDATE packages SET payload=?', (json.dumps(payload, separators=(',', ':')),))
         self.open.assert_not_called()
 
     def test_identity_mismatch_holds_later_publication(self):

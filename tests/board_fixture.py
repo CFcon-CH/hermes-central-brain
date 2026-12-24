@@ -1,6 +1,8 @@
 """Kanban and profile substitute for the brain worker; tests/hermes_kanban_probe.py runs the native board."""
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, redirect_stdout
 from datetime import datetime
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -18,6 +20,9 @@ from test_host_integration import module
 
 COLUMNS = ('id', 'title', 'body', 'assignee', 'status', 'created_by', 'created_at', 'completed_at', 'idempotency_key',
            'model_override', 'provider_override', 'current_run_id', 'claim_lock', 'scheduled_until', 'block_kind')
+handoffs = importlib.util.module_from_spec(spec := importlib.util.spec_from_file_location(
+    'handoffs', Path(__file__).resolve().parents[1] / 'scripts' / 'handoffs.py'))
+spec.loader.exec_module(handoffs)
 FINDINGS = ('Repeated verification gave the same result.', 'The nightly export finishes within two minutes.',
             'Release builds stay reproducible across both machines.')
 
@@ -178,6 +183,13 @@ class BrainCase(unittest.TestCase):
             self.enterContext(patch.object(user, 'configured', side_effect=lambda: (self.cloud.config, self.generation)))
         self.enterContext(patch.object(brain, 'profile_client', side_effect=lambda binding, *, is_current, suspend:
                                        self.cloud.client(is_current=is_current, suspend=suspend)))
+        self.record_old()
+
+    def record_old(self):
+        """The step of the installation that lists what an older version left. hermes_rollback_probe.py runs it with a real Hermes."""
+        with patch.object(handoffs, 'require_stopped'), patch.object(sys, 'path', [*sys.path]), redirect_stdout(io.StringIO()) as shown:
+            handoffs.record(self.root)
+        return shown.getvalue()
 
     @property
     def outbox(self):
@@ -201,12 +213,20 @@ class BrainCase(unittest.TestCase):
         return card
 
     def old_card(self, *texts, key='a'):
-        """As the installed version left it: its outbox forgot the text with the hand-over."""
+        """As an older version leaves it: its outbox forgets the text with the hand-over."""
         card = self.card(*texts, key=key)
         with self.outbox.transaction() as db:
             for forget in ('UPDATE packages SET payload=NULL', 'DELETE FROM handed_over'):
                 db.execute(forget + ' WHERE key=?', (self.board.task(card).idempotency_key,))
         return card
+
+    def edited(self, card, change):
+        """The text of a card after somebody has changed its list of findings. It is still a valid package."""
+        body = self.board.task(card).body
+        start = body.index('{')
+        payload = json.loads(body[start:])
+        change(payload['findings'])
+        return body[:start] + json.dumps(payload, separators=(',', ':'))
 
     def worker(self, task_id, *steps):
         """One claimed run: each step is a tool call; returns what the model would see."""

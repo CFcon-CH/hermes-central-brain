@@ -237,13 +237,13 @@ test('the status chip shows connection and activity, opens the setup page, and f
 const saved = { time: activityTime, page_id: '42', url: observation.url };
 const saveError = { time: activityTime, reason: 'incomplete_search' };
 const shown = localTime.format(new Date(activityTime));
-const nothing = { overdue: [], declined: [] };
+const nothing = { overdue: [], declined: [], old: null };
 const stuck = (count) => Array.from({ length: count }, (_, index) => ({ card: `t_${index}`, findings: 1, reason: 'card_closed', since: activityTime }));
 for (const [state, delivery, connection, color, lines] of [
   ['ok', { state: 'ok', waiting: 0, last_success: saved, last_failure: null, ...nothing,
-    declined: [{ card: 't_9', reason: 'declined_not_durable', time: activityTime }] }, 'Connected', 'var(--ui-success)',
+    declined: [{ card: 't_9', reason: 'declined_not_durable', time: activityTime }], old: '4 ohne Ergebnis' }, 'Connected', 'var(--ui-success)',
     [`Last saved: ${shown}`, 'Last save error: None recorded', 'Waiting to be saved: 0',
-      'Declined by the brain: t_9 (the brain judged it not durable)']],
+      'Declined by the brain: t_9 (the brain judged it not durable)', 'Altbestand: 4 ohne Ergebnis']],
   ['waiting', { state: 'waiting', waiting: 2, last_success: saved, last_failure: saveError, ...nothing }, 'Connected', 'var(--ui-success)',
     [`Last saved: ${shown}`, `Last save error: ${shown} · Confluence returned an incomplete page list (incomplete_search)`,
       'Waiting to be saved: 2']],
