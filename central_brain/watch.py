@@ -8,7 +8,6 @@ from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import json
 import logging
 from pathlib import Path
 import time
@@ -169,12 +168,8 @@ def _send(package):
         with kanban_db.write_txn(db):
             if package.home:  # Somebody may have changed the card. The outbox has the original.
                 db.execute('UPDATE tasks SET body=? WHERE id=? AND body IS NOT ?', (package.body, card, package.body))
-            # Only Hermes' dashboard can reopen a closed card. The event tells the board why it is back.
-            if db.execute("UPDATE tasks SET status='ready', completed_at=NULL WHERE id=? AND status IN ('done', 'archived', 'triage')",
-                          (card,)).rowcount:
-                db.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'status', ?, ?)",
-                           (card, json.dumps({'status': 'ready'}), int(time.time())))
-        kanban_db.unblock_task(db, card)
+            db.execute("UPDATE tasks SET status='scheduled', completed_at=NULL WHERE id=? AND status IN ('done', 'archived', 'triage')", (card,))
+        kanban_db.unblock_task(db, card)  # Hermes decides: behind an unfinished parent the card still has to wait.
     return card
 
 

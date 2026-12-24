@@ -125,9 +125,15 @@ def verify_no_publish_call(board):
     assert len(waiting(early)) == 3, waiting(early)
 
     assert f'- {watch.EXPLAIN[watch.CARD_CLOSED]}: {early}' in watch.check(), watch.check()
+    with closing(connect(board)) as db:
+        hold = kanban_db.create_task(db, title='Hold', assignee='default')
+        kanban_db.link_tasks(db, hold, early)
     assert watch.resend() == ([early], [])
     assert watch.check() == '', 'It is on its way again'
     with closing(connect(board)) as db:
+        kanban_db.recompute_ready(db)
+        assert kanban_db.get_task(db, early).status == 'todo', 'An unfinished parent still holds it'
+        assert kanban_db.complete_task(db, hold, summary='fixture')
         kanban_db.recompute_ready(db)
         claim = kanban_db.claim_task(db, early, expect_assignee='brain')
         assert claim is not None and claim.completed_at is None, 'The closed card must be sendable again'
