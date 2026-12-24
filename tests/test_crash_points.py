@@ -2,7 +2,8 @@
 
 The steps are recorded, not listed by hand: each scenario first runs without a crash and notes every commit of the
 outbox, the board, the delivery ledger and the publication journal, every change in Confluence and every activity
-entry. Then it runs again for each of these steps, dying once just before it and once just after it, and must recover.
+entry. Then it runs again for each of these steps, dying once just before it and once just after it. After that only two
+things are checked: every finding without a result is reported once its deadline has passed, and none is on two pages.
 """
 from contextlib import closing, contextmanager
 import os
@@ -17,20 +18,21 @@ from cloud_fixture import Cloud
 from test_watch import FAILED_READ, WatchCase
 
 WRITE_TXN, TRANSACTION, REQUEST, WRITE_ACTIVITY = Board.write_txn, Journal.transaction, Cloud.request, activity.write
-HELPERS = ('_open', '_apply', '_move', 'event')
-HANDED_OVER = {'Outbox.enqueue', 'Board.create_card', 'Outbox.flush'}
-PUBLISHED = {'Journal.reserve_again', 'Ledger.commit_to', 'Confluence.create', 'Confluence.label', 'Ledger.confirm',
+HELPERS = ('_open', '_write', '_apply', '_move', 'event')
+HANDED_OVER = {'Outbox.enqueue', 'Board.create_card', 'Ledger.register', 'Outbox.flush'}
+PUBLISHED = {'Ledger.begin', 'Journal.reserve_again', 'Ledger.choose', 'Confluence.create', 'Confluence.label', 'Ledger.confirm',
              'Activity.write', 'Board.complete_task'}
 
 
 class CrashCase(WatchCase):
     texts = FINDINGS[:2]
     topics = {FINDINGS[0]: 'verification'}
+    attempts = delivery.MAX_ATTEMPTS
 
     def setUp(self):
         self.steps, self.crash = [], None
         self.recording = self.dead = False
-        self.accepted = set()
+        self.accepted, self.lost = set(), 0
 
         @contextmanager
         def write_txn(board, db, allow_nested=False):
@@ -59,6 +61,7 @@ class CrashCase(WatchCase):
         for owner, name, wrapper in ((Board, 'write_txn', write_txn), (Journal, 'transaction', transaction),
                                      (Cloud, 'request', request), (activity, 'write', write_activity)):
             self.enterContext(patch.object(owner, name, wrapper))
+        self.enterContext(patch.object(delivery, 'MAX_ATTEMPTS', self.attempts))
         super().setUp()
 
     # --- The process that dies ---
@@ -96,20 +99,22 @@ class CrashCase(WatchCase):
                 raise Killed
 
     def process(self, body, *args, **kwargs):
-        """One process. When it dies, the next one starts with nothing but the files, the board and Confluence."""
+        """One process, True if it survives. When it dies, the next one starts with nothing but the files, the board and Confluence."""
         self.recording = True
         try:
             body(*args, **kwargs)
         except Killed:
             pass
         self.recording = False
-        if self.dead:
+        died = self.dead
+        if died:
             self.dead, self.profile = False, 'brain'
             Journal._pending_holds.clear()
-            watch._idle_since.clear()
+            delivery._asked.clear()
             for card in self.cards('running'):
                 self.reclaim(card)
         self.nothing_is_hidden()
+        return not died
 
     def reclaim(self, card):
         with closing(self.board.connect()) as db:
@@ -134,7 +139,8 @@ class CrashCase(WatchCase):
     def session(self):
         """A turn of the default profile: hand over what waits, then look after the cards."""
         self.profile = 'default'
-        auto.Outbox(self.root).flush('scope', auto.create_card)
+        outbox = auto.Outbox(self.root)
+        outbox.flush('scope', lambda key, body: auto.create_card(key, body, since=outbox.pending()[key]))
         watch.review()
         self.profile = 'brain'
 
@@ -164,40 +170,62 @@ class CrashCase(WatchCase):
                 for page in self.cloud.pages.values() if text in page['body']['storage']['value']]
 
     def declined(self):
-        book, found = delivery.Ledger(self.home), set()
-        states = [(digest, row['state']) for rows in book.cards().values() for digest, row in rows.items()]
+        refused = {row['digest'] for row in self.book._rows("SELECT digest FROM results WHERE result='declined'")}
+        found = set()
         for text in self.accepted:
             digest = delivery.finding_digest(auto.destination_key(self.cloud.target), text)
-            if (digest, 'declined') in states:
-                self.assertEqual((book.choice(digest, 'open'), self.pages(text)), ('open', []), 'Declined although a write had begun')
+            if digest in refused:
+                self.assertEqual((self.book.choice(digest, 'open'), self.pages(text)), ('open', []), 'Declined although a write had begun')
                 found.add(text)
         return found
 
     def nothing_is_hidden(self):
         """Once the outbox has accepted a finding, it is on one complete page, was declined unsent, or counts as waiting."""
-        waiting, declined = watch.status(self.root, self.cloud.target)['waiting'], self.declined()
+        waiting, declined = self.status()['waiting'], self.declined()
         for text in self.accepted - declined:
             self.assertLessEqual(len(self.pages(text)), 1, 'Never two pages')
             if not waiting:
                 self.assertEqual(self.pages(text), [True], 'Hidden from the status')
 
+    def everything_overdue_is_reported(self):
+        """The one promise: after the deadline every finding without a result is on an open incident card with a message."""
+        self.now += watch.LONGEST_WAIT + 1
+        while not self.process(self.session):
+            pass  # The session itself was the process that died, so the next one does its work.
+        self.assertEqual(auto.Outbox(self.root).pending_findings(), 0)
+        told = {row['task'] for row in self.messages()}
+        incidents = self.incidents()
+        for card in {row['card'] for row in self.book.waiting()}:
+            self.assertTrue([row for row in incidents if row['status'] == 'blocked' and row['id'] in told and f'- {card}: ' in row['body']],
+                            'Overdue and nobody was told')
+        keys = [row['idempotency_key'] for row in incidents]
+        self.assertEqual(len(keys), len(set(keys)), 'One card per disruption')
+
+    def workers(self, refuse=()):
+        for card in self.cards('ready'):
+            self.process(self.brain, card, () if self.crash else refuse)
+
     def settle(self, refuse=()):
-        """Ordinary days after the crash: sessions, the dispatcher and its timer."""
+        """Ordinary days after the crash: sessions, the dispatcher and its timer. Then a person sends again what is left."""
         self.cloud.faults.clear()
-        for _ in delivery.RETRY_DELAYS:
-            self.process(self.session)
-            for card in self.cards('ready'):
-                self.process(self.brain, card, () if self.crash else refuse)
+        self.everything_overdue_is_reported()
+        for _ in range(3):
+            self.workers(refuse)
             self.later()
-            if not self.cards('ready', 'scheduled') and not watch.status(self.root, self.cloud.target)['waiting']:
-                break
-        for _ in range(3):  # One may die, the next one finishes its work, the last one finds nothing to do.
             self.process(self.session)
+        self.everything_overdue_is_reported()
+        for _ in range(3):  # One may die, the next one finishes its work, the last one finds nothing to do.
+            if self.status()['waiting'] > self.lost:
+                self.process(watch.resend)
+            self.workers()
+            self.now += 1000
+        self.everything_overdue_is_reported()
         self.assertEqual(self.cards('ready', 'running', 'scheduled', 'todo', 'triage'), [])
-        self.assertEqual(watch.status(self.root, self.cloud.target)['waiting'], 0)
-        self.assertEqual([row for row in self.incidents() if row['status'] != 'done'], [])
-        self.assertEqual(bool(self.cards('blocked')), bool(self.declined()), 'A refusal waits for a person, nothing else does')
-        self.assertEqual(sum(len(self.pages(text)) for text in self.texts), len(self.accepted - self.declined()))
+        self.assertEqual(self.status()['waiting'], self.lost)
+        self.assertEqual(len([row for row in self.incidents() if row['status'] != 'done']), int(self.lost > 0))
+        if not self.lost:
+            self.assertEqual(bool(self.cards('blocked')), bool(self.declined()), 'A refusal waits for a person, nothing else does')
+            self.assertEqual(sum(len(self.pages(text)) for text in self.texts), len(self.accepted - self.declined()))
 
     def sweep(self, scenario, expected, *, refuse=((),)):
         scenario()
@@ -220,8 +248,7 @@ class CrashPointTest(CrashCase):
     def saved(self):
         self.collect(*self.texts)
         self.process(self.session)
-        for card in self.cards('ready'):
-            self.process(self.brain, card)
+        self.workers()
 
     def test_hand_off_that_works(self):
         self.sweep(self.saved, HANDED_OVER | PUBLISHED, refuse=((), self.texts))
@@ -231,12 +258,11 @@ class CrashPointTest(CrashCase):
             for text in self.texts:
                 self.collect(text)
                 self.process(self.session)
-                for card in self.cards('ready'):
-                    self.process(self.brain, card)
+                self.workers()
 
         self.texts = FINDINGS[1], 'The export repeats every verification step.'
         self.topics = dict.fromkeys(self.texts, 'export')
-        self.sweep(scenario, {'Confluence.create', 'Confluence.update', 'Ledger.commit_to'}, refuse=((), self.texts))
+        self.sweep(scenario, {'Confluence.create', 'Confluence.update', 'Ledger.choose'}, refuse=((), self.texts))
 
     def silent(self):
         self.collect(*self.texts)
@@ -245,20 +271,18 @@ class CrashPointTest(CrashCase):
             self.process(self.worker, card, self.close, self.close)
 
     def test_worker_that_sends_nothing(self):
-        self.sweep(self.silent, HANDED_OVER | PUBLISHED | {'Ledger.ask', 'Ledger.ignored', 'Board.schedule_task'},
-                   refuse=((), self.texts))
+        self.sweep(self.silent, HANDED_OVER | PUBLISHED | {'Ledger.nothing_sent', 'Board.schedule_task'}, refuse=((), self.texts))
 
     def test_declined_finding_on_a_card_with_a_saved_one(self):
         def scenario():
             self.collect(*self.texts)
             self.process(self.session)
-            for card in self.cards('ready'):
-                self.process(self.brain, card, self.texts[1:])
+            self.workers(self.texts[1:])
 
         self.sweep(scenario, {'Ledger.decline', 'Ledger.confirm', 'Board.block_task'}, refuse=(self.texts[1:],))
 
-    def disrupted(self, rounds=watch.REPORT_AFTER + 2):
-        self.collect(self.texts[0])
+    def disrupted(self, rounds):
+        self.collect(*self.texts)
         self.process(self.session)
         for _ in range(rounds):
             for card in self.cards('ready'):
@@ -268,32 +292,26 @@ class CrashPointTest(CrashCase):
             self.later()
         self.cloud.faults.clear()
 
-    def test_disruption_its_one_message_and_the_recovery(self):
-        def scenario():
-            self.disrupted()
-            self.assertEqual(len(self.messages()), len(self.accepted))
-
+    def test_disruption_its_message_and_the_recovery(self):
         self.texts = FINDINGS[:1]
-        self.sweep(scenario, {'Ledger.fail', 'Board.schedule_task', 'Board.review', 'Board.add_notify_sub', 'Board.block_task',
-                              'Board.remove_notify_sub', 'Board.complete_task'})
+        self.sweep(lambda: self.disrupted(3), {
+            'Ledger.fail', 'Board.schedule_task', 'Ledger.assess', 'Board._report', 'Board.add_notify_sub', 'Board.block_task',
+            'Ledger.reported', 'Board.remove_notify_sub', 'Board.complete_task', 'Ledger.ended', 'Ledger.checked'})
 
-    def test_last_attempt_after_the_timer_has_ended(self):
-        def scenario():
-            self.disrupted(len(delivery.RETRY_DELAYS) + 2)
-            while self.texts[1] not in self.accepted:  # Only a save shows that saving works again.
-                self.collect(self.texts[1])
-            self.process(self.session)
+    def test_every_attempt_fails_and_a_person_sends_again(self):
+        self.doCleanups()
+        self.attempts = 2  # Reaches the same limit as eight, in a quarter of the time.
+        self.setUp()
+        self.texts = FINDINGS[:1]
+        self.sweep(lambda: self.disrupted(delivery.MAX_ATTEMPTS + 1), {'Ledger.release', 'Board.unblock_task'})
 
-        self.sweep(scenario, {'Board.unblock_task'})
-
-    def closed_early(self, moment):
+    def stopped_early(self, moment, stop):
         self.collect(*self.texts)
         self.process(self.session)
         for card in self.cards('ready'):
             self.kill(card, self.publish, 'create', moment)
             self.now += 1000
-            with closing(self.board.connect()) as db:
-                self.board.complete_task(db, card)
+            stop(card)
             self.nothing_is_hidden()
         self.process(self.session)
 
@@ -301,7 +319,16 @@ class CrashPointTest(CrashCase):
         for moment in ('before', 'after'):
             self.doCleanups()
             self.setUp()
-            self.sweep(lambda moment=moment: self.closed_early(moment), {'Ledger.inherit'}, refuse=((), self.texts))
+            self.sweep(lambda moment=moment: self.stopped_early(moment, self.close_outside), {'Board.resend', 'Ledger.release'})
+
+    def test_card_deleted_during_a_write(self):
+        def delete(card):
+            # Deleted before the outbox let go of the package: it gets a new card, and nothing is lost.
+            self.lost = len(self.book.card(card)) if self.book.path.exists() else 0
+            self.assertTrue(self.lost == len(self.texts) or auto.Outbox(self.root).pending())
+            self.board.delete(card)
+
+        self.sweep(lambda: self.stopped_early('after', delete), {'Ledger.assess', 'Ledger.reported'})
 
 
 if __name__ == '__main__':

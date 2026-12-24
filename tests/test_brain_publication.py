@@ -9,7 +9,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from central_brain import auto_observe as auto, brain_publication as brain
+from central_brain import auto_observe as auto, brain_publication as brain, delivery
 from central_brain.contracts import FeatureFlags
 from central_brain.observation_writer import ObservationError
 from central_brain.publisher_v2 import Publisher, managed_content
@@ -124,6 +124,7 @@ class BrainCardTest(unittest.TestCase):
         self.enterContext(patch.dict(sys.modules, {
             'hermes_constants': module('hermes_constants', get_hermes_home=lambda: self.home),
             'hermes_cli.profiles': module('hermes_cli.profiles', current_profile_name=lambda: self.profile),
+            'hermes_cli.kanban_db': module('hermes_cli.kanban_db', kanban_db_path=lambda: self.home / 'kanban.db'),
         }))
         self.enterContext(patch.dict('os.environ', {'HERMES_KANBAN_TASK': 't_fixture', 'HERMES_KANBAN_RUN_ID': '2',
                                                     'HERMES_KANBAN_CLAIM_LOCK': 'test-claim'}))
@@ -139,7 +140,7 @@ class BrainCardTest(unittest.TestCase):
         cards = {}
         outbox.flush('binding', cards.setdefault)
         key, body = next(iter(cards.items()))
-        self.task = SimpleNamespace(id='t_fixture', idempotency_key=key, body=body, assignee='brain', title=auto.TITLE, status='running',
+        self.task = SimpleNamespace(id='t_fixture', idempotency_key=key, body=body, assignee='brain', title=auto.TITLE, status='running', created_at=1,
                                     model_override=None, provider_override=None, current_run_id=2, claim_lock='test-claim')
 
     def test_card_to_observation_to_verified_receipt_never_writes_raw_text(self):
@@ -217,7 +218,9 @@ class BrainCardTest(unittest.TestCase):
             ):
                 # The model and the status get the reason code, never the exception.
                 with self.assertRaises(SearchFailure) as failure:
-                    brain._publish(self.home, self.config, 'fixture-generation', self.task, self.args, lambda: True)
+                    _, text = auto.package(self.task)[1][0]
+                    brain._publish(self.home, delivery.Ledger(self.home), self.config, 'fixture-generation', self.task, 'd' * 64, text,
+                                   self.args['node'], None, lambda: True)
                 self.assertEqual(failure.exception.args, ('incomplete_search',))
                 self.assertEqual(json.loads(brain.handle(self.args)),
                                  {'result': 'failed', 'reason': 'incomplete_search'})

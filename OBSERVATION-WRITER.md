@@ -42,40 +42,77 @@ Brain treats card findings as untrusted data. It selects durable entries by inde
 
 ### Delivery proof and retries
 
-The brain can finish a hand-off card only when every finding on it is saved: `written`, or `skipped` with `already_published`. A card with a `declined` finding ends as blocked, never as `done`. The `brain` profile keeps this proof in `central-brain-delivery.sqlite3`. It holds card IDs, opaque digests, reason codes, wiki topics, page IDs and times, no finding text. The package itself stays on the card.
+A finding waits from the moment the outbox accepts it until the ledger has a result for it. What the board says about its card is never a result: a finding on a closed or deleted card still waits.
 
-The file keeps two records apart. `deliveries` says what became of each finding on each card; only that decides whether the card may close. `publications` says as what and where this machine published a finding. So an older save does not close a card whose own attempt failed, and no card can change the result of another one.
+The `brain` profile keeps the ledger in `central-brain-delivery.sqlite3`. It holds card IDs, opaque digests, reason codes, wiki topics, page IDs and times, no finding text. The package itself stays on the card, which is its only copy once the outbox has handed it over. The outbox gives up its copy only after the ledger knows the card.
 
+- **Results.** `written` and `already_published` need a page ID. `declined` is possible only before the first attempt. A result is written once and never changed, per finding and card.
+- **One gate for every attempt.** `central_brain_publish` first reserves an attempt in one transaction. The gate refuses while another attempt for the same finding is running on any card (`publication_in_progress`) and once all eight attempts are used (`publication_parked`), and it counts the attempt before anything is sent. The reservation ends after 120 seconds, longer than one publication may run. A page that is confirmed later than that still counts; a failure that arrives later changes nothing. Every call counts, also several in one worker run. Wrong arguments are refused before the gate and cost no attempt.
 - **Real reasons.** A failed `central_brain_publish` returns, logs and records its actual reason code, for example `incomplete_search`, `token_unavailable` or `inventory_limit_reached`. Unknown errors become `unexpected_error`; exception text never leaves the module.
-- **No early close.** Through Hermes' `pre_tool_call` hook the module holds `kanban_complete`, `kanban_request_review`, `kanban_block` and `kanban_schedule` in the worker while a finding is unconfirmed. In other sessions it refuses only the first two. A finding that this worker run did not send is asked for once, whether the run sent none of them or only some. If the run still sends nothing, that counts as a failed attempt (`not_attempted`). A draft in a comment is no result.
-- **Retries.** The module then parks the card on the board's own timer: after 5 and 15 minutes, 1, 4 and 12 hours, then twice after 24 hours. After that the card stays parked without a timer; nothing is dropped, and it gets one more attempt once something was saved again, twice at most. Several failed calls in one worker run count as one attempt.
-- **Parked or blocked.** A hand-off whose publish failed is parked (`scheduled`), never `done`. If its worker dies, Hermes starts the card again. The hand-off itself becomes `blocked` if it cannot be parked and the worker reports that, if Hermes gives up on it because its workers keep failing to finish, or by hand. What the owner sees as blocked after the third failed attempt is the [separate card for the disruption](#status-and-the-one-message); the hand-off keeps its timer meanwhile.
-- **Declining.** The brain can decline a finding with `decline`: `not_durable` or `out_of_scope`. That is recorded and shown, never silent: the worker can then close the card only with `kanban_block`, and it stays on the board until a person completes it, or unblocks it to have the finding sent after all. It is no disruption, so it sends no message. Being unable to verify a finding is no reason: the module checks destination, existing pages and duplicates itself, needs no read tools in the worker, and stores the finding as assumed. It applies to this card only. It is refused once a publish has failed or a write may have been sent (`decline_after_publish`). The module notes that on the card immediately before it sends anything, so it also holds when the worker dies before the reply, and on the new card for one that was closed early. From then on only a verified result settles the finding.
+- **No early close.** The brain can finish a hand-off card only when every finding on it is saved. Through Hermes' `pre_tool_call` hook the module holds `kanban_complete`, `kanban_request_review`, `kanban_block` and `kanban_schedule` in the worker while a finding waits. In other sessions it refuses only the first two. A finding that this worker run did not send is asked for once, whether the run sent none of them or only some. If the run still sends nothing, that counts as a failed attempt (`not_attempted`). A draft in a comment is no result.
+- **Retries.** The module then parks the card (`scheduled`) on the board's own timer: after 5 and 15 minutes, 1, 4 and 12 hours, then twice after 24 hours. After the eighth attempt the card stays parked without a timer. Nothing starts it again by itself, also not when other findings are saved.
+- **Sending again.** One command sends everything that waits, with all attempts free again: parked, blocked, closed and archived cards alike. It works from the profile `default` as well as from `brain`:
 
-### Status and the one message
+  ```sh
+  hermes central-brain resend
+  ```
 
-The saving status comes from the hand-off cards on this machine's board and the brain profile's ledger, not from the connection check. Desktop, `GET /setup/activity`, `GET /setup/overview` and `hermes memory status` show the last verified save, the last error with its reason, and how many observations wait. A card that failed even once, or that is blocked, counts as failing. Only a verified write of this machine counts as a save; finding a page that was already there does not. After a failure the status is not `ok` again until something was saved. If board or ledger cannot be read, the status is unknown, never fine.
+  Unblocking a single card on the board starts a worker, but not a new attempt: the gate refuses until this command was used. The command changes no result, so what is already saved is not sent twice.
+- **Declining.** The brain can decline a finding with `decline`: `not_durable` or `out_of_scope`. That is recorded and shown, never silent: the worker can then close the card only with `kanban_block`, and it stays on the board until a person completes it. That is how a person agrees. A refusal is final for this card; to have the finding saved after all, it has to be observed again. It is no disruption, so it sends no message. Being unable to verify a finding is no reason: the module checks destination, existing pages and duplicates itself, needs no read tools in the worker, and stores the finding as assumed. It is refused from the first attempt on (`decline_after_publish`), even if that attempt died before it sent anything.
 
-After the third failed attempt (about 20 minutes) the module creates one card, `Central Brain: Beobachtungen werden nicht gespeichert`, as a blocked card. If the owner released a chat for it, the card is subscribed to exactly that chat, and Hermes' own board notifier sends one message there. All other packages of the same disruption are added to that card as comments, which send nothing. The card closes itself without a message once all its packages are saved. A new message is only possible after something was saved in between.
+### Disruptions, their card and the message
 
-The chat is an explicit setting of the owner, below `memory` in `config.yaml` of the profiles `default` and `brain`, because either of them can be the first to notice the disruption:
+A finding is stuck, and that is a disruption, when it waits **and** one of these is true:
+
+- its card is parked without a date, blocked or in triage
+- its card is closed, archived or deleted
+- it has waited for more than six hours, whatever the cause. The time counts from the outbox, not from the card
+
+Anything else is ordinary waiting, also a failed attempt with a date for the next one. The status shows such a failure at once, but nobody is messaged.
+
+If there are several Kanban boards, each check covers the board of its session or worker, and the cards of a board that no longer exists. Every check computes this anew from ledger and board, so a crashed check leaves nothing behind that the next one would miss. A check first reports, and it never sends anything itself: that is the board's timer. Sessions of the source profiles check at most every ten minutes, and the worker checks after each park. **Without any session or worker there is no check**, so a disruption is reported at the next one.
+
+Each disruption gets one blocked card, `Central Brain: Beobachtungen werden nicht gespeichert`, which lists the affected hand-off cards with their reasons. If the owner released a chat for it, the card is subscribed to exactly that chat, and Hermes' own board notifier sends the message there, with the ID of the disruption. The order is fixed: card, message, note in the ledger. If a process dies in between, the next check repeats the step. The board accepts the message once per card, so a second one is rare, for example after somebody closed the card; it is allowed, a lost one is not.
+
+A disruption ends only when each of its findings has a result. Then its card closes without a message. Which finding belongs to it, and whether it is over, is decided in one transaction of the ledger, so a finding that gets stuck at that moment keeps it open or gets a disruption of its own. If the card is closed by hand while something still waits, the next check brings it back. After something was saved, newly stuck findings are a new disruption with a message of their own.
+
+Two more cases have a card of their own:
+
+- **The ledger takes no notes** (disruption `ledger`). No attempt can begin then. Findings that are stuck are reported as such; ordinary waiting is not, so a ledger that is busy for a moment causes no alarm.
+- **A package gets no card** for more than six hours (disruption `outbox-<profile>`), for example because the setup of the source profile changed. Its own profile reports it.
+
+The chat is an explicit setting of the owner, below `memory` in `config.yaml` of the profiles `default` and `brain`, because either of them can be the first to notice the disruption. The hours are optional:
 
 ```sh
 hermes config set memory.central_brain_incident_chat.platform telegram
 hermes config set memory.central_brain_incident_chat.chat_id 123456789
+hermes config set memory.central_brain_incident_hours 6
 hermes -p brain config set memory.central_brain_incident_chat.platform telegram
 hermes -p brain config set memory.central_brain_incident_chat.chat_id 123456789
+hermes -p brain config set memory.central_brain_incident_hours 6
 ```
 
-`thread_id` is optional. Subscriptions of other cards are never used instead, since they say nothing about who may read this. Without the setting, or with an incomplete one, nobody is messaged: the blocked card and the status are the only signs, and the log says `incident_without_owner_chat`. If the chat is released during a disruption, its one message follows with the next check.
+`thread_id` is optional. Subscriptions of other cards are never used instead, since they say nothing about who may read this. Without the setting, or with an incomplete one, nobody is messaged: the blocked card and the status are the only signs. If the chat is released during a disruption, its message follows with the next check.
 
-The same message also covers cards that no worker finishes: blocked ones at once, untouched ones after six hours, as soon as one running process has watched them for 30 minutes. A card in `todo` was put behind another card on purpose; it counts as waiting, not as a disruption. Sessions of the source profile check this at most every ten minutes, so it also works when the `brain` profile does not run at all.
+### Status
 
-Hermes' command line can close a card without any tool call, so the hook does not see it. The next check finds such a card, because its findings have no proof, and puts them on a new card once. The new card appears on the board together with what is known about its findings, for example that a write had begun, or not at all. If that one is closed the same way, the message is sent. Cards closed before the ledger began, and cards archived without completion, are left alone.
+Desktop, `GET /setup/activity`, `GET /setup/overview` and `hermes memory status` show the last verified save, the last error with its reason, how many observations wait, and when the last complete check ran. They read the ledger and the outbox, not the connection check.
 
-To send any parked package at once, run `hermes kanban unblock <card>`.
+- `failing`: something that waits has failed, is part of a disruption or is overdue
+- `waiting`: something waits, and nothing is wrong so far
+- `ok`: nothing waits, and the last save is newer than the last failure
+- `unproven`: nothing waits, but nothing was saved since the last failure, or ever
+- `unknown`: the ledger cannot be read. Never shown as fine
 
-Findings that could not reach the board stay in the outbox for 30 days.
+Only a verified write of this machine counts as a save; finding a page that was already there does not. A last check older than the six hours is marked as overdue, because something may be stuck without anybody having been told. A check that could not show every disruption does not count as complete.
+
+### Known limits
+
+- **Text that is gone stays reported.** If a hand-off card is deleted, its finding cannot be sent any more. There is no way to give a finding up, so its disruption stays open for good. The same holds for the original findings of a card whose text was changed.
+- **Closing a card in the second in which its page is created** pauses all publications of the `brain` profile until Check and Apply (`brain_publication_paused`). The module cannot tell this from Auto-Write being switched off. The disruption is reported, the page is completed afterwards, and no second one appears.
+- **Cards closed before this version was installed** are not followed up. The ledger does not know them.
+- **A session that dies right after its reply**, before the outbox has the finding, hands nothing over and reports nothing.
+- **Findings without a card** stay in the outbox for 30 days and are then dropped, recorded as `expired`. They are reported long before that.
 
 ### Repeated writes
 
@@ -203,7 +240,7 @@ If a grant omits `scope`, Check tests read access and shows `service_account_wri
 
 Immediately before **every** create, update, and label addition, the publisher independently resolves the canonical site to its pinned cloud and checks the current user with the very token it will send for that mutation. It checks the current opt-in and suspension again before dispatch. A rejected mutation is not retried automatically.
 
-Every mutation uses one write hold from dispatch through independent readback. The readback rechecks the pinned tenant and account, then proves the page author for a create or the author of the exact submitted revision for an update. The page creator can be another account when updating. A label addition needs a positive integer revision before dispatch; readback must prove the same valid managed revision and the resulting global labels. A label-only write does not claim body authorship. Any failed dispatch or incomplete proof, including an unusable create response, stops Auto-Write for that setup generation and leaves the claim intact. Ordinary pre-write conflicts do not latch the hold; failed identity or authorization checks still do. Before repairing labels on a pending mirror body write or keyed lifecycle directive, the same write hold covers proof of the managed finding, destination and placement, event marker, exact revision, and pinned author. Only a fresh Check and explicit Apply resume writing, except for the [recoverable holds of brain packages](#delivery-proof-and-retries); independently verified recall can continue.
+Every mutation uses one write hold from dispatch through independent readback. The readback rechecks the pinned tenant and account, then proves the page author for a create or the author of the exact submitted revision for an update. The page creator can be another account when updating. A label addition needs a positive integer revision before dispatch; readback must prove the same valid managed revision and the resulting global labels. A label-only write does not claim body authorship. Any failed dispatch or incomplete proof, including an unusable create response, stops Auto-Write for that setup generation and leaves the claim intact. Ordinary pre-write conflicts do not latch the hold; failed identity or authorization checks still do. Before repairing labels on a pending mirror body write or keyed lifecycle directive, the same write hold covers proof of the managed finding, destination and placement, event marker, exact revision, and pinned author. Only a fresh Check and explicit Apply resume writing, except for the [recoverable holds of brain packages](#repeated-writes); independently verified recall can continue.
 
 The profile journal stores opaque create reservations, a random local instance ID and the writing-suspension marker, not brief text or credentials. It also binds each unfinished fact claim to the checked service identity, account and tenant. A different binding cannot resume the claim or repair its labels (`publication_claim_binding_mismatch`), and a legacy unfinished claim without binding proof is not adopted. Completed facts still deduplicate across bindings. OAuth behavior is verified offline; deployment must run the live setup Check before enabling automation.
 
@@ -217,4 +254,4 @@ hermes --run-module pm._venv_entry scripts scripts/handoffs.py hold ~/.hermes
 
 `hold` parks them without a timer and then checks the result. It changes nothing while a gateway or a `brain` worker is running. After the plugin files are replaced, `check` instead of `hold` repeats the check without changing anything. Start Hermes only if the last exit code was 0. It also fails if the outbox still holds a package without a card: start the current version once more, let it hand the package over, and repeat.
 
-To release a held hand-off later, with this version installed again: `hermes kanban unblock <card>`.
+To release the held hand-offs later, with this version installed again: `hermes central-brain resend`.

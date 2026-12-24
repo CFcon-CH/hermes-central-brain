@@ -11,6 +11,7 @@ from contextlib import closing, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial, wraps
+from pathlib import Path
 from threading import Lock
 from time import monotonic
 from types import ModuleType
@@ -272,26 +273,31 @@ def board_run(author_id):
             and current_profile_name() == KANBAN_PROFILE)
 
 
-def board_path():
+def board_path(board=None):
     from hermes_cli.kanban_db import kanban_db_path
 
-    return kanban_db_path().resolve()
+    return Path(board or kanban_db_path()).resolve()
 
 
-def create_card(key, body, *, board=None, before_create=lambda: None):
+def create_card(key, body, *, board=None, before_create=lambda: None, since=None):
     from hermes_cli import kanban_db
     from hermes_cli.kanban_db_connect import connect
 
-    with closing(connect(board)) as db, kanban_db.write_txn(db):
-        # The native idempotency check excludes archived rows. A retry after a
-        # successful external commit must also reuse those, without redispatch.
-        row = db.execute('SELECT id FROM tasks WHERE idempotency_key=? ORDER BY created_at, id LIMIT 1',
-                         (key,)).fetchone()
-        if row:
-            return row[0]
-        before_create()
-        return kanban_db.create_task(db, title=TITLE, body=body, assignee='brain',
-                                     workspace_kind='scratch', idempotency_key=key)
+    from . import delivery
+
+    with closing(connect(board)) as db:
+        with kanban_db.write_txn(db):
+            # The native idempotency check excludes archived rows. A retry after a
+            # successful external commit must also reuse those, without redispatch.
+            row = db.execute('SELECT id FROM tasks WHERE idempotency_key=? ORDER BY created_at, id LIMIT 1',
+                             (key,)).fetchone()
+            if row is None:
+                before_create()
+            card = row[0] if row else kanban_db.create_task(db, title=TITLE, body=body, assignee='brain',
+                                                            workspace_kind='scratch', idempotency_key=key)
+        # Before the outbox gives up its copy: from here on the ledger knows what waits, even if the card disappears.
+        delivery.register(kanban_db.get_task(db, card), since, board)
+    return card
 
 
 class Outbox(Journal):
@@ -375,9 +381,14 @@ class Outbox(Journal):
             return sum(len(json.loads(payload)['findings'])
                        for payload, in db.execute('SELECT payload FROM packages WHERE payload IS NOT NULL AND scope IS NOT NULL'))
 
-    def still_pending(self, key):
+    def pending(self, before=float('inf')):
+        """``{key: since}`` of the packages that have waited for the board since before then."""
+        if not self.path.exists():
+            return {}
         with self.transaction() as db:
-            return db.execute('SELECT 1 FROM packages WHERE key=? AND payload IS NOT NULL', (key,)).fetchone() is not None
+            self._prepare(db)
+            return dict(db.execute('SELECT key, created FROM packages WHERE payload IS NOT NULL AND scope IS NOT NULL AND created < ?',
+                                   (before,)))
 
 
 @dataclass
@@ -487,11 +498,11 @@ class Collection:
                 def check():
                     # Redo the consent check after acquiring the native board's
                     # write lock, without taking the config lock around SQLite.
-                    if not self.outbox.still_pending(key) or self.state() is not True:
+                    if key not in self.outbox.pending() or self.state() is not True:
                         raise ObservationError('handoff_deferred')
 
                 if create is None:
-                    create_card(key, body, board=board, before_create=check)
+                    create_card(key, body, board=board, before_create=check, since=self.outbox.pending().get(key))
                 else:
                     check()
                     create(key, body)

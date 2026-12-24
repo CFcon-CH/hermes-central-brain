@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from central_brain import auto_observe as auto
+from central_brain import auto_observe as auto, delivery
 from central_brain.contracts import ConfigV2
 from central_brain.onboarding import SetupError
 from test_auto_observe import SUBSTANTIAL, FINDING, candidate
@@ -342,8 +342,8 @@ class BoardGuardTest(unittest.TestCase):
             return 't_fixture'
 
         creator = Mock(side_effect=create)
-        kb = module('hermes_cli.kanban_db', create_task=creator, write_txn=lambda db: db)
-        with patch.dict(sys.modules, {'hermes_cli': module('hermes_cli', kanban_db=kb),
+        kb = module('hermes_cli.kanban_db', create_task=creator, write_txn=lambda db: db, get_task=lambda db, card: card)
+        with patch.object(delivery, 'register') as register, patch.dict(sys.modules, {'hermes_cli': module('hermes_cli', kanban_db=kb),
                                       'hermes_cli.kanban_db_connect': module('hermes_cli.kanban_db_connect', connect=connect)}):
             self.assertEqual(auto.create_card('key', 'approved body', board=path), 't_fixture')
             self.assertEqual(auto.create_card('key', 'approved body', board=path), 't_fixture')
@@ -353,3 +353,4 @@ class BoardGuardTest(unittest.TestCase):
         self.assertEqual(creator.call_args.kwargs, {'title': auto.TITLE, 'body': 'approved body', 'assignee': 'brain',
                                                    'workspace_kind': 'scratch', 'idempotency_key': 'key'})
         creator.assert_called_once()
+        self.assertEqual([call.args for call in register.call_args_list], [('t_fixture', None, path)] * 2, 'Also after a lost acknowledgement')

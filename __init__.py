@@ -33,7 +33,7 @@ from .central_brain.wizard_v2 import terminal_setup
 WRITER_TASK = 'central_brain_observation_writer'
 RANKER_TASK = 'central_brain_ranker'
 MIRROR_QUEUE_LIMIT = 16
-SAVING = {'ok': 'working', 'waiting': 'observations are waiting', 'failing': 'failing, will be sent again',
+SAVING = {'ok': 'working', 'waiting': 'observations are waiting', 'failing': 'failing, some observations are not saved yet',
           'unproven': 'not proven yet', 'unknown': 'status unavailable'}
 logger = logging.getLogger(__name__)
 
@@ -91,7 +91,6 @@ class CentralBrain(MemoryProvider):
                                   enabled=config.features.recall, timeout=config.recall_timeout_seconds,
                                   primary=kwargs.get('agent_context', 'primary') == 'primary', site=config.target.site,
                                   report=partial(activity.recall, scope.profile_home, self._activity_key, config.target.site))
-        self._start_ledger()
         queue_binding = activity.binding_key(scope, config.target, None)
         self._collection = auto_observe.Collection(home, queue_binding, self._collection_state, self._record_collection,
                                                    eligible=self._collection_eligible,
@@ -302,15 +301,6 @@ class CentralBrain(MemoryProvider):
         if self._collection is not None and get_hermes_home().resolve() == self._collection.outbox.path.parent:
             self._collection.flush(spawn=spawn)
 
-    @staticmethod
-    @auto_observe.best_effort('ledger_start_failed')
-    def _start_ledger():
-        """From the first brain session on, a card closed without proof is recognized as such."""
-        from hermes_cli.profiles import current_profile_name
-
-        if current_profile_name() == delivery.BRAIN:
-            delivery.ledger().start()
-
     @auto_observe.best_effort('review_start_failed')
     def _review_deliveries(self):
         """Notice stuck packages from the source side too, for the case that no brain worker runs at all."""
@@ -369,11 +359,13 @@ class CentralBrain(MemoryProvider):
             return {'configuration': 'missing or invalid; run the setup wizard'}
         status = 'needs attention' if _suspended(get_hermes_home()) else 'configured'
         saving = watch.status(get_hermes_home(), cfg.target)
-        success, failure = saving['last_success'], saving['last_failure']
+        success, failure, check = saving['last_success'], saving['last_failure'], saving['last_check']
         return {'recall_opt_in': cfg.features.recall, 'auto_write_opt_in': cfg.write_enabled, 'connection': status,
                 'saving': SAVING[saving['state']], 'observations_waiting': 'unknown' if saving['waiting'] is None else saving['waiting'],
                 'last_saved': success['time'] if success else 'nothing recorded yet',
-                'last_save_error': f"{failure['time']} ({failure['reason']})" if failure else 'none recorded'}
+                'last_save_error': f"{failure['time']} ({failure['reason']})" if failure else 'none recorded',
+                'last_delivery_check': check['time'] + (' (overdue, stuck observations may be unreported)' if check['late'] else '')
+                if check else 'none yet'}
 
     def post_setup(self, hermes_home: str, config: dict) -> None:
         home = Path(hermes_home).resolve()

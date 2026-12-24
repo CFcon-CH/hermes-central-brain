@@ -4,6 +4,7 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import sys
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -71,7 +72,7 @@ def verify_parking(home, board):
         kanban_db.recompute_ready(db)
         assert kanban_db.get_task(db, card).status == 'ready', 'The board timer must start the next attempt'
     digest, = delivery.package_digests(task)
-    delivery.Ledger(home).confirm(card, digest, '1', seen=False)
+    delivery.Ledger(home).confirm(card, digest, None, '1', seen=False)
     with closing(connect(board)) as db:
         claim = kanban_db.claim_task(db, card, expect_assignee='brain')
     with patch.dict(os.environ, {'HERMES_PROFILE_NAME': 'brain', 'HERMES_KANBAN_TASK': card,
@@ -114,55 +115,45 @@ def verify_no_publish_call(home, board):
         with closing(connect(board)) as db:
             return card, replies, kanban_db.get_task(db, card).status
 
-    def packages():
-        with closing(connect(board)) as db:
-            book = delivery.Ledger(home)
-            return {package.card: package for package in watch._packages(db, kanban_db, book.cards(), book.started_at())}
+    def waiting(card):
+        return [row for row in delivery.Ledger(home).waiting() if row['card'] == card]
 
     done = ('kanban_complete', {'summary': 'Draft stored.', 'metadata': {}})
     with patch.object(plugins, '_dispatch_pre_tool_call_hooks', return_value=(None, None)):
         early, replies, status = run('6', done)
     assert json.loads(replies[0]).get('ok') and status == 'done', (replies, status)
-    assert (packages()[early].status, packages()[early].waiting) == ('done', 3), packages()
+    assert len(waiting(early)) == 3, waiting(early)
 
-    def reissued():
-        with closing(connect(board)) as db:
-            body = kanban_db.get_task(db, early).body
-            return [tuple(row) for row in db.execute('SELECT id, status FROM tasks WHERE body=? AND id != ?', (body, early))]
-
-    with closing(connect(board)) as db:
-        digest = delivery.package_digests(kanban_db.get_task(db, early))[0]
-    delivery.Ledger(home).commit_to(early, digest, None)  # As if the worker had died during this write.
-    inherit = delivery.Ledger.inherit
-
-    def dies(book, *cards):
-        seen.append(reissued())
-        inherit(book, *cards)
-        raise KeyboardInterrupt
-
-    seen = []
     with patch.dict(os.environ, {'HERMES_PROFILE_NAME': 'brain'}):
-        with patch.object(delivery.Ledger, 'inherit', dies):
-            try:
+        watch.review()
+        with closing(connect(board)) as db:
+            incident = watch._incident_card(db, waiting(early)[0]['incident'])
+            assert incident['status'] == 'blocked' and f'- {early}: ' in incident['body'], tuple(incident)
+            # Closed by a person although something waits, once also after an unblock: it comes back and nobody starts it.
+            for unblock in (False, True):
+                if unblock:
+                    assert kanban_db.unblock_task(db, incident['id'])
+                assert kanban_db.complete_task(db, incident['id'], summary='fixture')
                 watch.review()
-            except KeyboardInterrupt:
-                seen.append(reissued())
-        assert seen == [[], []] and packages()[early].waiting == 3, 'The new card must not be visible before its state is stored'
-        watch.review()
-        watch.review()
-    again = reissued()
-    assert [status for _, status in again] == ['ready'], again
-    states = delivery.Ledger(home).cards()[again[0][0]]
-    assert {key: row['state'] for key, row in states.items()} == {digest: 'sending'}, states
+                kanban_db.recompute_ready(db)
+                again = kanban_db.get_task(db, incident['id'])
+                assert (again.status, again.completed_at) == ('blocked', None), again
+        sent, gone = watch.resend()
+    assert early in sent and gone == [], (sent, gone)
+    with closing(connect(board)) as db:
+        kanban_db.recompute_ready(db)
+        claim = kanban_db.claim_task(db, early, expect_assignee='brain')
+        assert claim is not None and claim.completed_at is None, 'The closed card must be sendable again'
+        assert kanban_db.block_task(db, early, reason='fixture', expected_run_id=claim.current_run_id)
 
     card, replies, status = run('7', done, done)
     assert 'index 0, index 1, index 2' in replies[0] and 'geparkt' in replies[1] and status == 'scheduled', (replies, status)
-    assert (packages()[card].waiting, packages()[card].failure) == (3, 'not_attempted'), packages()
+    assert [row['failure'] for row in waiting(card)] == ['not_attempted'] * 3, waiting(card)
     blocked = ('kanban_block', {'reason': 'No read tools.', 'kind': 'needs_input'})
     _, replies, status = run('8', blocked, blocked)
     assert 'index 0' in replies[0] and 'geparkt' in replies[1] and status == 'scheduled', (replies, status)
     print(f'Native tools: {card} without any publish call is parked with 3 waiting findings; {early}, closed without the gate, '
-          f'still counts as undelivered and is issued once more as {again[0][0]}')
+          f'still counts as undelivered, is reported on {incident["id"]} and starts again by hand')
 
     decline = [(brain_publication.TOOL, {'index': index, 'decline': 'not_durable'}) for index in range(3)]
     refusing, replies, status = run('9', *decline, done, blocked)
@@ -196,28 +187,31 @@ def verify_incident(home, board):
             return incidents, [event for card in incidents for event in unseen_events_for_sub(
                 db, task_id=card, kinds=('completed', 'blocked', 'status', 'unblocked', 'archived'), **chat)[1]]
 
+    book, now = delivery.Ledger(home), time.time
     with patch.dict(os.environ, {'HERMES_PROFILE_NAME': 'brain'}):
-        for run in range(1, 6):
+        for run in range(5):
             for card, digest in zip(cards, digests):
-                delivery.Ledger(home).fail(card, digest, 'incomplete_search', str(run))
+                book.fail(book.begin(card, digest, str(run)), 'incomplete_search')
                 watch.review()
-            incidents, events = claimed()
-            with closing(connect(board)) as db:
-                assert all(row['chat_id'] == '4711' for card in incidents for row in list_notify_subs(db, card))
-            assert len(events) == len(incidents) == int(run >= watch.REPORT_AFTER), (run, incidents, events)
+            assert claimed() == ([], []), 'Waiting for the next attempt is no disruption'
+        with patch.object(time, 'time', lambda: now() + watch.LONGEST_WAIT + 60):
+            for _ in range(3):
+                watch.review()
+        incidents, events = claimed()
+        with closing(connect(board)) as db:
+            assert [row['chat_id'] for card in incidents for row in list_notify_subs(db, card)] == ['4711'], incidents
+            body = kanban_db.get_task(db, incidents[0]).body
+        assert len(events) == len(incidents) == 1 and all(f'- {card}: ' in body for card in cards), (incidents, events, body)
         assert events[0].kind == 'blocked' and events[0].payload['kind'] == 'needs_input', events
         # The card of the first check waits as well, so the message counts three.
-        assert events[0].payload['reason'] == watch.message('incomplete_search', 3), events
-        for digest, card in zip(digests, cards):
-            delivery.Ledger(home).confirm(card, digest, '1', seen=False)
-            with closing(connect(board)) as db:
-                assert kanban_db.complete_task(db, card, summary='fixture')
-        with closing(connect(board)) as db, kanban_db.write_txn(db):
-            db.execute('UPDATE tasks SET created_at=created_at - ? WHERE id=?', (watch.GRACE + 1, incidents[0]))
+        incident = book.waiting()[0]['incident']
+        assert events[0].payload['reason'] == watch.message(incident, dict.fromkeys('123', 'incomplete_search')), events
+        for row in book.waiting():
+            book.confirm(row['card'], row['digest'], None, '1', seen=False)
         watch.review()
         with closing(connect(board)) as db:
             assert kanban_db.get_task(db, incidents[0]).status == 'done' and not list_notify_subs(db, incidents[0])
-    print(f'Native board: ten failed attempts on two cards, one message on {incidents[0]}, closed silently after recovery')
+    print(f'Native board: ten failed attempts on two cards, one message on {incidents[0]} after the deadline, closed silently after recovery')
 
 
 def main():
@@ -232,7 +226,13 @@ def main():
         from agent.memory_provider import MemoryProvider
         from hermes_cli import kanban_db
         from hermes_cli.kanban_db_connect import connect
+        from hermes_cli.profiles import get_profile_dir
 
+        from central_brain import delivery
+
+        brain = get_profile_dir('brain')
+        assert brain.resolve().is_relative_to(home.resolve()), brain
+        brain.mkdir(parents=True)
         board = home / 'fixture.db'
         ids = []
         outbox = auto_observe.Outbox(home)
@@ -278,8 +278,10 @@ def main():
             assert task.body and finding in task.body and private not in task.body
             assert db.execute('select count(*) from tasks').fetchone()[0] == 1
         assert private.encode() not in outbox.path.read_bytes()
+        assert [row['card'] for row in delivery.Ledger(brain).waiting()] == ids[:1], 'Waits from the hand-over on'
         print(f'Native MemoryManager callback: {ids[0]}, brain, ready, no overrides, '
               'one row after external-commit retry; raw text absent')
+        os.environ['HERMES_PROFILE_NAME'] = 'brain'  # From here on this home is the brain profile's own.
         verify_parking(home, board)
         verify_incident(home, board)
         verify_no_publish_call(home, board)

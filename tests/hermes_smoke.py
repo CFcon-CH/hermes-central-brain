@@ -381,9 +381,11 @@ def native_auto_observe(manager, provider):
     from hermes_cli.kanban_db_connect import connect
     from hermes_cli.lifecycle import invoke_hook
     from hermes_cli.plugins import resolve_pre_tool_block
+    from hermes_cli.profiles import get_profile_dir
     from hermes_constants import get_hermes_home
     from tools.registry import registry
 
+    get_profile_dir('brain').mkdir(parents=True)  # Hand-offs are noted in its ledger.
     db = get_hermes_home() / 'auto-observe-fixture.db'
     finding = 'Verification gave the same result in both runs.'
     with patch.dict(os.environ, {'HERMES_KANBAN_DB': str(db)}), patch(

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from board_fixture import FINDINGS, BrainCase
 from central_brain import activity, brain_publication as brain, delivery
-from central_brain.observation_runtime import Journal
+from central_brain.observation_runtime import RESERVATION_SECONDS, Journal
 from central_brain.service_account import WireError
 
 FAILED_READ = ('search', 'before', WireError(500))
@@ -138,11 +138,59 @@ class DeliveryTest(BrainCase):
         self.assertEqual(sorted(page['title'] for page in self.cloud.created()),
                          sorted(text.rstrip('.') for text in FINDINGS[:2]))
 
-    def test_repeated_calls_in_one_run_count_as_one_attempt(self):
+    def test_every_call_passes_the_one_gate_and_none_passes_after_the_last_attempt(self):
         card = self.card()
-        self.cloud.faults.extend([FAILED_READ] * 5)
-        self.worker(card, *[self.publish] * 5, self.close)
-        self.assertEqual(self.board.task(card).scheduled_until, int(self.now + delivery.RETRY_DELAYS[0]))
+        self.cloud.faults.extend([FAILED_READ] * delivery.MAX_ATTEMPTS)
+        *results, closed = self.worker(card, *[self.publish] * (delivery.MAX_ATTEMPTS + 2), self.close)
+        self.assertEqual([result['reason'] for result in results],
+                         ['read_unavailable'] * delivery.MAX_ATTEMPTS + ['publication_parked'] * 2)
+        self.assertEqual(self.cloud.faults, [], 'The refused calls sent nothing')
+        self.assertIn('Kein weiterer automatischer Termin', closed)
+        # Whoever wakes the card now, by a stale decision or by hand on the board: nothing is sent.
+        self.now += 90_000
+        self.wake(card)
+        refused, parked = self.worker(card, self.publish, self.close)
+        self.assertEqual(refused['reason'], 'publication_parked')
+        self.assertIn('Kein weiterer automatischer Termin', parked, 'Not asked to send what the gate refuses')
+        self.assertEqual(self.cloud.created(), [])
+
+    def test_gate_admits_one_attempt_at_a_time_for_the_same_finding_on_any_card(self):
+        book, digest = delivery.Ledger(self.home), 'd' * 64
+        for card in ('t_1', 't_2'):
+            book.register(card, [digest], self.now)
+        first = book.begin('t_1', digest, '1')
+        for card in ('t_1', 't_2'):
+            with self.assertRaisesRegex(brain.ObservationError, 'publication_in_progress'):
+                book.begin(card, digest, '2')
+        self.assertEqual([book.card(card)[digest]['attempts'] for card in ('t_1', 't_2')], [1, 0])
+        self.now += RESERVATION_SECONDS + 1
+        second = book.begin('t_1', digest, '3')
+        self.assertNotEqual(first, second)
+        self.assertEqual(book.card('t_1')[digest]['attempts'], 2)
+
+    def test_late_failure_changes_nothing_and_a_late_page_always_counts(self):
+        book, digest = delivery.Ledger(self.home), 'd' * 64
+        book.register('t_1', [digest], self.now)
+        late = book.begin('t_1', digest, '1')
+        self.now += RESERVATION_SECONDS + 1
+        book.fail(late, 'timeout')
+        self.assertIsNone(book.card('t_1')[digest]['failed_at'])
+        running = book.begin('t_1', digest, '2')
+        book.fail(late, 'timeout')
+        self.assertGreater(book.card('t_1')[digest]['expires'], self.now, 'The running attempt keeps its reservation')
+        book.confirm('t_1', digest, late, '12', seen=False)
+        book.confirm('t_1', digest, running, '13', seen=False)
+        row = book.card('t_1')[digest]
+        self.assertEqual((row['result'], row['page_id'], book.waiting()), ('written', '12', []))
+        with self.assertRaisesRegex(brain.ObservationError, 'publication_parked'):
+            book.begin('t_1', digest, '3')
+
+    def test_result_needs_a_page_unless_the_finding_was_declined(self):
+        book, digest = delivery.Ledger(self.home), 'd' * 64
+        book.register('t_1', [digest], self.now)
+        with self.assertRaisesRegex(brain.ObservationError, 'publication_journal_unavailable'):
+            book.confirm('t_1', digest, book.begin('t_1', digest, '1'), None, seen=False)
+        self.assertEqual(len(book.waiting()), 1)
 
     def test_lost_create_reply_is_reconciled_without_a_second_page(self):
         for error in (WireError(0), WireError(500), WireError(200)):
@@ -381,13 +429,12 @@ class DeliveryTest(BrainCase):
 
     def test_two_runs_with_different_choices_cannot_both_write(self):
         book = delivery.Ledger(self.home)
-        book.commit_to('t_1', 'd' * 64, 'first')
-        book.commit_to('t_2', 'd' * 64, 'first')
+        book.choose('d' * 64, 'first')
+        book.choose('d' * 64, 'first')
         for topic in (None, 'second'):
             self.assertEqual(book.choice('d' * 64, topic), 'first')
             with self.assertRaisesRegex(brain.ObservationError, 'publication_in_progress'):
-                book.commit_to('t_3', 'd' * 64, topic)
-        self.assertNotIn('t_3', book.cards(), 'The run that lost the choice has sent nothing')
+                book.choose('d' * 64, topic)
 
     def test_finding_that_reads_like_a_wiki_title_is_still_an_observation(self):
         text = 'Central Brain wiki: merges keep every earlier fact.'
@@ -432,13 +479,11 @@ class DeliveryTest(BrainCase):
         self.assertIn('read_unavailable', parked)
         self.assertEqual(self.board.task(failed).status, 'scheduled')
 
-    def test_later_failure_on_the_same_card_reopens_a_confirmed_finding(self):
-        card = self.card()
-        self.cloud.credentials_valid = True
-        written, failed, closed = self.worker(card, self.publish, lambda: (
+    def test_result_is_never_overwritten_and_needs_no_second_request(self):
+        written, again, closed = self.worker(self.card(), self.publish, lambda: (
             setattr(self.cloud, 'credentials_valid', False), self.publish())[1], self.close)
-        self.assertEqual((written['result'], failed['result']), ('written', 'failed'))
-        self.assertNotEqual(closed, 'closed')
+        self.assertEqual((written['result'], again['result'], again['page_id'], closed),
+                         ('written', 'skipped', written['page_id'], 'closed'))
 
     def test_every_run_that_sends_nothing_counts_as_an_attempt(self):
         card = self.card()
@@ -502,25 +547,25 @@ class DeliveryTest(BrainCase):
                 self.assertIn(result['result'], ('written', 'skipped'))
                 self.assertEqual((closed, self.holding(text)), ('closed', ['Central Brain wiki: export']))
 
-    def test_begun_write_replaces_an_earlier_question_or_refusal(self):
-        for name, earlier in (('asked for', self.close), ('declined', self.decline)):
-            with self.subTest(name=name):
-                self.setUp()
-                card = self.card()
-                self.assertTrue(self.kill(card, lambda: (earlier(), self.publish()), 'create', 'after'))
-                self.reclaim(card)
-                refused, still_open = self.worker(card, self.decline, self.close)
-                self.assertEqual(refused['reason'], 'decline_after_publish')
-                self.assertIn('index 0', still_open)
-                self.reclaim(card)
-                self.assertEqual((self.run_card(card)[1], len(self.cloud.created())), ('closed', 1))
+    def test_begun_write_after_a_question_cannot_end_as_a_refusal(self):
+        card = self.card()
+        self.assertTrue(self.kill(card, lambda: (self.close(), self.publish()), 'create', 'after'))
+        self.reclaim(card)
+        refused, still_open = self.worker(card, self.decline, self.close)
+        self.assertEqual(refused['reason'], 'decline_after_publish')
+        self.assertIn('index 0', still_open)
+        self.reclaim(card)
+        self.assertEqual((self.run_card(card)[1], len(self.cloud.created())), ('closed', 1))
 
-    def test_crash_before_any_write_still_allows_a_refusal(self):
+    def test_attempt_that_died_before_any_write_cannot_end_as_a_refusal_either(self):
+        # The gate cannot know how far the dead run came, so it does not guess.
         card = self.card()
         self.assertTrue(self.kill(card, self.publish, 'title', 'after'))
+        self.assertEqual(self.cloud.kinds['create'], 0)
         self.reclaim(card)
-        self.assertEqual(self.worker(card, self.decline, lambda: self.close('kanban_block'))[1], 'closed')
-        self.assertEqual((self.cloud.created(), self.cloud.kinds['create']), ([], 0))
+        self.assertEqual(self.worker(card, self.decline)[0]['reason'], 'decline_after_publish')
+        self.reclaim(card)
+        self.assertEqual((self.run_card(card)[1], len(self.cloud.created())), ('closed', 1))
 
     def test_refusal_on_another_card_leaves_a_begun_write_open(self):
         first, second = self.card(), self.card(key='b')
@@ -599,21 +644,16 @@ class DeliveryTest(BrainCase):
                 refused, = self.worker(card, lambda args=args: json.loads(brain.handle(args)))
                 self.assertEqual(refused, {'result': 'failed', 'reason': 'invalid_brain_selection'})
 
-    def test_person_decides_about_a_declined_finding(self):
-        for name, decision in (('accept', None), ('send it after all', self.publish)):
-            with self.subTest(name=name):
-                self.setUp()
-                card = self.card()
-                self.worker(card, self.decline, lambda: self.close('kanban_block'))
-                if decision is None:
-                    self.profile = 'default'
-                    self.assertIsNone(delivery.gate('kanban_complete', {'task_id': card}))
-                    continue
-                db = self.board.connect()
-                self.addCleanup(db.close)
-                self.assertTrue(self.board.unblock_task(db, card))
-                result, closed = self.worker(card, decision, self.close)
-                self.assertEqual((result['result'], closed, len(self.cloud.created())), ('written', 'closed', 1))
+    def test_refusal_is_final_and_a_person_closes_the_card(self):
+        card = self.card()
+        self.worker(card, self.decline, lambda: self.close('kanban_block'))
+        self.wake(card)
+        result, refused, _ = self.worker(card, self.publish, self.close, lambda: self.close('kanban_block'))
+        self.assertEqual(result, {'result': 'failed', 'reason': 'already_declined'})
+        self.assertIn('kanban_block', refused)
+        self.assertEqual((self.cloud.created(), delivery.Ledger(self.home).waiting()), ([], []))
+        self.profile = 'default'
+        self.assertIsNone(delivery.gate('kanban_complete', {'task_id': card}))
 
     def test_wrong_arguments_do_not_count_as_a_delivery_failure(self):
         card = self.card()

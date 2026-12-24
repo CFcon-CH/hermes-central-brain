@@ -30,16 +30,22 @@ class Board:
     """The handful of kanban_db calls the plugin makes, on a real SQLite file."""
 
     def __init__(self, path):
-        self.path = path
-        with closing(self.connect()) as db, db:
-            db.execute(f'CREATE TABLE tasks ({", ".join(COLUMNS)})')
-            db.execute('CREATE TABLE comments (task, author, body)')
-            db.execute('CREATE TABLE subs (task, platform, chat, mode, profile, created)')
-            db.execute('CREATE TABLE events (task, kind, reason)')
+        self.path, self.created = path, 0
+        self.create()
         self.runs = 0
 
-    def connect(self, _db_path=None, *, board=None):
-        db = sqlite3.connect(self.path, timeout=10)
+    def create(self):
+        with closing(self.connect()) as db, db:
+            db.execute(f'CREATE TABLE tasks ({", ".join(COLUMNS)})')
+            db.execute('CREATE TABLE subs (task, platform, chat, mode, profile, created)')
+            db.execute('CREATE TABLE task_events (task_id, kind, payload, created_at)')
+            # The notifier of the gateway: every block of a card is sent to the chats subscribed to it at that time.
+            db.execute('CREATE TABLE notified (task, reason)')
+            db.execute("CREATE TRIGGER notifier AFTER INSERT ON task_events WHEN NEW.kind='blocked' BEGIN "
+                       "INSERT INTO notified SELECT task, json_extract(NEW.payload, '$.reason') FROM subs WHERE task=NEW.task_id; END")
+
+    def connect(self, db_path=None, *, board=None):
+        db = sqlite3.connect(db_path or self.path, timeout=10)
         db.row_factory = sqlite3.Row
         return db
 
@@ -68,7 +74,8 @@ class Board:
                                                    (idempotency_key,)).fetchone()
             if known:
                 return known[0]
-            number = db.execute('SELECT count(*) FROM tasks').fetchone()[0] + 1
+            self.created += 1  # Like on the native board, the ID of a deleted card never comes back.
+            number = self.created
             status = 'blocked' if initial_status == 'blocked' else 'ready'
             db.execute('INSERT INTO tasks (id, title, body, assignee, status, created_by, created_at, idempotency_key) '
                        'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
@@ -99,32 +106,24 @@ class Board:
         # Like Hermes: an already blocked card is classified once, never re-typed.
         with self.write_txn(db):
             row = db.execute('SELECT status, block_kind FROM tasks WHERE id=?', (task_id,)).fetchone()
-            if row['status'] == 'blocked' and (kind is None or row['block_kind'] is not None):
+            if row['status'] not in ('ready', 'running', 'blocked') or row['status'] == 'blocked' and (
+                    kind is None or row['block_kind'] is not None):
                 return False
             db.execute("UPDATE tasks SET status='blocked', block_kind=? WHERE id=? AND (? IS NULL OR current_run_id=?)",
                        (kind, task_id, expected_run_id, expected_run_id))
             self.event(db, task_id, 'blocked', reason)
-            if kind == 'needs_input' and db.execute('SELECT 1 FROM subs WHERE task=?', (task_id,)).fetchone():
-                self.event(db, task_id, 'notified', reason)
         return True
 
     def complete_task(self, db, task_id, *, summary=None, expected_run_id=None):
         moved = self._move(db, task_id, ('running', 'ready', 'blocked', 'review'), run=expected_run_id, status='done',
-                           completed_at=int(time.time()), current_run_id=None, claim_lock=None)
+                           completed_at=int(time.time()), current_run_id=None, claim_lock=None, block_kind=None)
         if moved:
             self.event(db, task_id, 'completed', summary)
         return moved
 
     def event(self, db, task_id, kind, reason):
         with self.write_txn(db, allow_nested=True):
-            db.execute('INSERT INTO events VALUES (?, ?, ?)', (task_id, kind, reason))
-
-    def add_comment(self, db, task_id, author, body):
-        with self.write_txn(db, allow_nested=True):
-            db.execute('INSERT INTO comments VALUES (?, ?, ?)', (task_id, author, body))
-
-    def list_comments(self, db, task_id):
-        return [SimpleNamespace(**dict(row)) for row in db.execute('SELECT * FROM comments WHERE task=?', (task_id,))]
+            db.execute('INSERT INTO task_events VALUES (?, ?, ?, ?)', (task_id, kind, json.dumps({'reason': reason}), int(time.time())))
 
     def list_notify_subs(self, db, task_id=None):
         rows = db.execute('SELECT * FROM subs' + ('' if task_id is None else ' WHERE task=?'),
@@ -145,6 +144,10 @@ class Board:
             db.execute('DELETE FROM subs WHERE task=? AND platform=? AND chat=?', (task_id, platform, chat_id))
 
     # Test helpers below; the plugin never calls these.
+    def delete(self, task_id):
+        with closing(self.connect()) as db, db:
+            db.execute('DELETE FROM tasks WHERE id=?', (task_id,))
+
     def all(self, sql, *params):
         with closing(self.connect()) as db:
             return [dict(row) for row in db.execute(sql, params)]
@@ -180,9 +183,9 @@ class BrainCase(unittest.TestCase):
         self.generation = 'fixture-generation'
         self.now = float(int(time.time()))
         self.enterContext(patch.object(time, 'time', side_effect=lambda: self.now))
+        self.enterContext(patch.object(delivery, '_asked', set()))  # A real run has a process of its own.
         kanban = module('hermes_cli.kanban_db', **{name: getattr(self.board, name) for name in (
-            'write_txn', 'get_task', 'create_task', 'schedule_task', 'unblock_task', 'block_task', 'complete_task',
-            'add_comment', 'list_comments')}, kanban_db_path=lambda: self.board.path)
+            'write_txn', 'get_task', 'create_task', 'schedule_task', 'unblock_task', 'block_task', 'complete_task')}, kanban_db_path=lambda: self.board.path)
         notify = module('hermes_cli.kanban_db_notify', **{name: getattr(self.board, name) for name in (
             'list_notify_subs', 'add_notify_sub', 'remove_notify_sub')})
         self.enterContext(patch.dict(sys.modules, {
