@@ -36,7 +36,7 @@ EXPLAIN = {
     'publication_reconciliation_required': 'Confluence bestätigt das Schreiben nicht',
     'publication_readback_mismatch': 'Confluence bestätigt das Schreiben nicht',
     delivery.NOT_ATTEMPTED: 'der brain-Lauf sendet das Paket nicht ab',
-    CARD_CLOSED: 'Karte geschlossen, bevor gespeichert war',
+    CARD_CLOSED: 'Karte geschlossen, aber kein gespeichertes Ergebnis',
     CARD_GONE: 'Karte gelöscht',
     NO_CARD: 'noch keine Karte, Einrichtung des Profils prüfen',
     NOT_PROCESSED: 'die Karte wird nicht bearbeitet',

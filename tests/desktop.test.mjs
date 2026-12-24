@@ -250,7 +250,7 @@ for (const [state, delivery, connection, color, lines] of [
   ['failing', { state: 'failing', waiting: 57, last_success: null, last_failure: saveError, ...nothing, overdue: stuck(12) },
     'Connected, but saving fails', 'var(--ui-red)',
     ['Last saved: Nothing recorded yet', `Last save error: ${shown} · Confluence returned an incomplete page list (incomplete_search)`,
-      'Waiting to be saved: 57', `Overdue: ${stuck(10).map(({ card }) => `${card} (the card was closed before it was saved)`).join(', ')}, 2 more`]],
+      'Waiting to be saved: 57', `Overdue: ${stuck(10).map(({ card }) => `${card} (the card was closed without a saved result)`).join(', ')}, 2 more`]],
   ['unproven', { state: 'unproven', waiting: 0, last_success: null, last_failure: null, ...nothing }, 'Connected, saving not proven yet',
     'var(--ui-status-warning, #d97706)', ['Last saved: Nothing recorded yet', 'Last save error: None recorded', 'Waiting to be saved: 0']],
   ['unknown', { state: 'unknown', waiting: null, last_success: null, last_failure: null, ...nothing }, 'Connected, saving status unavailable',

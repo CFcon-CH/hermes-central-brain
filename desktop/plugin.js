@@ -59,7 +59,7 @@ const reasons = new Map(Object.entries({
   publication_reconciliation_required: 'Confluence did not confirm the write',
   publication_readback_mismatch: 'Confluence did not confirm the write',
   not_attempted: 'the brain run did not send the finding',
-  card_closed: 'the card was closed before it was saved',
+  card_closed: 'the card was closed without a saved result',
   card_gone: 'the card was deleted',
   no_card: 'no card yet, check the setup of the profile',
   not_processed: 'nobody works on the card',

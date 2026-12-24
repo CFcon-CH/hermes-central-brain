@@ -106,6 +106,7 @@ Only a verified write of this machine counts as a save; finding a page that was 
 
 ### Known limits
 
+- **After an upgrade from a version without this ledger**, every hand-off card on the board counts as waiting, closed ones too, because no result is stored for them. Some may have been saved back then. `hermes central-brain resend` settles them: a page that already has the finding is recognized and not written again.
 - **Cards of an older version** are the only copy of their text, because its outbox forgot it with the hand-over. If such a card is changed and then closed, or deleted, its findings are gone and no longer counted.
 - **Closing a card in the second in which its page is created** pauses all publications of the `brain` profile until Check and Apply (`brain_publication_paused`). The module cannot tell this from Auto-Write being switched off. The finding is listed as overdue, the page is completed afterwards, and no second one appears.
 - **A session that dies right after its reply**, before the outbox has the finding, hands nothing over and reports nothing.
