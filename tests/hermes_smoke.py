@@ -577,9 +577,10 @@ def main():
             future.result()
         # Reuse profile 1's saved setup, not its process or its time budget.
         run_child(1, dashboard_env, temp, dashboard_only=True)
-        # The same step, so the helper for the way back is covered on every system this runs on.
-        subprocess.run([sys.executable, '-B', str(PACKAGE / 'tests' / 'hermes_rollback_probe.py')], check=True,
-                       env=dashboard_env, cwd=temp, timeout=3 * PROFILE_TIMEOUT)
+        # The same step, so the helper for the way back and the reminder are covered on every system this runs on.
+        for probe in ('hermes_rollback_probe.py', 'hermes_reminder_probe.py'):
+            subprocess.run([sys.executable, '-B', str(PACKAGE / 'tests' / probe)], check=True,
+                           env=dashboard_env, cwd=temp, timeout=3 * PROFILE_TIMEOUT)
 
 
 if __name__ == '__main__':
