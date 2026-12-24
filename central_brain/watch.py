@@ -136,12 +136,12 @@ def check():
     rows = _overdue(_waiting())
     if not rows:
         return ''
-    cards = defaultdict(list)
+    cards, count = defaultdict(list), sum(row['findings'] for row in rows)
     for row in rows:
         cards[EXPLAIN.get(row['reason'], 'Grund ' + row['reason'][:60])].append(row['card'])
     lines = [f'- {reason}: {", ".join(names[:10])}' + (f' und {len(names) - 10} weitere' if names[10:] else '')
              for reason, names in cards.items()]
-    return '\n'.join([f'Central Brain: {sum(row["findings"] for row in rows)} Beobachtungen sind überfällig und noch nicht gespeichert.',
+    return '\n'.join([f'Central Brain: {count} Beobachtung{" ist" if count == 1 else "en sind"} überfällig und noch nicht gespeichert.',
                       *lines, 'Zuerst die Ursache beheben, dann alles erneut senden: hermes central-brain resend'])
 
 

@@ -325,12 +325,13 @@ class WaitingTest(WatchCase):
     def test_note_on_a_card_is_no_new_finding_once_the_package_is_settled(self):
         """Found by the random order: a refused package was forgotten, and a changed card brought it back for good."""
         for settled, waiting in ((1, 1), (2, 0)):
-            with self.subTest(settled=settled):
-                self.setUp()
-                card = self.old_card(*FINDINGS[:2])
-                self.worker(card, *[lambda index=index: self.decline(index) for index in range(settled)])
-                self.set(card, status='blocked', body='A person has noted something here.')
-                self.assertEqual(self.status()['waiting'], waiting)
+            for result in ('decline', 'publish'):
+                with self.subTest(settled=settled, result=result):
+                    self.setUp()
+                    card = self.old_card(*FINDINGS[:2])
+                    self.worker(card, *[lambda index=index: getattr(self, result)(index) for index in range(settled)])
+                    self.set(card, status='blocked', body='A person has noted something here.')
+                    self.assertEqual(self.status()['waiting'], waiting)
 
     def test_card_closed_during_its_write_waits_until_the_page_is_confirmed(self):
         """The old worker is still alive when somebody closes its card."""
@@ -449,6 +450,7 @@ class ResendTest(WatchCase):
         self.assertEqual(self.status()['waiting'], 1)
         (card,), left = watch.resend()
         self.assertEqual((left, self.board.task(card).status), ([], 'ready'))
+        self.assertEqual(self.outbox.queued('scope'), [], 'Noted as handed over, so no session does it again')
 
     def test_command_line(self):
         """As Hermes loads it: cli.py alone, below a package that never ran the plugin's __init__.py."""

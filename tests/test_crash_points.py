@@ -186,7 +186,7 @@ class CrashCase(WatchCase):
         """The one promise: after the deadline every finding without a result is on the list of the schedule."""
         self.now += watch.LONGEST_WAIT + 1
         waiting = self.status()['waiting']
-        self.assertEqual(self.check().startswith(f'Central Brain: {waiting} Beobachtungen'), waiting > 0)
+        self.assertEqual(self.check().startswith(f'Central Brain: {waiting} Beobachtung'), waiting > 0)
         self.assertEqual(sum(row['findings'] for row in self.status()['overdue']), waiting)
 
     def workers(self, refuse=()):

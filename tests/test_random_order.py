@@ -190,7 +190,7 @@ class RandomOrderCase(BrainCase):
     def everything_overdue_is_listed(self):
         """Without any session, only by the clock and the schedule."""
         reminder, waiting = watch.check(), self.waiting()
-        self.assertEqual(reminder.startswith(f'Central Brain: {waiting} Beobachtungen'), waiting > 0, reminder)
+        self.assertEqual(reminder.startswith(f'Central Brain: {waiting} Beobachtung'), waiting > 0, reminder)
         self.assertEqual(bool(reminder), waiting > 0, 'Nothing waits, nothing is listed')
 
     def nobody_is_alarmed(self):
