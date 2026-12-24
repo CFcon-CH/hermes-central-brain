@@ -103,10 +103,12 @@ def record(home):
         noted = rows(outbox, "SELECT 1 FROM sqlite_master WHERE name = 'handed_over'")
         queued |= texts.keys() - gone.keys() - ({key for key, in rows(outbox, 'SELECT key FROM handed_over')} if noted else set())
     used, archived = old_handoffs.boards(home)
-    try:
-        cards = [card[:5] for board in used + archived for card in old_handoffs.cards(board)]
-    except (OSError, sqlite3.Error) as error:
-        raise NotSafe(f'a board cannot be read: {error}') from None
+    cards = []
+    for board in used + archived:
+        try:
+            cards += [card[:5] for card in old_handoffs.cards(board)]
+        except (OSError, sqlite3.Error) as error:
+            raise NotSafe(f'cannot read {board}: {error}') from None
     present = {card[2] for card in cards}
     if queued & present:
         raise NotSafe('a card was created, but its outbox has not noted that yet. Start the installed version once more, stop it and repeat')

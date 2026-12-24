@@ -691,7 +691,7 @@ class OldHandoffTest(WatchCase):
                         self.assertEqual(self.old(), None, 'An archived board without its file is none')
                         continue
                     self.assertEqual((self.old(), self.status()['state']), (gone.format(place), 'unknown'))
-                    with self.assertRaises(handoffs.NotSafe):
+                    with self.assertRaisesRegex(handoffs.NotSafe, 'cannot read .*' + ('kanban.db' if place == 'default' else place)):
                         self.record_old()
         self.setUp()
         board = self.side_board()
