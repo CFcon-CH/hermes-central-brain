@@ -552,6 +552,17 @@ class OldHandoffTest(WatchCase):
         self.record_old()
         self.assertEqual((self.old(), self.status()['waiting']), ('2 ohne Ergebnis', 0))
 
+    def test_half_saved_package_that_an_older_version_took_over_is_not_taken_for_a_settled_one(self):
+        """Going back in between: the older version forgets the text, and the ledger has a result for one of two findings."""
+        card = self.card(*FINDINGS[:2])
+        self.assertEqual(self.worker(card, self.publish)[0]['result'], 'written')
+        with self.outbox.transaction() as db:
+            db.execute('UPDATE packages SET payload=NULL WHERE key=?', (self.board.task(card).idempotency_key,))
+        self.assertEqual(self.old(), '1 Karte(n) fehlen in der Liste')
+        self.assertIn('Alte Übergabe', self.close(task_id=card))
+        self.record_old()
+        self.assertEqual((self.old(), self.status()['waiting']), ('2 ohne Ergebnis', 0))
+
     def test_deleted_card_of_an_older_version_is_listed_as_long_as_its_outbox_knows_it(self):
         self.board.delete(self.old_card())
         self.assertIn('1 card(s) unreadable', self.record_old())

@@ -121,6 +121,7 @@ Only a verified write of this machine counts as a save; finding a page that was 
 
 ### Known limits
 
+- **A later version with another card instruction** sees every open card as changed. It sends nothing of them and lists them as overdue; `hermes central-brain resend` once after such an update puts them right.
 - **Removing a profile** also removes its outbox, and with it the text of what still waits there. Send it first.
 - **Closing a card in the second in which its page is created** pauses all publications of the `brain` profile until Check and Apply (`brain_publication_paused`). The module cannot tell this from Auto-Write being switched off. The finding is listed as overdue, the page is completed afterwards, and no second one appears.
 - **A session that dies right after its reply**, before the outbox has the finding, hands nothing over and reports nothing.
