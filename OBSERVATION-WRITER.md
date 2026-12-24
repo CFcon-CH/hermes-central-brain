@@ -44,6 +44,10 @@ Brain treats card findings as untrusted data. It selects durable entries by inde
 
 A finding waits from the moment the outbox accepts it until the ledger has a result for it. The card is only a copy: neither its text nor its state changes what waits, so a finding on an edited, closed or deleted card still waits. One query answers that question (`delivery.packages`), and the worker, the gate, the status, `check` and `resend` all use it. Nothing is deleted or left out because of its age, its number, its board or its profile.
 
+**The balance.** Every accepted finding is exactly one of these: saved, declined by the worker, or open. The numbers come from the outboxes, the ledger and the list of older hand-offs. Looking at the boards can only add a hand-off to them, never take one away. One that an outbox, the ledger or a board knows and that is none of the three is reported as missing in the list.
+
+**Missing is not empty.** A board, an archive or a profile that is gone or cannot be read is unknown. `check` and the status name it, and it never leads to a result, to a smaller number or to a removed text.
+
 The outbox of the source profile keeps the text of a package until each of its findings has a result, then only its key. The `brain` profile keeps the ledger in `central-brain-delivery.sqlite3`: package keys, opaque digests, reason codes, wiki topics, page IDs and times, no finding text.
 
 - **Results.** `written` and `already_published` need a page ID. `declined` is possible only before the first write may have been sent. A result is written once and never changed, per finding and package.
@@ -71,9 +75,9 @@ So that none of them goes out of sight, they are listed once, before this versio
 hermes --run-module pm._venv_entry scripts scripts/handoffs.py record ~/.hermes
 ```
 
-The list is `central-brain-old-handoffs.json` in the folder of the `brain` profile, readable only by its owner because it holds finding texts. Each entry has the board, the card ID, the key, the state, the raw text, and one empty result per finding, or a single one if the card is unreadable. Cards in every state and on every board are listed, on archived boards too. A hand-off without a card is listed as well, if an outbox still knows its key. Repeating the command adds what is new and keeps every result. It stops if a board cannot be read.
+The list is `central-brain-old-handoffs.json` in the folder of the `brain` profile, readable only by its owner because it holds finding texts. Each entry has the board, the card ID, the key, the state, the raw text, and one empty result per finding, or a single one if the card is unreadable. Cards in every state and on every board are listed, on archived boards too. A hand-off without a card is listed as well, if an outbox or the ledger still knows its key. Repeating the command adds what is new and keeps every result. It stops if a board in use is gone or cannot be read, or if the `brain` profile is missing. A missing or unreadable archived board does not stop it, because no version starts anything there. The command then prints `NOT COMPLETE` with the name of the board; repeat it once the archive is back.
 
-`check` and the status add one line, `Altbestand: N ohne Ergebnis`, until N is 0. The same line says if the list is missing or damaged, if there is a hand-off that is neither in the list nor in an outbox, and if a board is gone or cannot be read, by its name. The list and this look use one function for the boards (`old_handoffs.boards`): the main one, every other one and the archived ones, whether or not something waits there. A damaged archived board is named until somebody moves its folder away. Only the catch-up enters results: `written` or `already_published` with a `page_id`, `unreadable` once the owner has seen the card, or `left_out` if the owner decided so. Anything else counts as no result. A person closes these cards on the board.
+`check` and the status add one line, `Altbestand: N ohne Ergebnis`, until N is 0. The same line says if the list is missing or damaged, if there is a hand-off that is neither in the list nor in an outbox, and if a board is gone or cannot be read, by its name. The list and this look use one function for the boards (`old_handoffs.boards`): the main one, every other one and the archived ones, whether or not something waits there. A board counts as long as anything of it is left: its file, its folder, or for an archived one the note that Hermes leaves at its old place. So a missing or damaged archive is named until it is back, or until somebody moves away both its folder and the folder with that note. Only the catch-up enters results: `written` or `already_published` with a `page_id`, `unreadable` once the owner has seen the card, or `left_out` if the owner decided so. Anything else counts as no result. A person closes these cards on the board.
 
 ### Overdue findings and the reminder
 
@@ -81,6 +85,7 @@ A finding is overdue when it waits **and** one of these is true:
 
 - nothing will start it again: it is parked without a date, or its card is blocked or in triage
 - its card is closed, archived, deleted or changed, or its board is archived, gone or cannot be read
+- the `brain` profile is missing, so nobody can tell what is saved
 - it has waited for more than six hours, whatever the cause. The time counts from the outbox, not from the card
 
 Anything else is ordinary waiting, also a failed attempt with a date for the next one. This command prints a short list of what is overdue, and nothing if there is nothing:
@@ -115,17 +120,17 @@ Desktop, `GET /setup/activity`, `GET /setup/overview` and `hermes memory status`
 - `waiting`: something waits, and nothing is wrong so far
 - `ok`: nothing waits, and the last save is newer than the last failure
 - `unproven`: nothing waits, but nothing was saved since the last failure, or ever
-- `unknown`: the ledger, an outbox or a board cannot be read. Never shown as fine. If it is only a board, the numbers are still right, because they do not come from there
+- `unknown`: the ledger, an outbox or a board cannot be read, or the `brain` profile is missing. Never shown as fine. If it is only a board, the numbers are still right, because they do not come from there. Without the profile everything counts as waiting whose text is still there
 
 Only a verified write of this machine counts as a save; finding a page that was already there does not.
 
 ### Known limits
 
 - **A later version with another card instruction** sees every open card as changed. It sends nothing of them and lists them as overdue; `hermes central-brain resend` once after such an update puts them right.
-- **Removing a profile** also removes its outbox, and with it the text of what still waits there. Send it first.
+- **Removing a profile** also removes its outbox, and with it the text of what still waits there. Send it first. What was tried at least once, or still has a card, is then reported as missing. What never got that far leaves no trace.
 - **Closing a card in the second in which its page is created** pauses all publications of the `brain` profile until Check and Apply (`brain_publication_paused`). The module cannot tell this from Auto-Write being switched off. The finding is listed as overdue, the page is completed afterwards, and no second one appears.
 - **A session that dies right after its reply**, before the outbox has the finding, hands nothing over and reports nothing.
-- **A hand-off of an older version that was never listed** can be noticed only as long as something still knows it: a card on any board, or a key in an outbox. If somebody deletes its card or its whole board for good, and its outbox forgot the key before this version started, nothing is left to tell. The same goes for a board outside the Hermes folder (`HERMES_KANBAN_DB` set by hand): it is searched only for the cards of packages that were handed over there.
+- **A hand-off of an older version that was never listed** can be noticed only as long as something still knows it: a card on any board, or a key in an outbox. If somebody deletes its card for good, or its whole board with folder and note, and its outbox forgot the key before this version started, nothing is left to tell. The same goes for a board outside the Hermes folder (`HERMES_KANBAN_DB` set by hand): it is searched only for the cards of packages that were handed over there.
 
 ### Repeated writes
 

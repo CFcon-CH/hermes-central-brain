@@ -77,9 +77,9 @@ def packages():
     return {row[0]: Package(*row, waiting[row[0]]) for row in rows}
 
 
-def forgotten():
-    """The keys of which an outbox has no text any more: settled ones, and whatever an older version has handed over."""
-    return {key for home in _homes() for key in auto_observe.Outbox(home).forgotten()}
+def traces():
+    """The keys that are known without a text: settled ones, what an older version has handed over, and what lost its outbox."""
+    return {key for home in _homes() for key in auto_observe.Outbox(home).forgotten()} | ledger().known()
 
 
 def accepted(task):
@@ -141,6 +141,10 @@ class Ledger(Journal):
     def outcome(self, key, digest):
         return next(iter(self._rows('SELECT * FROM outcomes WHERE key=? AND digest=?', key, digest)), None)
 
+    def known(self):
+        """The keys of all packages that were ever tried or have an outcome."""
+        return {row['key'] for row in self._rows('SELECT key FROM attempts UNION SELECT key FROM outcomes')}
+
     def settled(self):
         """The keys of all packages with an outcome for each finding. The outbox may have forgotten these."""
         return {row['key'] for row in self._rows('SELECT key FROM outcomes GROUP BY key HAVING count(*) >= max(size)')}
@@ -167,6 +171,12 @@ class Ledger(Journal):
             db.execute('UPDATE attempts SET failure=?, failed_at=? WHERE key=? AND digest=? AND number=?',
                        (reason, time.time(), key, digest, number))
 
+    @staticmethod
+    def _end(db, key, digest, size, result, page_id=None, reason=None):
+        """The only place that ends a finding. An outcome that is there stays as it is."""
+        db.execute('INSERT INTO outcomes VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING',
+                   (key, digest, size, result, page_id, reason, time.time()))
+
     def confirm(self, key, digest, size, page_id, *, seen):
         """A page counts whenever it is confirmed, however late.
 
@@ -175,15 +185,14 @@ class Ledger(Journal):
         with self._open() as db:
             saved = not seen or (db.execute('SELECT 1 FROM choices WHERE digest=?', (digest,)).fetchone() and not db.execute(
                 "SELECT 1 FROM outcomes WHERE digest=? AND result='written'", (digest,)).fetchone())
-            db.execute('INSERT INTO outcomes VALUES (?, ?, ?, ?, ?, NULL, ?) ON CONFLICT DO NOTHING',
-                       (key, digest, size, 'written' if saved else 'already_published', page_id, time.time()))
+            self._end(db, key, digest, size, 'written' if saved else 'already_published', page_id)
 
     def decline(self, key, digest, size, reason):
         """False once a write may have been sent: that must not end as a refusal."""
         with self._open() as db:
-            db.execute("INSERT OR IGNORE INTO outcomes SELECT ?, ?, ?, 'declined', NULL, ?, ? "
-                       'WHERE NOT EXISTS (SELECT 1 FROM attempts WHERE key=? AND digest=? AND sent) '
-                       'AND NOT EXISTS (SELECT 1 FROM choices WHERE digest=?)', (key, digest, size, reason, time.time(), key, digest, digest))
+            if not db.execute('SELECT 1 FROM attempts WHERE key=? AND digest=? AND sent UNION ALL SELECT 1 FROM choices WHERE digest=?',
+                              (key, digest, digest)).fetchone():
+                self._end(db, key, digest, size, 'declined', reason=reason)
         return (self.outcome(key, digest) or {}).get('result') == 'declined'
 
     def withdraw(self, key, digests):

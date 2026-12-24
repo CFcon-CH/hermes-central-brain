@@ -9,7 +9,6 @@ from contextlib import closing
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
-import sqlite3
 import time
 from typing import NamedTuple
 
@@ -22,7 +21,7 @@ LONGEST_WAIT = 6 * 3600  # Unless the owner sets another number of hours.
 DECLINED_SHOWN = 30 * 24 * 3600
 CLOSED = ('done', 'archived')
 CARD_CLOSED, CARD_GONE, CARD_CHANGED = 'card_closed', 'card_gone', 'card_changed'
-NO_CARD, NOT_PROCESSED, BOARD_UNREAD = 'no_card', 'not_processed', 'board_unread'
+NO_CARD, NOT_PROCESSED, BOARD_UNREAD, BRAIN_GONE = 'no_card', 'not_processed', 'board_unread', 'brain_gone'
 EXPLAIN = {
     'incomplete_search': 'Confluence liefert die Seitenliste unvollständig',
     'inventory_limit_reached': 'mehr als 500 verwaltete Seiten',
@@ -42,6 +41,7 @@ EXPLAIN = {
     NO_CARD: 'noch keine Karte, Einrichtung des Profils prüfen',
     NOT_PROCESSED: 'die Karte wird nicht bearbeitet',
     BOARD_UNREAD: 'das Board fehlt oder ist nicht lesbar',
+    BRAIN_GONE: 'das Profil brain fehlt, ob etwas davon gespeichert ist, lässt sich gerade nicht sagen',
 }
 _logger = logging.getLogger(__name__)
 
@@ -49,27 +49,23 @@ _logger = logging.getLogger(__name__)
 class _View(NamedTuple):
     packages: dict
     cards: dict  # The hand-off card of each key, on a board in use.
-    keys: set  # Every hand-off there is a trace of: a card on any board, or a key in any outbox.
-    unread: list  # The boards that are gone or cannot be read.
+    keys: set  # Every hand-off there is a trace of: a key in any outbox or in the ledger, or a card on any board.
+    unread: dict  # The boards that are gone or cannot be read, with their names.
+    brain: bool  # Whether the profile that keeps the results is there. Without it nobody can tell what is saved.
 
 
 def _look():
     from hermes_cli.kanban_db import kanban_home
 
-    packages, cards, keys, unread = delivery.packages(), {}, delivery.forgotten(), []
-    used, archived = old_handoffs.boards(kanban_home().resolve())
+    packages, cards, keys, home = delivery.packages(), {}, delivery.traces(), kanban_home().resolve()
+    used, archived = old_handoffs.boards(home)
     own = [Path(package.board) for package in packages.values() if package.board and package.waiting]
-    for board in dict.fromkeys([*used, *own, *archived]):
-        try:
-            found = old_handoffs.cards(board)
-        except (OSError, sqlite3.Error):
-            unread.append(str(board))
-            continue
-        keys.update(card.key for card in found)
-        if board not in archived:  # Nothing starts a card there, so for its package it is gone.
-            for card in found:
-                cards.setdefault(card.key, card)
-    return _View(packages, cards, keys, unread)
+    found, unread = old_handoffs.look(dict.fromkeys([*used, *own, *archived]))
+    for card in found:
+        if Path(card.board) not in archived:  # Nothing starts a card there, so for its package it is gone.
+            cards.setdefault(card.key, card)
+    return _View(packages, cards, keys | {card.key for card in found}, {str(board): old_handoffs.name(board, home) for board in unread},
+                 old_handoffs.there(delivery.old_list().parent))
 
 
 def _waiting(packages):
@@ -96,7 +92,9 @@ def _overdue(view):
         card, states = view.cards.get(package.key), package.waiting.values()
         parked = any(state['due'] is None for state in states) or card is not None and (  # Nothing will start it again.
             card.status in ('blocked', 'triage') or (card.status == 'scheduled' and card.until is None))
-        if card is None and package.board:
+        if not view.brain:
+            reason = BRAIN_GONE
+        elif card is None and package.board:
             reason = BOARD_UNREAD if package.board in view.unread else CARD_GONE
         elif card is not None and card.status in CLOSED:
             reason = CARD_CLOSED
@@ -113,22 +111,23 @@ def _overdue(view):
 def _old(view):
     """One line about the hand-offs of an older version, None once all of them have a result.
 
-    It also speaks up if the list or a board cannot, because then nobody can tell whether there are more of them.
+    It also speaks up if the list, a board or the brain profile cannot, because then nobody can tell whether there are more.
     """
     try:
         listed = old_handoffs.load(delivery.old_list())
     except FileNotFoundError:
-        lines = ['Liste fehlt']
+        lines = ['Liste fehlt' if view.brain else 'Profil brain fehlt']
     except (OSError, ValueError):
         lines = ['Liste beschädigt oder nicht lesbar']
     else:
+        # The balance: a hand-off is one of ours, which waits or is settled, or it is in the list. Any other one is missing.
         # Asked after the look: whatever is newer than it belongs to a package that is there by now.
-        unlisted = len(view.keys - {card['key'] for card in listed} - delivery.packages().keys() - delivery.ledger().settled())
-        count = sum(map(old_handoffs.without_result, listed))
+        ours = delivery.packages().keys() | delivery.ledger().settled()
+        unlisted = len(view.keys - {card['key'] for card in listed} - ours)
+        count = sum(old_handoffs.without_result(card) for card in listed if card['key'] not in ours)
         lines = [f'{count} ohne Ergebnis'] * (count > 0) + [f'{unlisted} Karte(n) fehlen in der Liste'] * (unlisted > 0)
-    # Only the name of a board: this goes to a chat.
-    names = [board.parent.name if board.parent.parent.name in ('boards', '_archived') else 'default' for board in map(Path, view.unread)]
-    return '; '.join([', '.join(lines)] * bool(lines) + [f'Board fehlt oder ist nicht lesbar: {", ".join(dict.fromkeys(names))}'] * bool(names)) or None
+    names = ', '.join(dict.fromkeys(view.unread.values()))
+    return '; '.join([', '.join(lines)] * bool(lines) + [f'Board fehlt oder ist nicht lesbar: {names}'] * bool(names)) or None
 
 
 def check():
@@ -179,8 +178,8 @@ def resend():
     """By hand only: everything that waits gets all its attempts back and starts now. Returns ``(cards, packages left alone)``."""
     view, book, sent, left = _look(), delivery.ledger(), [], []
     for package in _waiting(view.packages):
-        # A board that is there but cannot be read may still have the card.
-        blocked = package.board in view.unread and old_handoffs.there(Path(package.board))
+        # A board that is there but cannot be read may still have the card. Without the brain profile nobody could work on one.
+        blocked = not view.brain or package.board in view.unread and old_handoffs.there(Path(package.board))
         if not blocked and (package.key in view.cards or package.board or _may_hand_over(package)):
             book.release(package.key)
             sent.append(_send(package, view.cards.get(package.key)))
@@ -209,7 +208,8 @@ def _status(target):
     # A save from before the last failure does not prove that saving works again.
     proven = saved is not None and (failure is None or saved['at'] >= failure['failed_at'])
     failing = overdue or any(state['failed_at'] for state in states)
-    state = 'failing' if failing else 'unknown' if view.unread else 'waiting' if states else 'ok' if proven else 'unproven'
+    state = ('unknown' if not view.brain else 'failing' if failing else 'unknown' if view.unread
+             else 'waiting' if states else 'ok' if proven else 'unproven')
     return {'state': state, 'waiting': len(states),
             'last_success': saved and {'time': _iso(saved['at']), 'page_id': saved['page_id'],
                                        'url': activity.page_url(target.site, saved['page_id'])},

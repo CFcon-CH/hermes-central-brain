@@ -195,6 +195,11 @@ def verify_list(home):
     print('Native board: hand-offs of an older version recorded, results kept, own packages left out, board untouched')
 
 
+def home_of(path):
+    """The Hermes folder of a list in the brain profile."""
+    return path.parents[2]
+
+
 def verify_boards(rehearsal, path, body):
     """Recording and the later look see the same boards: another one, an archived one, and one whose file is gone."""
     from hermes_cli import kanban_db, kanban_db_boards
@@ -234,9 +239,15 @@ def verify_boards(rehearsal, path, body):
         side = kanban_db.kanban_db_path('side-1').with_name('elsewhere' + suffix)
         if side.exists():
             side.rename(Path(f"{kanban_db.kanban_db_path('side-1')}{suffix}"))
+    for place, name in ((board, board.parent.name), (board.parent, 'side-2')):  # The file of the archived one, then its whole folder.
+        away = place.rename(home_of(path) / 'elsewhere')
+        assert old() == f'6 ohne Ergebnis; Board fehlt oder ist nicht lesbar: {name}', old()
+        code, output = rehearsal.tool('record')
+        assert code == 0 and '5 hand-off(s)' in output and f'NOT COMPLETE: archived board missing or not readable: {name}.' in output, output
+        away.rename(place)
     assert rehearsal.tool('hold')[0] == 1, 'The package without a card still stops the way back'
     assert old() == '6 ohne Ergebnis' and [card for card in old_handoffs.load(path)[:3]] == listed, 'Every earlier entry is kept'
-    print('Native boards: a late hand-off on another and on an archived board is noticed and recorded, a missing board is named')
+    print('Native boards: a late hand-off on another and on an archived board is noticed and recorded, a missing board or archive is named')
 
 
 def main():

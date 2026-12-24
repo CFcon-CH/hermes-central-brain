@@ -1,4 +1,5 @@
 """``hermes central-brain check`` and ``resend``. Hermes offers them in every profile that uses Central Brain as its memory provider."""
+from pathlib import Path
 import sys
 
 
@@ -8,7 +9,8 @@ def _check(_args):
     try:
         overdue = watch.check()
     except Exception as error:  # Its text may name a path, and this goes to a chat.
-        sys.exit(f'Central Brain: Prüfung gescheitert ({type(error).__name__}), überfällige Beobachtungen sind gerade nicht erkennbar.')
+        where = f' bei {Path(error.filename).name}' if isinstance(error, OSError) and error.filename else ''
+        sys.exit(f'Central Brain: Prüfung gescheitert ({type(error).__name__}{where}), überfällige Beobachtungen sind gerade nicht erkennbar.')
     if overdue:
         print(overdue)
 
@@ -19,7 +21,8 @@ def _resend(_args):
     sent, left = watch.resend()
     print(f'Sending again: {", ".join(sent) or "nothing waits"}')
     if left:
-        print(f'Left alone, because Auto-Observe is off, they belong to another profile or their board cannot be read: {", ".join(left)}')
+        print('Left alone, because Auto-Observe is off, they belong to another profile, their board cannot be read '
+              f'or the brain profile is missing: {", ".join(left)}')
 
 
 def register_cli(parser):

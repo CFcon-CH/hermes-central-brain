@@ -70,6 +70,7 @@ const reasons = new Map(Object.entries({
   declined_not_durable: 'the brain judged it not durable',
   declined_out_of_scope: 'the brain judged it out of scope',
   declined_opted_out: 'Auto-Observe was switched off before it was sent',
+  brain_gone: 'the brain profile is missing, so nobody can tell what is saved',
 }));
 export const reasonText = (code) => reasons.get(code) ?? code;
 const blankModel = () => ({ provider: '', model: '' });

@@ -48,6 +48,13 @@ def rows(path, sql, *values):
         raise NotSafe(f'cannot read {path}: {error}') from None
 
 
+def name_unread(home, boards):
+    """A missing archive stops nobody: no version starts anything there. But it is not an empty one either."""
+    if boards:
+        print(f'NOT COMPLETE: archived board missing or not readable: {", ".join(old_handoffs.name(board, home) for board in boards)}. '
+              'Nobody can tell which hand-offs it has. Once it is back, stop Hermes and repeat "record"')
+
+
 def loose(board):
     """Open hand-offs that something other than a person can start."""
     return rows(board, 'SELECT id, status, scheduled_until FROM tasks WHERE idempotency_key LIKE ? '
@@ -64,8 +71,8 @@ def require_stopped(home):
     from gateway.status import is_gateway_runtime_lock_active
     from hermes_cli.kanban_db_dispatch import _worker_alive
 
-    running = [str(lock.parent) for lock in (home / 'gateway.lock', *sorted((home / 'profiles').glob('*/gateway.lock')))
-               if is_gateway_runtime_lock_active(lock)]
+    running = [str(folder) for folder in (home, *(folder for folder in old_handoffs.entries(home / 'profiles') if folder.is_dir()))
+               if is_gateway_runtime_lock_active(folder / 'gateway.lock')]
     if running:
         raise NotSafe('a Hermes gateway is still running for ' + ', '.join(running))
     alive = {card for board in boards(home) for card, pid, started in rows(
@@ -85,11 +92,18 @@ def findings(text):
         return None
 
 
+def _gone(key):
+    """A hand-off that an outbox or the ledger knows, but no board."""
+    return '', 'Paket ' + key[-8:], key, 'deleted', None
+
+
 def record(home):
     require_stopped(home)
     from central_brain import delivery
 
     brain = home / 'profiles' / 'brain'
+    if not old_handoffs.there(brain):
+        raise NotSafe(f'the profile that keeps the results is missing: {brain}')
     path = brain / old_handoffs.NAME
     try:
         listed = old_handoffs.load(path) if old_handoffs.there(path) else []
@@ -98,28 +112,30 @@ def record(home):
     kept, queued, gone = set(), set(), {}
     for outbox in outboxes(home):
         texts = dict(rows(outbox, 'SELECT key, payload FROM packages'))
-        gone |= {key: ('', 'Paket ' + key[-8:], key, 'deleted', None) for key in texts if texts[key] is None}
+        gone |= {key: _gone(key) for key in texts if texts[key] is None}
         kept |= texts.keys() - gone.keys()
         noted = rows(outbox, "SELECT 1 FROM sqlite_master WHERE name = 'handed_over'")
         queued |= texts.keys() - gone.keys() - ({key for key, in rows(outbox, 'SELECT key FROM handed_over')} if noted else set())
     used, archived = old_handoffs.boards(home)
-    cards = []
-    for board in used + archived:
-        try:
-            cards += [card[:5] for card in old_handoffs.cards(board)]
-        except (OSError, sqlite3.Error) as error:
-            raise NotSafe(f'cannot read {board}: {error}') from None
-    present = {card[2] for card in cards}
+    found, unread = old_handoffs.look(used + archived)
+    if stop := [str(board) for board in unread if board in used]:
+        raise NotSafe('cannot read ' + ', '.join(stop))
+    cards = [card[:5] for card in found]
+    present, book = {card[2] for card in cards}, delivery.Ledger(brain)
     if queued & present:
         raise NotSafe('a card was created, but its outbox has not noted that yet. Start the installed version once more, stop it and repeat')
+    gone |= {key: _gone(key) for key in book.known() - kept}
+    if unread:  # The card of such a key may be there, and with it its text. Until then it is reported as not listed.
+        gone = {}
     known = {card['key'] for card in listed}  # Not by board: archiving one moves its cards.
-    ours = kept | delivery.Ledger(brain).settled()
+    ours = kept | book.settled()
     for card in cards + [gone[key] for key in sorted(gone.keys() - present)]:
         if card[2] not in known | ours:
             listed.append(dict(zip(old_handoffs.RECORDED, card)) | {'results': [None] * (findings(card[4]) or 1)})
     old_handoffs.save(path, listed)
     print(f'Recorded: {len(listed)} hand-off(s) of an older version, {sum(map(old_handoffs.without_result, listed))} finding(s) '
           f'without a result, {sum(findings(card["text"]) is None for card in listed)} card(s) unreadable. {path}')
+    name_unread(home, unread)
 
 
 def check(home):
@@ -137,6 +153,7 @@ def check(home):
     held = sum(rows(board, "SELECT count(*) FROM tasks WHERE idempotency_key LIKE ? AND status = 'scheduled'", KEYS)[0][0]
                for board in boards(home))
     print(f'Safe: Hermes is stopped, {held} hand-off(s) held, none can start by itself.')
+    name_unread(home, old_handoffs.look(old_handoffs.boards(home)[1])[1])
 
 
 def hold(home):

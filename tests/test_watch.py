@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -18,9 +19,13 @@ from test_host_integration import module
 
 FAILED_READ = ('search', 'before', WireError(500))
 UNAVAILABLE = ObservationError('publication_journal_unavailable')
-STAT, ITERDIR = Path.stat, Path.iterdir
+STAT, ITERDIR, CARDS = Path.stat, Path.iterdir, old_handoffs.cards
 NOTHING = {'state': 'unproven', 'waiting': 0, 'last_success': None, 'last_failure': None, 'overdue': [], 'declined': [], 'old': None}
 CARD_STATES = ('todo', 'ready', 'running', 'scheduled', 'blocked', 'triage', 'done', 'archived')
+
+
+def denied(path):
+    raise PermissionError(13, 'Permission denied', str(path))
 
 
 class WatchCase(BrainCase):
@@ -31,9 +36,9 @@ class WatchCase(BrainCase):
                 self.run_card(card)
             self.wake_up()
 
-    def succeed(self, *cards):
+    def succeed(self, *cards, count=1):
         for card in cards:
-            self.assertEqual(self.run_card(card)[-1], 'closed')
+            self.assertEqual(self.run_card(card, count)[-1], 'closed')
 
     def wake_up(self):
         self.now += delivery.RETRY_DELAYS[-1] + 2
@@ -510,8 +515,12 @@ class ResendTest(WatchCase):
                 run('check')
             self.assertIn('Prüfung gescheitert (OSError)', failed.exception.code)
             self.assertNotIn('private', failed.exception.code)
+            with patch.object(loaded, 'check', side_effect=lambda: denied('/private/boards')), self.assertRaises(SystemExit) as failed:
+                run('check')
+            self.assertIn('Prüfung gescheitert (PermissionError bei boards)', failed.exception.code)
+            self.assertNotIn('private', failed.exception.code)
             with patch.object(loaded, 'resend', return_value=([], ['Paket 1'])):
-                self.assertIn('Left alone, because Auto-Observe is off, they belong to another profile or their board cannot be read: Paket 1', run('resend'))
+                self.assertRegex(run('resend'), 'Left alone, because Auto-Observe is off, .* or the brain profile is missing: Paket 1')
             with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
                 parser.parse_args([])
 
@@ -684,7 +693,11 @@ class OldHandoffTest(WatchCase):
                 self.assertEqual(self.old(), '1 ohne Ergebnis')
                 self.assertEqual([card['card'] for card in old_handoffs.load(self.path)], [listed, late], 'Not listed again under its new place')
 
-    def test_board_that_is_gone_or_cannot_be_read_is_named_and_stops_the_recording(self):
+    def recorded_with_a_gap(self, name):
+        """The recording goes on, but it does not claim to be complete."""
+        self.assertRegex(self.record_old(), f'NOT COMPLETE: archived board missing or not readable: {name}\\.')
+
+    def test_board_that_is_gone_or_cannot_be_read_is_named_and_only_one_in_use_stops_the_recording(self):
         gone = 'Board fehlt oder ist nicht lesbar: {}'
         for name, spoil in (('gone', lambda path: path.unlink()), ('no database', lambda path: path.write_bytes(b'no database ' * 100)),
                             ('empty', lambda path: path.write_bytes(b''))):
@@ -695,10 +708,11 @@ class OldHandoffTest(WatchCase):
                     if place == 'second-1':
                         board = self.archive(board)
                     spoil(main if place == 'default' else board)
-                    if (name, place) == ('gone', 'second-1'):
-                        self.assertEqual(self.old(), None, 'An archived board without its file is none')
-                        continue
                     self.assertEqual((self.old(), self.status()['state']), (gone.format(place), 'unknown'))
+                    if place == 'second-1':
+                        self.recorded_with_a_gap(place)
+                        self.assertEqual(self.old(), gone.format(place), 'Recording it does not end that')
+                        continue
                     with self.assertRaisesRegex(handoffs.NotSafe, 'cannot read .*' + ('kanban.db' if place == 'default' else place)):
                         self.record_old()
         self.setUp()
@@ -710,6 +724,102 @@ class OldHandoffTest(WatchCase):
         self.path.unlink()
         self.assertEqual(self.old(), 'Liste fehlt; ' + gone.format('second'))
 
+    def test_late_hand_off_on_an_archived_board_is_not_forgotten_while_anything_of_the_archive_is_missing(self):
+        """From the review: with its file gone, the archived board counted as an empty one."""
+        gone, late = 'Board fehlt oder ist nicht lesbar: {}', '1 Karte(n) fehlen in der Liste'
+        for name, away, shown in (('its file', lambda path: path, 'second-1'), ('its folder', lambda path: path.parent, 'second'),
+                                  ('the whole archive', lambda path: path.parent.parent, 'second')):
+            for noted in (True, False):
+                with self.subTest(gone=name, noted=noted):
+                    self.setUp()
+                    side = self.side_board()
+                    auto.create_card(auto.KEY_PREFIX + 'a' * 64, 'unreadable', board=side)
+                    if not noted:
+                        (side.parent / 'board.json').unlink()
+                    archived = self.archive(side)
+                    self.assertEqual(self.old(), late)
+                    away_from = away(archived)
+                    kept = away_from.rename(self.root / 'kept')
+                    if name == 'its file':
+                        (archived.parent / 'kanban.db.init.lock').touch()  # Hermes leaves that beside every board.
+                    for _ in range(2):
+                        self.assertEqual((self.old(), self.status()['state']), (gone.format(shown), 'unknown'))
+                        self.recorded_with_a_gap(shown)
+                        self.assertEqual(old_handoffs.load(self.path), [])
+                    kept.rename(away_from)
+                    self.assertEqual(self.old(), late)
+                    self.assertNotIn('NOT COMPLETE', self.record_old())
+                    self.assertEqual(self.old(), '1 ohne Ergebnis')
+
+    def test_card_that_may_be_in_a_missing_archive_is_not_listed_without_its_text(self):
+        """Its outbox still knows it. Listed now, it would count as one finding without a text for good."""
+        side = self.side_board()
+        self.on(side, self.old_card, *FINDINGS[:2])
+        archived = self.archive(side)
+        kept = archived.rename(self.root / 'kept.db')
+        self.recorded_with_a_gap('second-1')
+        self.assertEqual(self.old(), '1 Karte(n) fehlen in der Liste; Board fehlt oder ist nicht lesbar: second-1')
+        kept.rename(archived)
+        self.record_old()
+        self.assertEqual(self.old(), '2 ohne Ergebnis')
+
+    def test_way_back_names_a_missing_archive_and_goes_on(self):
+        archived = self.archive(self.side_board())
+        for command in (handoffs.check, handoffs.hold):
+            for there in (True, False):
+                with self.subTest(command=command.__name__, there=there), patch.object(handoffs, 'require_stopped'), \
+                        patch.dict(sys.modules, {'hermes_cli.kanban_db_connect': SimpleNamespace(connect=None, _dispatch_tick_lock=None)}), \
+                        redirect_stdout(io.StringIO()) as shown:
+                    kept = archived if there else archived.rename(self.root / 'kept.db')
+                    command(self.root)
+                    kept.rename(archived)
+                    self.assertIn('Safe: Hermes is stopped', shown.getvalue())
+                    self.assertEqual('NOT COMPLETE: archived board missing or not readable: second-1.' in shown.getvalue(), not there)
+
+    def test_missing_brain_profile_is_unknown_and_not_an_empty_one(self):
+        """It keeps all results. Without it nothing is forgotten, sent or listed as done."""
+        saved, waiting = self.card(), self.card(FINDINGS[1], key='b')
+        self.succeed(saved)
+        self.old_card(FINDINGS[2], key='c')
+        self.record_old()
+        before = self.status()
+        with patch.object(self, 'profile', 'default'):
+            kept = self.home.rename(self.root / 'kept')
+            status = self.status()
+            self.assertEqual((status['state'], status['old']), ('unknown', 'Profil brain fehlt'))
+            self.assertEqual({row['reason'] for row in status['overdue']}, {'brain_gone'})
+            self.assertGreaterEqual(status['waiting'], 1)
+            self.assertIn('Altbestand: Profil brain fehlt', self.check())
+            delivery.forget_saved()
+            with self.assertRaisesRegex(handoffs.NotSafe, 'profile that keeps the results is missing'):
+                self.record_old()
+            sent, left = watch.resend()
+            self.assertEqual((sent, waiting in left), ([], True))
+            self.assertFalse(self.home.exists(), 'Looking brings no profile back')
+            kept.rename(self.home)
+        self.assertEqual((self.status(), before['waiting']), (before, 1))
+        self.succeed(waiting)
+
+    def test_hand_off_that_only_the_ledger_still_knows_is_missed(self):
+        """Its profile was removed after the first attempt, and its card as well. No board would tell."""
+        other = auto.Outbox(self.root / 'profiles' / 'other')
+        other.path.parent.mkdir()
+        other.enqueue('scope', 'session', [('measured', text) for text in FINDINGS[:2]], auto.destination_key(self.cloud.target))
+        other.flush('scope', auto.create_card, self.board.path)
+        card = self.hand_off_cards()[0]['id']
+        self.cloud.faults.append(('search', 'before', WireError(500)))
+        self.worker(card, lambda: self.publish(0), lambda: self.publish(1), self.close)
+        self.assertEqual((self.status()['waiting'], self.old()), (1, None))
+        self.board.delete(card)
+        kept = other.path.parent.rename(self.root / 'kept')
+        self.assertEqual((self.status()['waiting'], self.old()), (0, '1 Karte(n) fehlen in der Liste'))
+        self.record_old()
+        self.assertEqual(self.old(), '1 ohne Ergebnis')
+        kept.rename(other.path.parent)
+        self.assertEqual((self.status()['waiting'], self.old()), (1, None), 'Counted once, by its own package')
+        self.succeed(*watch.resend()[0], count=2)
+        self.assertEqual((self.status()['waiting'], self.old()), (0, None))
+
     def test_what_hermes_leaves_beside_the_boards_is_no_missing_board(self):
         self.archive(self.side_board())
         self.note(self.root / 'kanban' / 'boards' / 'default' / 'kanban.db', archived=False)
@@ -718,6 +828,15 @@ class OldHandoffTest(WatchCase):
         self.assertEqual((self.old(), self.check()), (None, ''))
         (self.root / 'kanban' / 'boards' / 'empty' / 'board.json').write_text('damaged', encoding='utf-8')
         self.assertEqual(self.old(), 'Board fehlt oder ist nicht lesbar: empty', 'In doubt it is named')
+
+    def test_folder_of_a_board_that_nobody_may_open_is_named(self):
+        self.old_card()
+        self.record_old()
+        for place, board in (('second', self.side_board()), ('third-1', self.archive(self.side_board('third')))):
+            with self.subTest(place=place), \
+                    patch.object(Path, 'iterdir', autospec=True, side_effect=lambda path: denied(path) if path == board.parent else ITERDIR(path)), \
+                    patch.object(old_handoffs, 'cards', side_effect=lambda path: denied(path) if path == board else CARDS(path)):
+                self.assertEqual(self.old(), f'1 ohne Ergebnis; Board fehlt oder ist nicht lesbar: {place}')
 
     def test_card_with_a_text_that_is_no_text_is_listed_like_any_other(self):
         card = self.old_card()

@@ -4,12 +4,15 @@ Their results were never stored, so nobody can tell here which of them are saved
 neither sends nor closes one. ``scripts/handoffs.py record`` writes the list once, before this version starts for the first
 time, and only the catch-up enters results. The module reads it so that none of them goes out of sight. Both find the cards
 with ``boards`` and ``cards``. This file needs nothing else of the plugin, so a backup can hold it.
+
+What is missing is not empty: a board, an archive or a profile that is not there, or that nobody can read, is named.
 """
 from contextlib import closing
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 from tempfile import NamedTemporaryFile
 from typing import NamedTuple
@@ -42,25 +45,43 @@ def entries(folder):
     return sorted(folder.iterdir()) if there(folder) else []
 
 
-def _in_use(folder):
-    """What Hermes notes about a board. The note of an archived one stays behind, and the main board has its file elsewhere."""
+def _is_left(folder):
+    """Whether there is or was a board: neither a plain file nor an empty folder. In doubt it was one, so it is looked at."""
+    try:
+        return not folder.is_file() and (bool(entries(folder)) or not there(folder))
+    except OSError:
+        return True
+
+
+def _only_a_note(folder):
+    """Hermes leaves one in the place of an archived board."""
     try:
         note = json.loads((folder / 'board.json').read_text(encoding='utf-8-sig'))
-    except (FileNotFoundError, NotADirectoryError):
+        return isinstance(note, dict) and bool(note.get('archived')) and not there(folder / 'kanban.db')
+    except (OSError, ValueError):
         return False
-    except ValueError:
-        return True
-    return folder.name != 'default' and not (isinstance(note, dict) and note.get('archived'))
 
 
 def boards(home):
     """The one answer to which boards a Hermes folder has: ``(in use, archived)``. The main board comes first.
 
-    A board that Hermes knows is named even if its file is gone, so looking at it fails instead of finding nothing.
+    A board of which anything is left is named even if its file is gone, so looking at it fails instead of finding nothing.
+    That goes for an archived one as well. If its whole folder is gone, the note at its old place still tells.
     """
     root = home / 'kanban' / 'boards'
-    return ([home / 'kanban.db', *(folder / 'kanban.db' for folder in entries(root) if there(folder / 'kanban.db') or _in_use(folder))],
-            [folder / 'kanban.db' for folder in entries(root / '_archived') if there(folder / 'kanban.db')])
+    # Before the archive: a board that Hermes moves there meanwhile is then seen twice, not never.
+    active = [folder for folder in filter(_is_left, entries(root))
+              if folder.name not in ('default', '_archived') or there(folder / 'kanban.db')]  # The main board has its file elsewhere.
+    notes = list(filter(_only_a_note, active))
+    archived = list(filter(_is_left, entries(root / '_archived')))
+    lost = [note for note in notes if not any(re.fullmatch(re.escape(note.name) + r'-\d+(-\d+)?', folder.name) for folder in archived)]
+    return ([home / 'kanban.db', *(folder / 'kanban.db' for folder in active if folder not in notes)],
+            [folder / 'kanban.db' for folder in archived + lost])
+
+
+def name(board, home):
+    """What to call a board in front of a person, without its path: that goes to a chat."""
+    return 'default' if board == home / 'kanban.db' else board.parent.name if home in board.parents else board.name
 
 
 def cards(board):
@@ -69,6 +90,17 @@ def cards(board):
         db.text_factory = lambda raw: raw.decode('utf-8', 'replace')
         return [Card(str(board), *row) for row in db.execute(
             'SELECT id, idempotency_key, status, body, scheduled_until FROM tasks WHERE idempotency_key LIKE ? ORDER BY created_at, id', (KEYS,))]
+
+
+def look(boards):
+    """``(every hand-off on these boards, the boards that are gone or cannot be read)``."""
+    found, unread = [], []
+    for board in boards:
+        try:
+            found += cards(board)
+        except (OSError, sqlite3.Error):
+            unread.append(board)
+    return found, unread
 
 
 def _seal(cards):

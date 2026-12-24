@@ -155,7 +155,7 @@ class HostTests(unittest.TestCase):
                                              'no_activity_since_setup': True})
         self.assertEqual(result['managed_pages'], {'total': 0})
         self.assertEqual(result['delivery'], {'state': 'unknown', 'waiting': 0, 'last_success': None, 'last_failure': None, 'overdue': [],
-                                              'declined': [], 'old': 'Liste fehlt; Board fehlt oder ist nicht lesbar: default'})
+                                              'declined': [], 'old': 'Profil brain fehlt; Board fehlt oder ist nicht lesbar: default'})
         self.assertEqual(result['observations'], {'total': 0, 'newest': None, 'pages': []})
         self.save_config.assert_not_called()
         self.assertEqual(list(self.home.iterdir()), [self.path])
