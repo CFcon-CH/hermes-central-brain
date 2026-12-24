@@ -179,15 +179,16 @@ def verify_list(home):
         code, output = rehearsal.tool('record')
         assert code == 0 and 'Recorded: 2 hand-off(s) of an older version, 3 finding(s) without a result, 1 card(s) unreadable' in output, output
         listed = old_handoffs.load(path)
-        assert [(card['card'], card['status'], card['results']) for card in listed] == [
-            (readable, 'done', [None, None]), (unreadable, 'ready', [None])], listed
-        assert listed[0]['text'] == body and rehearsal.states() == before, 'Only read, apart from the list itself'
-    listed[0]['results'][0] = {'result': 'already_published', 'page_id': '12'}
+        cards = {card['card']: card for card in listed}  # Cards of the same second come in the order of their random IDs.
+        assert len(listed) == 2 and {name: (card['status'], card['results']) for name, card in cards.items()} == {
+            readable: ('done', [None, None]), unreadable: ('ready', [None])}, listed
+        assert cards[readable]['text'] == body and rehearsal.states() == before, 'Only read, apart from the list itself'
+    cards[readable]['results'][0] = {'result': 'already_published', 'page_id': '12'}
     old_handoffs.save(path, listed)
     late = rehearsal.card(body)
     code, output = rehearsal.tool('record')
     assert code == 0 and '3 hand-off(s)' in output and '4 finding(s) without a result' in output, output
-    assert [card['card'] for card in old_handoffs.load(path)] == [readable, unreadable, late]
+    assert [card['card'] for card in old_handoffs.load(path)] == [*(card['card'] for card in listed), late]
     path.write_text('damaged', encoding='utf-8')
     rehearsal.refused('record', 'damaged')
     print('Native board: hand-offs of an older version recorded, results kept, own packages left out, board untouched')
