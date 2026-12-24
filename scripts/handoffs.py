@@ -71,11 +71,14 @@ def require_stopped(home):
 
 def check(home):
     require_stopped(home)
+    # An outbox keeps the text until everything is saved. An older version takes that for a package without a card. It would
+    # find the card there is, in whichever state, and leave it alone. Only without any card it would create one, and start it.
+    cards = {key for board in boards(home) for key in rows(board, 'SELECT idempotency_key FROM tasks WHERE idempotency_key LIKE ?', KEYS)}
     for outbox in (home / 'central-brain-outbox.sqlite3', *sorted((home / 'profiles').glob('*/central-brain-outbox.sqlite3'))):
-        waiting, = rows(outbox, 'SELECT count(*) FROM packages WHERE payload IS NOT NULL AND scope IS NOT NULL')[0] \
-            if outbox.is_file() else (0,)
-        if waiting:
-            raise NotSafe(f'{waiting} package(s) in {outbox} have no card yet, an older version would create it')
+        if outbox.is_file():
+            missing = set(rows(outbox, 'SELECT key FROM packages WHERE payload IS NOT NULL AND scope IS NOT NULL')) - cards
+            if missing:
+                raise NotSafe(f'{len(missing)} package(s) in {outbox} have no card, an older version would create one')
     left = [f'{card} ({status}{", timed" if until else ""})' for board in boards(home) for card, status, until in loose(board)]
     if left:
         raise NotSafe('an older version could take over: ' + ', '.join(left))

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from central_brain import auto_observe as auto, brain_publication as brain, delivery
+from central_brain import auto_observe as auto, brain_publication as brain, delivery, watch
 from cloud_fixture import Cloud, NODE
 from test_host_integration import module
 
@@ -37,12 +37,7 @@ class Board:
     def create(self):
         with closing(self.connect()) as db, db:
             db.execute(f'CREATE TABLE tasks ({", ".join(COLUMNS)})')
-            db.execute('CREATE TABLE subs (task, platform, chat, mode, profile, created)')
             db.execute('CREATE TABLE task_events (task_id, kind, payload, created_at)')
-            # The notifier of the gateway: every block of a card is sent to the chats subscribed to it at that time.
-            db.execute('CREATE TABLE notified (task, reason)')
-            db.execute("CREATE TRIGGER notifier AFTER INSERT ON task_events WHEN NEW.kind='blocked' BEGIN "
-                       "INSERT INTO notified SELECT task, json_extract(NEW.payload, '$.reason') FROM subs WHERE task=NEW.task_id; END")
 
     def connect(self, db_path=None, *, board=None):
         db = sqlite3.connect(db_path or self.path, timeout=10)
@@ -106,7 +101,7 @@ class Board:
         # Like Hermes: an already blocked card is classified once, never re-typed.
         with self.write_txn(db):
             row = db.execute('SELECT status, block_kind FROM tasks WHERE id=?', (task_id,)).fetchone()
-            if row['status'] not in ('ready', 'running', 'blocked') or row['status'] == 'blocked' and (
+            if row is None or row['status'] not in ('ready', 'running', 'blocked') or row['status'] == 'blocked' and (
                     kind is None or row['block_kind'] is not None):
                 return False
             db.execute("UPDATE tasks SET status='blocked', block_kind=? WHERE id=? AND (? IS NULL OR current_run_id=?)",
@@ -124,24 +119,6 @@ class Board:
     def event(self, db, task_id, kind, reason):
         with self.write_txn(db, allow_nested=True):
             db.execute('INSERT INTO task_events VALUES (?, ?, ?, ?)', (task_id, kind, json.dumps({'reason': reason}), int(time.time())))
-
-    def list_notify_subs(self, db, task_id=None):
-        rows = db.execute('SELECT * FROM subs' + ('' if task_id is None else ' WHERE task=?'),
-                          () if task_id is None else (task_id,)).fetchall()
-        return [{'task_id': row['task'], 'platform': row['platform'], 'chat_id': row['chat'], 'thread_id': '', 'user_id': None,
-                 'chat_type': 'dm', 'notifier_profile': row['profile'], 'delivery_mode': row['mode'],
-                 'created_at': row['created']} for row in rows]
-
-    def add_notify_sub(self, db, *, task_id, platform, chat_id, thread_id=None, user_id=None, chat_type=None,
-                       notifier_profile=None, delivery_mode=None, user_id_alt=None, delivery_metadata=None):
-        with self.write_txn(db):
-            if not db.execute('SELECT 1 FROM subs WHERE task=? AND platform=? AND chat=?', (task_id, platform, chat_id)).fetchone():
-                db.execute('INSERT INTO subs VALUES (?, ?, ?, ?, ?, ?)',
-                           (task_id, platform, chat_id, delivery_mode, notifier_profile, time.time()))
-
-    def remove_notify_sub(self, db, *, task_id, platform, chat_id, thread_id=None):
-        with self.write_txn(db):
-            db.execute('DELETE FROM subs WHERE task=? AND platform=? AND chat=?', (task_id, platform, chat_id))
 
     # Test helpers below; the plugin never calls these.
     def delete(self, task_id):
@@ -185,28 +162,51 @@ class BrainCase(unittest.TestCase):
         self.enterContext(patch.object(time, 'time', side_effect=lambda: self.now))
         self.enterContext(patch.object(delivery, '_asked', set()))  # A real run has a process of its own.
         kanban = module('hermes_cli.kanban_db', **{name: getattr(self.board, name) for name in (
-            'write_txn', 'get_task', 'create_task', 'schedule_task', 'unblock_task', 'block_task', 'complete_task')}, kanban_db_path=lambda: self.board.path)
-        notify = module('hermes_cli.kanban_db_notify', **{name: getattr(self.board, name) for name in (
-            'list_notify_subs', 'add_notify_sub', 'remove_notify_sub')})
+            'write_txn', 'get_task', 'create_task', 'schedule_task', 'unblock_task')}, kanban_db_path=lambda: self.board.path)
         self.enterContext(patch.dict(sys.modules, {
             'hermes_constants': module('hermes_constants', get_hermes_home=lambda: self.home if self.profile == 'brain' else self.root),
-            'hermes_cli': module('hermes_cli', kanban_db=kanban, kanban_db_notify=notify),
-            'hermes_cli.kanban_db': kanban, 'hermes_cli.kanban_db_notify': notify,
+            'hermes_cli': module('hermes_cli', kanban_db=kanban), 'hermes_cli.kanban_db': kanban,
             'hermes_cli.kanban_db_connect': module('hermes_cli.kanban_db_connect', connect=self.board.connect),
             'hermes_cli.profiles': module('hermes_cli.profiles', current_profile_name=lambda: self.profile,
-                                          get_profile_dir=lambda name: self.root / 'profiles' / name),
+                                          get_profile_dir=lambda name: self.root if name == 'default' else self.root / 'profiles' / name),
         }))
         self.enterContext(patch.dict(os.environ, {name: '' for name in (
             'HERMES_KANBAN_TASK', 'HERMES_KANBAN_RUN_ID', 'HERMES_KANBAN_CLAIM_LOCK')}))
-        self.enterContext(patch.object(brain, 'configured', side_effect=lambda: (self.cloud.config, self.generation)))
+        self.memory = {}
+        self.enterContext(patch.object(watch, 'memory_config', side_effect=lambda: self.memory))
+        for user in (brain, watch):
+            self.enterContext(patch.object(user, 'configured', side_effect=lambda: (self.cloud.config, self.generation)))
         self.enterContext(patch.object(brain, 'profile_client', side_effect=lambda binding, *, is_current, suspend:
                                        self.cloud.client(is_current=is_current, suspend=suspend)))
 
+    @property
+    def outbox(self):
+        """The default profile's."""
+        return auto.Outbox(self.root)
+
+    def queue(self, *texts, session='a'):
+        """A finished turn of the default profile."""
+        self.assertTrue(self.outbox.enqueue('scope', session, [('measured', text) for text in texts or FINDINGS[:1]],
+                                            auto.destination_key(self.cloud.target)))
+
+    def hand_over(self):
+        cards = []
+        self.outbox.flush('scope', lambda key, body: cards.append(auto.create_card(key, body)), self.board.path)
+        return cards
+
     def card(self, *texts, key='a'):
-        """A hand-off card exactly as the outbox writes it."""
-        payload = json.dumps({'version': 1, 'findings': [['measured', text] for text in texts or FINDINGS[:1]],
-                              'destination': auto.destination_key(self.cloud.target)}, separators=(',', ':'))
-        return auto.create_card(auto.KEY_PREFIX + key * 64, auto._CARD_INSTRUCTION + payload)
+        """A package that has just reached the board."""
+        self.queue(*texts, session=key)
+        card, = self.hand_over()
+        return card
+
+    def old_card(self, *texts, key='a'):
+        """As the installed version left it: its outbox forgot the text with the hand-over."""
+        card = self.card(*texts, key=key)
+        with self.outbox.transaction() as db:
+            for forget in ('UPDATE packages SET payload=NULL', 'DELETE FROM handed_over'):
+                db.execute(forget + ' WHERE key=?', (self.board.task(card).idempotency_key,))
+        return card
 
     def worker(self, task_id, *steps):
         """One claimed run: each step is a tool call; returns what the model would see."""

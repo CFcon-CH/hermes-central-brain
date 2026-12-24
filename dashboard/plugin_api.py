@@ -258,7 +258,7 @@ def activity(owner: Owner):
         target = config.target
         scope = models.Scope.bind(get_hermes_home(), target)
         # Local and first: the user must see waiting findings even while Confluence is unreachable.
-        result['delivery'] = watch.status(scope.profile_home, target)
+        result['delivery'] = watch.status(target)
         probe, destination = _overview_destination(target, deadline)
         key = activity_store.binding_key(scope, target, generation)
         managed = _cached_overview((key, owner, 'activity_managed'),
@@ -298,7 +298,7 @@ def _read_overview(owner, deadline, result):
     result.update(_overview_summary(config))
     result['writing_paused'] = _journal_paused(config, generation)
     target = config.target
-    result['delivery'] = watch.status(get_hermes_home(), target)
+    result['delivery'] = watch.status(target)
     expected = target.binding
     probe, destination = _overview_destination(target, deadline, result)
     result['space']['name'] = destination.space_info['name']

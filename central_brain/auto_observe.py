@@ -214,11 +214,16 @@ def package(task):
     """The destination and findings of one hand-off card, in whichever state the card is."""
     if (task is None or task.assignee != 'brain' or task.title != TITLE
             or task.model_override is not None or task.provider_override is not None
-            or not re.fullmatch(re.escape(KEY_PREFIX) + '[0-9a-f]{64}', task.idempotency_key or '')
-            or not isinstance(task.body, str) or len(task.body) > 15000 or not task.body.startswith(_CARD_INSTRUCTION)):
+            or not re.fullmatch(re.escape(KEY_PREFIX) + '[0-9a-f]{64}', task.idempotency_key or '')):
+        raise ObservationError('brain_card_required')
+    return read_body(task.body)
+
+
+def read_body(body):
+    if not isinstance(body, str) or len(body) > 15000 or not body.startswith(_CARD_INSTRUCTION):
         raise ObservationError('brain_card_required')
     try:
-        payload = json.loads(task.body[len(_CARD_INSTRUCTION):])
+        payload = json.loads(body[len(_CARD_INSTRUCTION):])
         findings = payload['findings']
         if (payload.keys() == {'version', 'findings', 'destination'} and type(payload['version']) is int
                 and payload['version'] == 1
@@ -279,29 +284,28 @@ def board_path(board=None):
     return Path(board or kanban_db_path()).resolve()
 
 
-def create_card(key, body, *, board=None, before_create=lambda: None, since=None):
+def create_card(key, body, *, board=None, before_create=lambda: None):
     from hermes_cli import kanban_db
     from hermes_cli.kanban_db_connect import connect
 
-    from . import delivery
+    with closing(connect(board)) as db, kanban_db.write_txn(db):
+        # The native idempotency check excludes archived rows. A retry after a
+        # successful external commit must also reuse those, without redispatch.
+        row = db.execute('SELECT id FROM tasks WHERE idempotency_key=? ORDER BY created_at, id LIMIT 1',
+                         (key,)).fetchone()
+        if row:
+            return row[0]
+        before_create()
+        return kanban_db.create_task(db, title=TITLE, body=body, assignee='brain',
+                                     workspace_kind='scratch', idempotency_key=key)
 
-    with closing(connect(board)) as db:
-        with kanban_db.write_txn(db):
-            # The native idempotency check excludes archived rows. A retry after a
-            # successful external commit must also reuse those, without redispatch.
-            row = db.execute('SELECT id FROM tasks WHERE idempotency_key=? ORDER BY created_at, id LIMIT 1',
-                             (key,)).fetchone()
-            if row is None:
-                before_create()
-            card = row[0] if row else kanban_db.create_task(db, title=TITLE, body=body, assignee='brain',
-                                                            workspace_kind='scratch', idempotency_key=key)
-        # Before the outbox gives up its copy: from here on the ledger knows what waits, even if the card disappears.
-        delivery.register(kanban_db.get_task(db, card), since, board)
-    return card
+
+# Accepted, but not on a board yet.
+_QUEUED = 'payload IS NOT NULL AND key NOT IN (SELECT key FROM handed_over)'
 
 
 class Outbox(Journal):
-    """One bounded SQLite outbox per profile; acknowledged payloads are gone."""
+    """One SQLite outbox per profile. It keeps a package until each of its findings has a result, then only its key."""
 
     def __init__(self, profile, on_expired=None):
         self._path = profile / 'central-brain-outbox.sqlite3'
@@ -311,13 +315,16 @@ class Outbox(Journal):
         db.execute('BEGIN IMMEDIATE')
         db.execute('CREATE TABLE IF NOT EXISTS packages ('
                    'key TEXT PRIMARY KEY, session TEXT NOT NULL, created REAL NOT NULL, payload TEXT, scope TEXT)')
+        # A table of its own: an older plugin version inserts into packages by position.
+        db.execute('CREATE TABLE IF NOT EXISTS handed_over (key TEXT PRIMARY KEY NOT NULL, board TEXT NOT NULL)')
         if 'scope' not in {column[1] for column in db.execute('PRAGMA table_info(packages)')}:
             # Preview rows have no provable binding/board scope. Let them expire rather than rerouting them.
             db.execute('ALTER TABLE packages ADD COLUMN scope TEXT')
 
     def _prune(self, db, now):
-        expired = db.execute('DELETE FROM packages WHERE created < ? AND payload IS NOT NULL', (now - PENDING_TTL,)).rowcount
+        expired = db.execute(f'DELETE FROM packages WHERE created < ? AND {_QUEUED}', (now - PENDING_TTL,)).rowcount
         db.execute('DELETE FROM packages WHERE created < ? AND payload IS NULL', (now - TTL,))
+        db.execute('DELETE FROM handed_over WHERE key NOT IN (SELECT key FROM packages)')
         return expired
 
     @best_effort('expiry_activity_failed')
@@ -340,55 +347,56 @@ class Outbox(Journal):
                 self._prepare(db)
                 expired = self._prune(db, now)
                 changed = db.execute('INSERT OR IGNORE INTO packages SELECT ?, ?, ?, ?, ? '
-                                     'WHERE (SELECT count(*) FROM packages WHERE payload IS NOT NULL) < ?',
+                                     f'WHERE (SELECT count(*) FROM packages WHERE {_QUEUED}) < ?',
                                      (key, session, now, payload, scope, MAX_PENDING)).rowcount
         self._record_expiry(expired)
         return changed == 1
 
-    def flush(self, scope, create):
+    def flush(self, scope, create, board):
         with self.transaction() as db:
             self._prepare(db)
             expired = self._prune(db, time.time())
-            pending = db.execute('SELECT key, payload FROM packages WHERE scope=? AND payload IS NOT NULL '
+            pending = db.execute(f'SELECT key, payload FROM packages WHERE scope=? AND {_QUEUED} '
                                  'ORDER BY created, key', (scope,)).fetchall()
         self._record_expiry(expired)
         for key, payload in pending:
             create(key, _CARD_INSTRUCTION + payload)
-            with self.transaction() as db:
-                db.execute('UPDATE packages SET payload=NULL WHERE key=?', (key,))
-                db.execute('DELETE FROM packages WHERE key IN (SELECT key FROM packages WHERE payload IS NULL '
-                           'ORDER BY created DESC, key DESC LIMIT -1 OFFSET ?)', (MAX_PENDING,))
+            self.handed_over(key, board)
         return len(pending)
+
+    def handed_over(self, key, board):
+        with self.transaction() as db:
+            self._prepare(db)
+            db.execute('INSERT OR REPLACE INTO handed_over VALUES (?, ?)', (key, str(board)))
+
+    def forget(self, key):
+        """Every finding of this package has a result, so its text is not needed any more."""
+        with self.transaction() as db:
+            db.execute('UPDATE packages SET payload=NULL WHERE key=?', (key,))
+            db.execute('DELETE FROM packages WHERE key IN (SELECT key FROM packages WHERE payload IS NULL '
+                       'ORDER BY created DESC, key DESC LIMIT -1 OFFSET ?)', (MAX_PENDING,))
 
     def discard_pending(self, before=float('inf')):
         if self.path.exists():
             with self.transaction() as db:
                 self._prepare(db)
-                db.execute('DELETE FROM packages WHERE payload IS NOT NULL AND created < ?', (before,))
+                db.execute(f'DELETE FROM packages WHERE {_QUEUED} AND created < ?', (before,))
 
-    def has_pending(self, scope):
-        with self.transaction() as db:
-            self._prepare(db)
-            return db.execute('SELECT 1 FROM packages WHERE scope=? AND payload IS NOT NULL LIMIT 1',
-                              (scope,)).fetchone() is not None
+    def unsaved(self):
+        """``(key, accepted, card text, board or None before the hand-over, scope)`` of every package that is still needed.
 
-    def pending_findings(self):
-        """How many findings of this profile still wait for the board. Rows without a scope are never delivered."""
+        Rows without a scope are never delivered.
+        """
         if not self.path.exists():
-            return 0
+            return []
         with self.transaction() as db:
             self._prepare(db)
-            return sum(len(json.loads(payload)['findings'])
-                       for payload, in db.execute('SELECT payload FROM packages WHERE payload IS NOT NULL AND scope IS NOT NULL'))
+            return [(key, created, _CARD_INSTRUCTION + payload, board, scope) for key, created, payload, board, scope in db.execute(
+                'SELECT key, created, payload, board, scope FROM packages LEFT JOIN handed_over USING (key) '
+                'WHERE payload IS NOT NULL AND scope IS NOT NULL')]
 
-    def pending(self, before=float('inf')):
-        """``{key: since}`` of the packages that have waited for the board since before then."""
-        if not self.path.exists():
-            return {}
-        with self.transaction() as db:
-            self._prepare(db)
-            return dict(db.execute('SELECT key, created FROM packages WHERE payload IS NOT NULL AND scope IS NOT NULL AND created < ?',
-                                   (before,)))
+    def queued(self, scope):
+        return [key for key, _, _, board, bound in self.unsaved() if board is None and bound == scope]
 
 
 @dataclass
@@ -487,7 +495,7 @@ class Collection:
             board = self.board()
             scope = self._scope(board)
             if state is not True:
-                if self.outbox.has_pending(scope):
+                if self.outbox.queued(scope):
                     self.record('auto_observe', 'failed', 'handoff_deferred')
                 return
 
@@ -498,16 +506,18 @@ class Collection:
                 def check():
                     # Redo the consent check after acquiring the native board's
                     # write lock, without taking the config lock around SQLite.
-                    if key not in self.outbox.pending() or self.state() is not True:
+                    if key not in self.outbox.queued(scope) or self.state() is not True:
                         raise ObservationError('handoff_deferred')
 
                 if create is None:
-                    create_card(key, body, board=board, before_create=check, since=self.outbox.pending().get(key))
+                    create_card(key, body, board=board, before_create=check)
                 else:
                     check()
                     create(key, body)
 
-            if self.outbox.flush(scope, still_enabled):
+            if self.outbox.flush(scope, still_enabled, board):
                 self.record('auto_observe', 'handed_over', 'kanban_created')
+            from .delivery import forget_saved
+            forget_saved(self.outbox)
         except (ObservationError, OSError, sqlite3.Error):
             self.record('auto_observe', 'failed', 'handoff_unavailable')

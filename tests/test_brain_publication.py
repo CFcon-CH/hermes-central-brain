@@ -138,10 +138,15 @@ class BrainCardTest(unittest.TestCase):
         self.assertIsNone(reason)
         self.assertTrue(outbox.enqueue('binding', 'session', findings, auto.destination_key(self.target)))
         cards = {}
-        outbox.flush('binding', cards.setdefault)
+        outbox.flush('binding', cards.setdefault, 'board')
         key, body = next(iter(cards.items()))
         self.task = SimpleNamespace(id='t_fixture', idempotency_key=key, body=body, assignee='brain', title=auto.TITLE, status='running', created_at=1,
                                     model_override=None, provider_override=None, current_run_id=2, claim_lock='test-claim')
+
+    def when_due(self, args):
+        """One call of a later run, when the date of the attempt before has passed."""
+        delivery.Ledger(self.home).release(self.task.idempotency_key if self.task else 'none')
+        return json.loads(brain.handle(args))
 
     def test_card_to_observation_to_verified_receipt_never_writes_raw_text(self):
         result = json.loads(brain.handle(self.args))
@@ -167,25 +172,25 @@ class BrainCardTest(unittest.TestCase):
 
     def test_rejects_wrong_role_provider_binding_selection_and_package(self):
         self.profile = 'default'
-        self.assertEqual(json.loads(brain.handle(self.args))['result'], 'rejected')
+        self.assertEqual(self.when_due(self.args)['result'], 'rejected')
         self.profile = 'brain'
         for args in (self.args | {'id': '12'}, self.args | {'index': False}, self.args | {'index': 1},
                      self.args | {'node': []}, self.args | {'node': 'Unknown'}, self.args | {'topic': []},
                      self.args | {'topic': 'private-value'}, self.args | {'topic': 'a' * 65}):
-            self.assertEqual(json.loads(brain.handle(args))['result'], 'failed')
+            self.assertEqual(self.when_due(args)['result'], 'failed')
         with patch.object(self, 'config', replace(self.config, target=self.fixture.config.target)):
-            self.assertEqual(json.loads(brain.handle(self.args))['result'], 'failed')
+            self.assertEqual(self.when_due(self.args)['result'], 'failed')
         off = replace(self.config, target=replace(self.target, nodes={}), features=FeatureFlags(), ranker=None, writer=None)
         with patch.object(self, 'config', off):
-            self.assertEqual(json.loads(brain.handle(self.args))['result'], 'failed')
+            self.assertEqual(self.when_due(self.args)['result'], 'failed')
         for attr, value in (('assignee', 'another'), ('title', 'other'), ('status', 'ready'),
                             ('model_override', 'fixture'), ('provider_override', 'fixture'), ('current_run_id', 3),
                             ('claim_lock', 'lost'), ('idempotency_key', None), ('body', 'ordinary text'),
                             ('body', 'x' * 15001), ('body', None)):
             with patch.object(self.task, attr, value):
-                self.assertEqual(json.loads(brain.handle(self.args))['result'], 'failed')
+                self.assertEqual(self.when_due(self.args)['result'], 'failed')
         with patch.object(self, 'task', None):
-            self.assertEqual(json.loads(brain.handle(self.args))['result'], 'failed')
+            self.assertEqual(self.when_due(self.args)['result'], 'failed')
         self.open.assert_not_called()
 
     def test_invalid_card_data_stops_before_opening_connection(self):
@@ -202,7 +207,7 @@ class BrainCardTest(unittest.TestCase):
     def test_identity_mismatch_holds_later_publication(self):
         self.client.identity = lambda: self.fixture.binding
         for _ in range(2):
-            self.assertEqual(json.loads(brain.handle(self.args))['result'], 'failed')
+            self.assertEqual(self.when_due(self.args)['result'], 'failed')
         self.open.assert_called_once()
 
     def test_changed_task_cannot_open_a_publication(self):
@@ -222,6 +227,6 @@ class BrainCardTest(unittest.TestCase):
                     brain._publish(self.home, delivery.Ledger(self.home), self.config, 'fixture-generation', self.task, 'd' * 64, text,
                                    self.args['node'], None, lambda: True)
                 self.assertEqual(failure.exception.args, ('incomplete_search',))
-                self.assertEqual(json.loads(brain.handle(self.args)),
+                self.assertEqual(self.when_due(self.args),
                                  {'result': 'failed', 'reason': 'incomplete_search'})
                 self.assertIsNone(self.fixture.known)

@@ -1,16 +1,29 @@
-"""``hermes central-brain resend``. Hermes offers it in every profile that uses Central Brain as its memory provider."""
+"""``hermes central-brain check`` and ``resend``. Hermes offers them in every profile that uses Central Brain as its memory provider."""
+import sys
+
+
+def _check(_args):
+    from .central_brain import watch
+
+    try:
+        overdue = watch.check()
+    except Exception as error:  # Its text may name a path, and this goes to a chat.
+        sys.exit(f'Central Brain: Prüfung gescheitert ({type(error).__name__}), überfällige Beobachtungen sind gerade nicht erkennbar.')
+    if overdue:
+        print(overdue)
 
 
 def _resend(_args):
     from .central_brain import watch
 
-    sent, gone = watch.resend()
+    sent, left = watch.resend()
     print(f'Sending again: {", ".join(sent) or "nothing waits"}')
-    if gone:
-        print(f'Deleted from the board, their text is lost: {", ".join(gone)}')
+    if left:
+        print(f'Left alone, because Auto-Observe is off or they belong to another profile: {", ".join(left)}')
 
 
 def register_cli(parser):
     commands = parser.add_subparsers(dest='central_brain_command', required=True)
-    commands.add_parser('resend', help='Send every waiting hand-off again now, including parked and closed cards',
-                        ).set_defaults(func=_resend)
+    for name, run, text in (('check', _check, 'List overdue observations, print nothing if there are none'),
+                            ('resend', _resend, 'Send every waiting hand-off again now, including parked, closed and deleted cards')):
+        commands.add_parser(name, help=text).set_defaults(func=run)

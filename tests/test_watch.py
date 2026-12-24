@@ -1,7 +1,7 @@
-"""Whatever waits too long or is stuck gets one card and a message, and the status never claims more than was verified."""
+"""Whatever waits is counted, listed once it is overdue and can be sent again, and the status claims no more than was verified."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
+from dataclasses import replace
 import importlib.util
 import io
 import json
@@ -17,29 +17,20 @@ from central_brain.service_account import WireError
 from test_host_integration import module
 
 FAILED_READ = ('search', 'before', WireError(500))
-OWNER = {'platform': 'telegram', 'chat_id': 4711}  # As `hermes config set` stores a numeric ID.
-STRANGER = {'platform': 'local', 'chat_id': 'chat-of-somebody-else', 'chat_type': 'dm', 'notifier_profile': 'default',
-            'delivery_mode': 'notify+wake'}
 UNAVAILABLE = ObservationError('publication_journal_unavailable')
+NOTHING = {'state': 'unproven', 'waiting': 0, 'last_success': None, 'last_failure': None, 'overdue': [], 'declined': []}
+# What earlier versions of the ledger can have left in the same file: their tables, and whether they noted a topic.
+OLD_LEDGERS = {
+    'none': (),
+    'by state': ('CREATE TABLE deliveries (card TEXT, digest TEXT, state TEXT, attempts INTEGER, run TEXT, asked TEXT, failure TEXT, failed_at REAL)',
+                 'CREATE TABLE publications (digest TEXT PRIMARY KEY, topic TEXT, page_id TEXT, saved_at REAL)'),
+    'by result': ('CREATE TABLE findings (card TEXT, digest TEXT, since REAL, board TEXT, attempts INTEGER, attempt TEXT, expires REAL, '
+                  'run TEXT, failure TEXT, failed_at REAL, incident TEXT)', 'CREATE TABLE results (card TEXT, digest TEXT)',
+                  'CREATE TABLE choices (digest TEXT PRIMARY KEY NOT NULL, topic TEXT)')}
+CARD_STATES = ('todo', 'ready', 'running', 'scheduled', 'blocked', 'triage', 'done', 'archived')
 
 
 class WatchCase(BrainCase):
-    def setUp(self):
-        super().setUp()
-        self.memory = {watch.OWNER_CHAT: dict(OWNER)}
-        self.enterContext(patch.object(watch, 'memory_config', side_effect=lambda: self.memory))
-        self.subscribe_stranger()
-
-    @property
-    def book(self):
-        return delivery.Ledger(self.home)
-
-    def subscribe_stranger(self):
-        with closing(self.board.connect()) as db:
-            other = self.board.create_task(db, title='Ordinary', body='text', assignee='default', workspace_kind='scratch',
-                                           idempotency_key=None)
-            self.board.add_notify_sub(db, task_id=other, **STRANGER)
-
     def disrupt(self, *cards, times=1):
         for _ in range(times):
             for card in cards:
@@ -47,31 +38,13 @@ class WatchCase(BrainCase):
                 self.run_card(card)
             self.wake_up()
 
-    def exhaust(self, card):
-        """Every automatic attempt fails, so the card is parked without a date."""
-        self.disrupt(card, times=delivery.MAX_ATTEMPTS)
-        self.assertEqual((self.board.task(card).status, self.board.task(card).scheduled_until), ('scheduled', None))
-
     def succeed(self, *cards):
         for card in cards:
             self.assertEqual(self.run_card(card)[-1], 'closed')
 
     def wake_up(self):
-        self.now += delivery.RETRY_DELAYS[-1] + 1
+        self.now += delivery.RETRY_DELAYS[-1] + 2
         self.board.tick()
-
-    def review(self, times=1):
-        """A later session of the default profile on the same machine."""
-        self.profile = 'default'
-        try:
-            for _ in range(times):
-                watch.review()
-        finally:
-            self.profile = 'brain'
-
-    def overdue(self):
-        self.now += watch.LONGEST_WAIT + 1
-        self.review()
 
     def set(self, card, **values):
         with closing(self.board.connect()) as db, db:
@@ -82,366 +55,282 @@ class WatchCase(BrainCase):
         with closing(self.board.connect()) as db:
             self.assertTrue(self.board.complete_task(db, card))
 
-    def messages(self):
-        """What the board notifier sent."""
-        return self.board.all('SELECT task, reason FROM notified')
-
-    def incidents(self):
-        return self.board.all('SELECT id, status, body, block_kind, assignee, idempotency_key FROM tasks WHERE idempotency_key LIKE ? '
-                              'ORDER BY rowid', watch.KEY_PREFIX + '%')
+    def check(self):
+        """The scheduled command, in the default profile."""
+        with patch.object(self, 'profile', 'default'):
+            return watch.check()
 
     def status(self):
-        return watch.status(self.root, self.cloud.target)
+        return watch.status(self.cloud.target)
+
+    def overdue(self):
+        return [(row['card'], row['reason']) for row in self.status()['overdue']]
+
+    def hand_off_cards(self):
+        return self.board.all('SELECT id, status, body FROM tasks WHERE idempotency_key LIKE ? ORDER BY rowid', auto.KEY_PREFIX + '%')
+
+    def seed_old_ledger(self, name, card, state, topic):
+        """One begun write of an earlier version. The board card is all it left of the text."""
+        digest, = delivery.package_digests(self.board.task(card))
+        with delivery.ledger().transaction() as db:
+            for statement in OLD_LEDGERS[name]:
+                db.execute(statement)
+            if name == 'by state':
+                db.execute('INSERT INTO deliveries VALUES (?, ?, ?, 1, NULL, NULL, NULL, NULL)', (card, digest, state))
+                db.execute('INSERT INTO publications VALUES (?, ?, NULL, NULL)', (digest, topic))
+            elif name == 'by result':
+                db.execute('INSERT INTO findings (card, digest, attempts) VALUES (?, ?, 1)', (card, digest))
+                db.execute('INSERT INTO choices VALUES (?, ?)', (digest, topic))
 
 
-class IncidentTest(WatchCase):
-    def test_ordinary_waiting_is_no_disruption_and_the_deadline_makes_it_one(self):
-        for name, prepare in (('not started', lambda card: None),
-                              ('waits behind another card', lambda card: self.set(card, status='todo')),
-                              ('worker always dies', self.board_claim),
-                              ('waits for its date', lambda card: (self.cloud.faults.append(FAILED_READ), self.run_card(card)))):
+class CheckTest(WatchCase):
+    def test_ordinary_waiting_is_silent_and_the_deadline_makes_it_overdue(self):
+        for name, prepare, reason in (
+                ('not started', lambda card: None, 'not_processed'),
+                ('waits behind another card', lambda card: self.set(card, status='todo'), 'not_processed'),
+                ('worker always dies', lambda card: self.board.claim(card), 'not_processed'),
+                ('waits for its date', lambda card: (self.cloud.faults.append(FAILED_READ), self.run_card(card)), 'read_unavailable')):
             with self.subTest(name=name):
                 self.setUp()
                 card = self.card()
                 prepare(card)
-                self.now += watch.LONGEST_WAIT - 1
-                self.review()
-                self.assertEqual((self.incidents(), self.messages()), ([], []))
-                self.now += 2
-                self.review(3)
-                incident, = self.incidents()
-                self.assertEqual((incident['status'], incident['block_kind'], incident['assignee']), ('blocked', 'needs_input', 'default'))
-                self.assertIn(card, incident['body'])
-                message, = self.messages()
-                self.assertEqual(message['task'], incident['id'])
-                self.assertIn(incident['idempotency_key'].removeprefix(watch.KEY_PREFIX), message['reason'])
+                self.now += watch.LONGEST_WAIT
+                self.assertEqual((self.check(), self.overdue()), ('', []))
+                self.now += 1
+                self.assertEqual(self.overdue(), [(card, reason)])
+                self.assertIn(f'- {watch.EXPLAIN[reason]}: {card}', self.check())
 
-    def board_claim(self, card):
-        self.board.claim(card)
+    def test_reminder_comes_back_until_the_last_overdue_finding_has_a_result(self):
+        """From the review: a message lost by a fast recovery, and an alarm left open for good. Nothing is remembered any more."""
+        first, second = self.card(), self.card(*FINDINGS[1:], key='b')
+        self.now += watch.LONGEST_WAIT + 1
+        for _ in range(3):
+            self.assertIn('3 Beobachtungen', self.check())
+        self.succeed(first)
+        for _ in range(3):
+            reminder = self.check()
+            self.assertIn('2 Beobachtungen', reminder)
+            self.assertNotIn(first, reminder)
+        self.run_card(second, 2)
+        self.assertEqual((self.check(), self.status()['overdue']), ('', []))
+
+    def test_check_and_status_change_no_card_and_no_file(self):
+        self.disrupt(self.card(), self.card(FINDINGS[1], key='b'))
+        self.close_outside('t_1')
+
+        def everything():
+            return self.board.all('SELECT * FROM tasks'), self.board.all('SELECT * FROM task_events'), {
+                path: path.read_bytes() for path in self.root.rglob('*') if path.is_file()}
+
+        self.check()
+        before = everything()
+        self.assertTrue(self.check())
+        self.status()
+        self.assertEqual(everything(), before)
 
     def test_owner_sets_the_deadline(self):
         for value, hours in ((1, 1), (0.5, 0.5), (48, 48), (0, 6), (-1, 6), ('1', 6), (True, 6), (None, 6)):
             with self.subTest(value=value):
                 self.setUp()
-                self.memory[watch.OWNER_HOURS] = value
+                self.memory = {watch.OVERDUE_HOURS: value}
                 self.card()
-                self.now += hours * 3600 - 1
-                self.review()
-                self.assertEqual(self.messages(), [])
-                self.now += 2
-                self.review()
-                self.assertEqual(len(self.messages()), 1)
+                self.now += hours * 3600
+                self.assertEqual(self.check(), '')
+                self.now += 1
+                self.assertTrue(self.check())
+        with patch.object(watch, 'memory_config', side_effect=watch.SetupError('profile_config_unavailable')):
+            self.assertEqual(watch.longest_wait(), watch.LONGEST_WAIT)
 
-    def test_card_that_nothing_will_start_again_is_reported_at_once(self):
+    def test_card_that_nothing_will_start_again_is_overdue_at_once(self):
         for name, stop, reason in (
-                ('blocked', lambda card: self.set(card, status='blocked'), 'wird nicht bearbeitet'),
-                ('triage', lambda card: self.set(card, status='triage'), 'wird nicht bearbeitet'),
-                ('parked without a date', lambda card: self.set(card, status='scheduled'), 'wird nicht bearbeitet'),
-                ('closed', self.close_outside, 'geschlossen, bevor gespeichert war'),
-                ('archived', lambda card: self.set(card, status='archived'), 'geschlossen, bevor gespeichert war'),
-                ('deleted', self.board_delete, 'gelöscht')):
+                ('blocked', lambda card: self.set(card, status='blocked'), 'not_processed'),
+                ('triage', lambda card: self.set(card, status='triage'), 'not_processed'),
+                ('parked without a date', lambda card: self.set(card, status='scheduled'), 'not_processed'),
+                ('closed', self.close_outside, 'card_closed'),
+                ('archived', lambda card: self.set(card, status='archived'), 'card_closed'),
+                ('deleted', lambda card: self.board.delete(card), 'card_gone')):
             with self.subTest(name=name):
                 self.setUp()
                 card = self.card()
                 stop(card)
-                self.review(5)
-                incident, = self.incidents()
-                self.assertEqual((incident['status'], len(self.messages())), ('blocked', 1))
-                self.assertIn(reason, self.messages()[0]['reason'])
+                (shown, found), = self.overdue()
+                self.assertEqual((found, shown.startswith('Paket ') if name == 'deleted' else shown), (reason, name == 'deleted' or card))
+                self.assertIn(watch.EXPLAIN[reason], self.check())
                 self.assertEqual((self.status()['state'], self.status()['waiting']), ('failing', 1))
 
-    def board_delete(self, card):
-        self.board.delete(card)
+    def test_finding_without_attempts_left_is_overdue_although_its_card_has_another_date(self):
+        card = self.card(*FINDINGS[:2])
+        self.cloud.faults.extend([FAILED_READ] * 2)
+        self.run_card(card, 2)
+        with delivery.ledger()._open() as db:
+            db.execute('UPDATE attempts SET due=NULL WHERE rowid=1')
+        self.assertEqual((self.board.task(card).status, self.overdue()), ('scheduled', [(card, 'read_unavailable')]))
 
-    def test_many_packages_and_sessions_in_one_disruption_share_card_and_message(self):
-        cards = [self.card(FINDINGS[index % 3], key='abcdef'[index]) for index in range(6)]
-        self.disrupt(*cards, times=2)
-        self.review(3)
-        self.assertEqual(len(self.messages()), 1)
-        incident, = self.incidents()
-        for card in cards:
-            self.assertIn(f'- {card}: ', incident['body'])
+    def test_long_list_stays_short(self):
+        for number in range(13):
+            self.close_outside(self.card(f'Finding number{number} stays on its card.', key=str(number)))
+        reminder = self.check()
+        self.assertIn('13 Beobachtungen', reminder)
+        self.assertIn('t_10 und 3 weitere', reminder)
+        self.assertEqual(len(reminder.splitlines()), 3)
 
-    def test_simultaneous_reviews_make_one_card(self):
-        for card in (self.card(), self.card(FINDINGS[1], key='b')):
-            self.set(card, status='blocked')
-        with ThreadPoolExecutor(8) as pool:
-            list(pool.map(lambda _: watch.review(), range(16)))
-        self.review()
-        self.assertEqual((len(self.messages()), len(self.incidents())), (1, 1))
-
-    def test_recovery_closes_the_incident_silently_and_the_next_disruption_reports_again(self):
-        first, second = self.card(FINDINGS[0], key='a'), self.card(FINDINGS[1], key='b')
-        self.disrupt(first, second)
-        self.review()
-        self.succeed(first)
-        self.review()
-        incident, = self.incidents()
-        self.assertEqual(incident['status'], 'blocked', 'One package still waits')
-        self.assertNotIn(f'- {first}:', incident['body'])
-        self.succeed(second)
-        self.review(2)
-        self.assertEqual((self.incidents()[0]['status'], len(self.messages())), ('done', 1))
-        self.assertFalse([row for row in self.board.all('SELECT task FROM subs') if row['task'] == incident['id']])
-        self.disrupt(self.card(FINDINGS[2], key='c'))
-        self.review()
-        self.assertEqual(([row['status'] for row in self.incidents()], len(self.messages())), (['done', 'blocked'], 2))
-
-    def test_new_disruption_is_not_hidden_by_an_older_stuck_package(self):
-        stuck, fine, later = self.card(FINDINGS[0], key='a'), self.card(FINDINGS[1], key='b'), self.card(FINDINGS[2], key='c')
-        self.set(stuck, status='blocked')
-        self.review()
-        self.now += 60
-        self.succeed(fine)
-        self.set(later, status='blocked')
-        self.review(3)
-        self.assertEqual((len(self.messages()), len(self.incidents())), (2, 2))
-
-    def test_finding_that_joins_while_a_disruption_ends_is_never_part_of_the_ended_one(self):
-        first, late = self.card(FINDINGS[0], key='a'), self.card(FINDINGS[1], key='b')
-        self.set(first, status='blocked')
-        self.review()
-        self.set(first, status='ready')
-        self.succeed(first)
-        self.set(late, status='blocked')
-        self.review(2)
-        ended, new = self.incidents()
-        self.assertEqual((ended['status'], new['status'], len(self.messages())), ('done', 'blocked', 2))
-        self.assertIn(late, new['body'])
-        row, = self.book.waiting()
-        self.assertEqual(watch.KEY_PREFIX + row['incident'], new['idempotency_key'])
-
-    def test_incident_closed_by_hand_comes_back_while_something_waits(self):
-        self.set(self.card(), status='blocked')
-        self.review()
-        incident = self.incidents()[0]['id']
-        for closing_status in ('done', 'archived'):
-            self.set(incident, status=closing_status)
-            self.review()
-            self.assertEqual([(row['id'], row['status']) for row in self.incidents()], [(incident, 'blocked')])
-
-    def test_all_clear_needs_a_result_and_not_a_closed_card(self):
-        """From the review: a reported card is closed from outside, and the incident must not say that all is saved."""
-        card = self.card()
-        self.disrupt(card, times=3)
-        self.close_outside(card)
-        self.review(5)
-        incident, = self.incidents()
-        self.assertEqual((incident['status'], self.status()['waiting'], len(self.messages())), ('blocked', 1, 1))
-        self.assertIn('geschlossen, bevor gespeichert war', incident['body'])
-        self.assertEqual(self.cloud.created(), [])
-        self.assertEqual(self.board.all('SELECT count(*) AS cards FROM tasks WHERE idempotency_key LIKE ?', auto.KEY_PREFIX + '%'),
-                         [{'cards': 1}], 'No replacement card')
-
-    def test_ledger_that_takes_no_notes_is_reported_and_hides_nothing(self):
-        """From the review: a card closed after its create, then a ledger that can only be read."""
-        for name, broken in (('read only', '_open'), ('unreadable', 'transaction')):
-            with self.subTest(name=name):
-                self.setUp()
-                closed, parked = self.card(), self.card(FINDINGS[1], key='b')
-                self.assertTrue(self.kill(closed, self.publish, 'create', 'after'))
-                self.close_outside(closed)
-                self.set(parked, status='blocked')
-                with patch.object(delivery.Ledger, broken, side_effect=UNAVAILABLE), self.assertLogs(auto.__name__, 'WARNING'):
-                    self.review(5)
-                    incident, = self.incidents()
-                    self.assertEqual((incident['status'], len(self.messages())), ('blocked', 1))
-                    self.assertIn('Zustellnachweis', self.messages()[0]['reason'])
-                    self.assertIn(parked, incident['body'])
-                    self.assertEqual(closed in incident['body'], name == 'read only')
-                    self.overdue()
-                    self.assertEqual(self.status()['state'], 'failing' if name == 'read only' else 'unknown')
-                self.review(2)
-                outage, stuck = self.incidents()
-                self.assertEqual((outage['status'], stuck['status'], len(self.messages())), ('done', 'blocked', 2))
-                self.assertTrue(closed in stuck['body'] and parked in stuck['body'])
-
-    def test_ledger_that_is_only_busy_is_no_disruption(self):
-        self.card()
-        with patch.object(delivery.Ledger, '_open', side_effect=UNAVAILABLE), self.assertLogs(auto.__name__, 'WARNING'):
-            self.review(3)
-            self.assertEqual((self.incidents(), self.messages()), ([], []))
-            self.now += watch.LONGEST_WAIT + 1
-            self.review(3)
-            self.assertEqual((len(self.incidents()), len(self.messages())), (1, 1))
-
-    def test_disruption_that_cannot_be_shown_does_not_hide_the_others(self):
-        first, second = self.card(FINDINGS[0], key='a'), self.card(FINDINGS[1], key='b')
-        self.set(first, status='blocked')
-        self.book.assess([first], str(self.board.path))
-        self.now += 60
-        self.succeed(self.card(FINDINGS[2], key='c'))
-        self.set(second, status='blocked')
-        show, bad = watch._show, self.book.waiting()[0]['incident']
-
-        def fails(db, kanban_db, incident, body):
-            if incident == bad:
-                raise OSError('private path')
-            return show(db, kanban_db, incident, body)
-
-        with patch.object(watch, '_show', fails), self.assertLogs(watch.__name__, 'WARNING') as logs:
-            self.review(2)
-        self.assertNotIn('private path', ' '.join(logs.output))
-        self.assertEqual((len(self.incidents()), len(self.messages())), (1, 1))
-        self.assertIn(second, self.incidents()[0]['body'])
-        self.assertIsNone(self.status()['last_check'], 'The check was not complete')
-        self.review()
-        self.assertEqual((len(self.incidents()), len(self.messages())), (2, 2))
-        self.assertEqual(self.status()['last_check'], {'time': watch._iso(self.now), 'late': False})
-
-    def test_message_goes_only_to_the_owner(self):
-        self.subscribe_stranger()
-        self.set(self.card(), status='blocked')
-        self.review()
-        self.assertEqual((self.recipients(), len(self.messages())), ([('telegram', '4711')], 1))
-
-    def recipients(self):
-        return [(row['platform'], row['chat']) for row in self.board.all(
-            'SELECT platform, chat FROM subs WHERE task IN (SELECT id FROM tasks WHERE idempotency_key LIKE ?)', watch.KEY_PREFIX + '%')]
-
-    def test_without_a_released_chat_nobody_is_messaged_and_the_blocked_card_stays_visible(self):
-        for memory in ({}, {watch.OWNER_CHAT: None}, {watch.OWNER_CHAT: 'telegram:4711'}, {watch.OWNER_CHAT: {'platform': 'telegram'}},
-                       {watch.OWNER_CHAT: {'platform': '', 'chat_id': '4711'}}, {watch.OWNER_CHAT: {'platform': 'telegram', 'chat_id': True}},
-                       {watch.OWNER_CHAT: OWNER | {'user': 'x'}}, {watch.OWNER_CHAT: {'platform': 'telegram', 'chat_id': '47\n11'}}):
-            with self.subTest(memory=memory):
-                self.setUp()
-                self.memory = memory
-                self.disrupt(self.card(), times=2)
-                self.review()
-                self.assertEqual((self.recipients(), self.messages()), ([], []))
-                incident, = self.incidents()
-                self.assertEqual(incident['status'], 'blocked')
-                self.assertIn('Confluence antwortet nicht', incident['body'])
-
-    def test_unreadable_configuration_leaves_the_card_visible_as_well(self):
-        with patch.object(watch, 'memory_config', side_effect=watch.SetupError('profile_config_unavailable')):
-            self.disrupt(self.card(), times=2)
-            self.assertEqual((self.recipients(), self.incidents()[0]['status']), ([], 'blocked'))
-
-    def test_chat_released_during_a_disruption_gets_its_message_whatever_somebody_did_with_the_card(self):
-        def blocked_again(incident):
-            with closing(self.board.connect()) as db:
-                self.assertTrue(self.board.block_task(db, incident, reason='Seen, waiting for the owner.', kind='needs_input'))
-
-        for name, change in (('untouched', lambda incident: None), ('blocked with another reason', blocked_again),
-                             ('scheduled', lambda incident: self.set(incident, status='scheduled')),
-                             ('triage', lambda incident: self.set(incident, status='triage')),
-                             ('closed', self.close_outside)):
-            with self.subTest(name=name):
-                self.setUp()
-                self.memory = {}
-                self.disrupt(self.card(), times=2)
-                change(self.incidents()[0]['id'])
-                self.review()
-                self.memory = {watch.OWNER_CHAT: OWNER | {'thread_id': '7'}}
-                self.review(3)
-                message, = self.messages()
-                self.assertIn('Confluence antwortet nicht', message['reason'])
-                self.assertEqual((self.recipients(), self.incidents()[0]['status']), ([('telegram', '4711')], 'blocked'))
-
-    def test_quiet_board_is_never_locked_or_created(self):
-        with patch.object(self.board, 'connect', side_effect=AssertionError('opened')) as connect:
-            self.board.path = self.root / 'missing.db'
-            watch.review()
-            connect.assert_not_called()
-        self.assertFalse(self.board.path.exists())
-
-    def test_profile_that_never_handed_anything_over_gets_no_ledger(self):
-        self.review()
-        self.assertFalse(self.book.path.exists())
-
-    def test_messages_fit_the_notifier_and_carry_no_finding_or_connection_detail(self):
-        for code in (*watch.EXPLAIN, 'something_new', 'service_account_scope_missing:write:page:confluence', 'x' * 200):
-            reason = watch.message('0a1b2c3d', dict.fromkeys(map(str, range(128)), code))
-            with self.subTest(code=code):
-                self.assertLessEqual(len(reason), 160)
-                self.assertTrue(reason.isprintable())
-        self.disrupt(self.card(), times=3)
-        stored = json.dumps([self.board.all('SELECT * FROM task_events'), self.incidents(), self.messages()])
-        for private in (FINDINGS[0], str(self.root), 'fixture-account', self.cloud.target.site):
-            self.assertNotIn(private, stored)
-
-    def test_incident_card_is_not_mistaken_for_a_package(self):
+    def test_reminder_and_status_carry_no_finding_or_connection_detail(self):
         self.disrupt(self.card(), times=2)
-        task = self.board.task(self.incidents()[0]['id'])
-        self.assertFalse(delivery.is_handoff(task))
-        self.assertIsNone(delivery.gate(tool_name='kanban_complete', args={'task_id': task.id}))
+        self.board.delete(self.card(FINDINGS[1], key='b'))
+        self.queue(FINDINGS[2], session='c')
+        self.now += watch.LONGEST_WAIT + 1
+        shown = self.check() + json.dumps(self.status())
+        self.assertIn('Paket ', shown)
+        for private in (*FINDINGS, str(self.root), 'fixture-account'):
+            self.assertNotIn(private, shown)
+
+    def test_ledger_that_cannot_be_read_is_an_error_and_never_silence(self):
+        self.card()
+        with patch.object(delivery.Ledger, 'waiting', side_effect=UNAVAILABLE), self.assertRaises(ObservationError):
+            self.check()
+        with patch.object(delivery.Ledger, '_open', side_effect=UNAVAILABLE):
+            self.now += watch.LONGEST_WAIT + 1
+            self.assertTrue(self.check(), 'Reading needs no write lock')
 
 
 class WaitingTest(WatchCase):
-    """Only a stored result ends the waiting."""
+    """There is one question, and only a stored result ends the waiting."""
 
-    def test_finding_waits_from_the_hand_over_on_whatever_happens_to_its_card(self):
-        card = self.card(*FINDINGS)
-        self.assertEqual({row['card'] for row in self.book.waiting()}, {card})
+    def test_finding_waits_from_the_outbox_on_whatever_happens_to_its_card(self):
+        self.queue(*FINDINGS)
+        self.assertEqual((self.status()['waiting'], self.status()['state']), (3, 'waiting'))
+        card, = self.hand_over()
+        self.assertEqual(self.status()['waiting'], 3)
         self.board.delete(card)
         self.assertEqual(self.status()['waiting'], 3)
 
-    def test_hand_off_of_an_older_version_waits_as_soon_as_it_is_seen(self):
-        for name, body in (('readable', None), ('unreadable', 'Changed by somebody')):
-            with self.subTest(name=name):
-                self.setUp()
-                with patch.object(delivery, 'register'):
-                    card = self.card(*FINDINGS[:2])
-                if body:
-                    self.set(card, body=body)
-                self.assertFalse(self.book.path.exists())
-                self.review()
-                self.assertEqual(self.status()['waiting'], 1 if body else 2)
-                self.board.delete(card)
-                self.review()
-                self.assertEqual(len(self.messages()), 1)
-
-    def test_outbox_keeps_its_copy_until_the_ledger_knows_the_card(self):
-        outbox = auto.Outbox(self.root)
-        outbox.enqueue('scope', 'session', (('measured', FINDINGS[0]),), auto.destination_key(self.cloud.target))
-        with patch.object(self, 'home', self.root / 'profiles' / 'missing'), patch.object(
-                sys.modules['hermes_cli.profiles'], 'get_profile_dir', lambda _name: self.root / 'profiles' / 'missing'):
-            self.profile = 'default'
-            for _ in range(2):
-                with self.assertRaisesRegex(ObservationError, 'publication_journal_unavailable'):
-                    outbox.flush('scope', auto.create_card)
-        self.assertEqual(outbox.pending_findings(), 1)
-        outbox.flush('scope', auto.create_card)
-        self.profile = 'brain'
-        self.assertEqual((outbox.pending_findings(), len(self.book.waiting())), (0, 1))
-        self.assertEqual(self.board.all('SELECT count(*) AS cards FROM tasks WHERE idempotency_key LIKE ?', auto.KEY_PREFIX + '%'),
-                         [{'cards': 1}])
-
     def test_deadline_counts_from_the_outbox_and_not_from_the_card(self):
-        outbox = auto.Outbox(self.root)
-        destination = auto.destination_key(self.cloud.target)
-        outbox.enqueue('scope', 'session', (('measured', FINDINGS[0]),), destination)
-        self.now += watch.LONGEST_WAIT
-        self.review()
-        self.assertEqual((self.messages(), self.status()['state']), ([], 'waiting'))
-        self.now += 1
-        accepted, = outbox.pending(self.now).values()
-        outbox.flush('scope', lambda key, body: auto.create_card(key, body, since=accepted))
-        self.review()
-        self.assertEqual(len(self.messages()), 1)
-
-    def test_package_stuck_in_the_outbox_is_reported_by_its_own_profile_until_it_has_a_card(self):
-        outbox = auto.Outbox(self.root)
-        outbox.enqueue('changed setup', 'session', (('measured', FINDINGS[0]),), auto.destination_key(self.cloud.target))
+        self.queue()
         self.now += watch.LONGEST_WAIT + 1
-        for _ in range(3):
-            self.review()
-            watch.review()  # The brain profile has another outbox and must not call this one settled.
-        incident, = self.incidents()
-        self.assertEqual((incident['status'], len(self.messages()), self.status()['state']), ('blocked', 1, 'failing'))
-        self.assertIn('Einrichtung', self.messages()[0]['reason'])
-        self.assertNotIn(FINDINGS[0], incident['body'])
-        outbox.flush('changed setup', auto.create_card)
-        self.review()
-        self.assertEqual((self.incidents()[0]['status'], len(self.messages())), ('done', 1))
+        card, = self.hand_over()
+        self.assertEqual(self.overdue(), [(card, 'not_processed')])
 
-    def test_card_closed_before_this_version_is_left_alone(self):
-        with patch.object(delivery, 'register'):
-            card = self.card()
-        self.close_outside(card)
-        self.review(2)
-        self.assertEqual((self.incidents(), self.messages(), self.status()['waiting']), ([], [], 0))
+    def test_package_that_never_got_a_card_is_overdue(self):
+        self.queue()
+        self.now += watch.LONGEST_WAIT + 1
+        (name, reason), = self.overdue()
+        self.assertEqual((name[:6], reason), ('Paket ', 'no_card'))
+        self.assertIn('Einrichtung', self.check())
+
+    def test_text_leaves_the_outbox_once_every_finding_has_a_result(self):
+        card = self.card(*FINDINGS[:2])
+        self.worker(card, self.publish)
+        delivery.forget_saved(self.outbox)
+        self.assertEqual(len(self.outbox.unsaved()), 1, 'One of two is saved')
+        self.reclaim(card)
+        self.run_card(card, 2)
+        delivery.forget_saved(self.outbox)
+        self.assertEqual(self.outbox.unsaved(), [])
+        self.assertNotIn(FINDINGS[0], str(self.outbox.unsaved()))
+        self.assertFalse(self.outbox.enqueue('scope', 'a', [('measured', text) for text in FINDINGS[:2]],
+                                             auto.destination_key(self.cloud.target)), 'Its key still prevents a second hand-over')
+        self.card(FINDINGS[2], key='c')
+        with patch.object(delivery.Ledger, 'waiting', side_effect=UNAVAILABLE), self.assertLogs(auto.__name__, 'WARNING'):
+            delivery.forget_saved(self.outbox)
+        self.assertEqual(len(self.outbox.unsaved()), 1)
+
+    def test_every_profile_that_hands_over_is_asked(self):
+        other = auto.Outbox(self.root / 'profiles' / 'other')
+        other.path.parent.mkdir()
+        other.enqueue('scope', 'session', [('measured', FINDINGS[0])], auto.destination_key(self.cloud.target))
+        self.queue(FINDINGS[1])
+        self.assertEqual(self.status()['waiting'], 2)
+
+    def test_card_on_another_board_is_asked_as_well_and_a_board_that_is_gone_stays_gone(self):
+        main, second = self.board.path, self.root / 'second.db'
+
+        def on(path, step, *args):
+            self.board.path = path
+            try:
+                return step(*args)
+            finally:
+                self.board.path = main
+
+        on(second, self.board.create)
+        there = on(second, self.card)
+        self.assertEqual((self.status()['waiting'], self.overdue()), (1, []))
+        on(second, self.close_outside, there)
+        self.assertEqual(self.overdue(), [(there, 'card_closed')])
+        self.assertEqual(watch.resend(), ([there], []))
+        self.assertEqual(on(second, self.board.task, there).status, 'ready')
+        second.unlink()
+        self.assertEqual([reason for _, reason in self.overdue()], ['card_gone'])
+        (moved,), _ = watch.resend()
+        self.assertFalse(second.exists())
+        self.succeed(moved)
+        self.assertEqual(self.status()['waiting'], 0)
+
+    def test_every_state_an_older_version_can_have_left_counts_and_can_be_sent(self):
+        """From the review: a begun write in an older ledger, with its topic, on a card that was closed. It had become invisible."""
+        for ledger in OLD_LEDGERS:
+            for state in ('asked', 'sending', 'failed') if ledger == 'by state' else (None,):
+                for topic in (None, 'verification') if ledger != 'none' else (None,):
+                    for card_state in CARD_STATES:
+                        with self.subTest(ledger=ledger, state=state, topic=topic, card=card_state):
+                            self.setUp()
+                            card = self.old_card()
+                            self.set(card, status=card_state)
+                            self.seed_old_ledger(ledger, card, state, topic)
+                            self.assertEqual(self.status()['waiting'], 1)
+                            self.now += watch.LONGEST_WAIT + 1
+                            self.assertIn(card, self.check())
+                            self.assertEqual(watch.resend(), ([card], []))
+                            self.set(card, status='ready')  # The board starts what is still queued, and reclaims what died.
+                            if ledger != 'none':
+                                refused, = self.worker(card, self.decline)
+                                self.assertEqual(refused['reason'], 'decline_after_publish')
+                                self.reclaim(card)
+                            self.succeed(card)
+                            page, = self.cloud.created()
+                            self.assertEqual(page['title'].startswith('Central Brain wiki: '), topic is not None, 'The first choice stays')
+                            self.assertEqual((self.status()['waiting'], self.check()), (0, ''))
+
+    def test_page_an_older_version_never_heard_back_about_is_found_although_the_search_does_not_know_it(self):
+        for topic in (None, 'verification'):
+            with self.subTest(topic=topic):
+                self.setUp()
+                card = self.old_card()
+                self.kill(card, lambda: self.publish(**({'topic': topic} if topic else {})), 'create', 'after')
+                delivery.ledger().path.unlink()
+                self.cloud.unindexed.update(page['id'] for page in self.cloud.created())
+                self.seed_old_ledger('by state', card, 'sending', topic)
+                self.close_outside(card)
+                self.now += 1000
+                watch.resend()
+                self.succeed(card)
+                self.assertEqual((len(self.cloud.created()), self.status()['waiting']), (1, 0))
+
+    def test_changed_card_waits_and_is_sent_with_the_original_text(self):
+        card = self.card()
+        body = self.board.task(card).body
+        self.set(card, body='Changed by somebody')
+        self.assertEqual(self.status()['waiting'], 1)
+        watch.resend()
+        self.assertEqual(self.board.task(card).body, body)
+        self.succeed(card)
+
+    def test_changed_card_of_an_older_version_waits_until_a_person_closes_it(self):
+        card = self.old_card()
+        self.set(card, body='Changed by somebody')
+        self.now += watch.LONGEST_WAIT + 1
+        self.assertEqual(self.overdue(), [(card, 'not_processed')])
+        self.close_outside(card)  # Its text is nowhere any more, so there is nothing left to send.
+        self.assertEqual(self.status()['waiting'], 0)
+
+    def test_note_on_a_card_is_no_new_finding_once_the_package_is_settled(self):
+        """Found by the random order: a refused package was forgotten, and a changed card brought it back for good."""
+        for settled, waiting in ((1, 1), (2, 0)):
+            with self.subTest(settled=settled):
+                self.setUp()
+                card = self.old_card(*FINDINGS[:2])
+                self.worker(card, *[lambda index=index: self.decline(index) for index in range(settled)])
+                self.set(card, status='blocked', body='A person has noted something here.')
+                self.assertEqual(self.status()['waiting'], waiting)
 
     def test_card_closed_during_its_write_waits_until_the_page_is_confirmed(self):
         """The old worker is still alive when somebody closes its card."""
@@ -467,8 +356,7 @@ class WaitingTest(WatchCase):
                 with patch.object(delivery.Ledger, 'choose', noted), patch.object(self.cloud, 'request', sending):
                     result, = self.worker(card, self.publish)
                 self.assertEqual((result['result'], len(self.cloud.created())), ('failed', created))
-                self.review()
-                self.assertEqual((self.status()['waiting'], len(self.messages())), (1, 1))
+                self.assertEqual(self.overdue(), [(card, 'card_closed')])
                 if created:  # Nobody can tell this from Auto-Write being switched off, so it stays held until Check and Apply.
                     self.now += 1000
                     watch.resend()
@@ -477,99 +365,29 @@ class WaitingTest(WatchCase):
                 self.now += 1000
                 self.assertEqual(watch.resend(), ([card], []))
                 self.succeed(card)
-                self.review()
-                self.assertEqual((len(self.cloud.created()), self.status()['waiting'], self.incidents()[0]['status']), (1, 0, 'done'))
-
-    def test_declined_finding_is_neither_a_success_nor_a_disruption(self):
-        card = self.card()
-        self.worker(card, self.decline, self.close, lambda: self.close('kanban_block'))
-        self.overdue()
-        self.assertEqual(self.board.task(card).status, 'blocked', 'The card itself stays visible for a person')
-        self.assertEqual((self.incidents(), self.messages(), self.status()['waiting']), ([], [], 0))
-        self.assertEqual((self.status()['state'], self.status()['last_success']), ('unproven', None))
-
-    def test_disruption_ends_although_a_declined_finding_still_waits_for_a_person(self):
-        card = self.card(*FINDINGS[:2])
-        self.worker(card, lambda: self.decline(1))
-        self.reclaim(card)
-        self.disrupt(card, times=2)
-        self.assertEqual([row['status'] for row in self.incidents()], ['blocked'])
-        self.assertEqual(self.worker(card, self.publish, lambda: self.close('kanban_block'))[1], 'closed')
-        self.review()
-        self.assertEqual((self.board.task(card).status, [row['status'] for row in self.incidents()], len(self.messages())),
-                         ('blocked', ['done'], 1))
-
-
-class BoardsTest(WatchCase):
-    """The brain profile has one ledger, but there can be several boards. A worker or a session sees only its own."""
-
-    def setUp(self):
-        super().setUp()
-        self.main, self.second = self.board.path, self.root / 'second.db'
-        self.use(self.second)
-        self.board.create()
-        self.there = self.card(FINDINGS[1], key='b')
-        self.use(self.main)
-        self.here = self.card()
-
-    def use(self, path):
-        self.board.path = path
-
-    def test_card_on_another_board_is_not_taken_for_a_deleted_one(self):
-        self.review(3)
-        self.assertEqual((self.incidents(), self.messages(), self.status()['waiting']), ([], [], 2))
-        for path, card in ((self.main, self.here), (self.second, self.there)):
-            self.use(path)
-            self.set(card, status='blocked')
-            self.review(3)
-        for path, card in ((self.main, self.here), (self.second, self.there)):
-            self.use(path)
-            self.review()
-            incident, = self.incidents()
-            self.assertEqual((incident['status'], len(self.messages()), incident['body'].count('- t_')), ('blocked', 1, 1))
-            self.assertIn(f'- {card}: ', incident['body'])
-
-    def test_one_command_reaches_every_board(self):
-        self.close_outside(self.here)
-        self.use(self.second)
-        self.close_outside(self.there)
-        self.assertEqual(watch.resend(), (sorted([self.here, self.there]), []))
-        for path, card in ((self.main, self.here), (self.second, self.there)):
-            self.use(path)
-            self.succeed(card)
-        self.assertEqual(self.status()['waiting'], 0)
-
-    def test_cards_of_a_board_that_is_gone_are_reported_once_by_another_one(self):
-        self.second.unlink()
-        self.review(3)
-        incident, = self.incidents()
-        self.assertEqual(len(self.messages()), 1)
-        self.assertIn(f'- {self.there}: Karte gel', incident['body'])
-        self.assertEqual(watch.resend(), ([self.here], [self.there]))
-        self.assertFalse(self.second.exists())
+                self.assertEqual((len(self.cloud.created()), self.status()['waiting'], self.check()), (1, 0, ''))
 
 
 class ResendTest(WatchCase):
     """After the last attempt only a person starts a card again, with one command for all of them."""
 
-    def test_no_save_and_no_review_ever_wakes_a_parked_card(self):
-        """From the review: two checks with the same old view of the board gave a card a third extra attempt."""
-        exhausted = self.card()
-        self.exhaust(exhausted)
-        self.now += 60
+    def test_nothing_but_the_command_wakes_a_parked_card(self):
+        parked = self.card()
+        self.disrupt(parked, times=len(delivery.RETRY_DELAYS) + 1)
         self.succeed(self.card(FINDINGS[1], key='b'))
-        with ThreadPoolExecutor(4) as pool:
-            list(pool.map(lambda _: watch.review(), range(8)))
-        self.review(3)
-        row, = self.book.waiting()
-        self.assertEqual((self.board.task(exhausted).status, row['attempts']), ('scheduled', delivery.MAX_ATTEMPTS))
+        for _ in range(3):
+            self.check()
+            self.wake_up()
+        self.assertEqual((self.board.task(parked).status, self.overdue()), ('scheduled', [(parked, 'read_unavailable')]))
 
     def test_one_command_sends_everything_that_waits(self):
         parked = self.card()
-        self.exhaust(parked)
+        self.disrupt(parked, times=len(delivery.RETRY_DELAYS) + 1)
         dated = self.card('A finding that waits for its date.', key='b')
         self.cloud.faults.append(FAILED_READ)
         self.run_card(dated)
+        old = self.old_card('A finding of an older version.', key='5')
+        self.close_outside(old)
         others = {status: self.card(f'A finding on a card that is {status}.', key=key)
                   for key, status in zip('cdef', ('blocked', 'triage', 'done', 'archived'))}
         for status, card in others.items():
@@ -580,22 +398,22 @@ class ResendTest(WatchCase):
         self.worker(declined, self.decline, lambda: self.close('kanban_block'))
         self.board.claim(running)
         self.board.delete(gone)
-        self.review()
+        self.queue('A finding that never got a card.', session='6')
 
-        sent, lost = watch.resend()
-        self.assertEqual((set(sent), lost), ({parked, dated, running, *others.values()}, [gone]))
+        with patch.object(self, 'profile', 'default'):
+            sent, left = watch.resend()
+        known = {parked, dated, running, old, *others.values()}
+        self.assertEqual((known - set(sent), left), (set(), []))
+        self.assertEqual(len(set(sent) - known), 2, 'New cards for the deleted one and for the one that never had any')
         self.assertEqual([self.board.task(card).status for card in (running, saved, declined)], ['running', 'done', 'blocked'])
-        for card in (parked, dated, *others.values()):
+        for card in set(sent) - {running}:
             self.assertEqual((self.board.task(card).status, self.board.task(card).completed_at), ('ready', None))
             self.succeed(card)
         self.reclaim(running)
         self.succeed(running)
-        self.review()
-        row, = self.book.waiting()
-        self.assertEqual((row['card'], self.incidents()[-1]['status']), (gone, 'blocked'), 'A deleted card keeps its disruption open')
-        self.assertEqual(len(self.cloud.created()), len(sent) + 1)
+        self.assertEqual((self.status()['waiting'], self.check(), len(self.cloud.created())), (0, '', len(sent) + 1))
 
-    def test_repeated_command_never_makes_a_second_page(self):
+    def test_repeated_command_never_makes_a_second_page_or_card(self):
         card = self.card()
         self.cloud.faults.append(('create', 'after', WireError(0)))
         self.run_card(card)
@@ -604,7 +422,33 @@ class ResendTest(WatchCase):
             watch.resend()
         self.succeed(card)
         self.assertEqual(watch.resend(), ([], []))
-        self.assertEqual((len(self.cloud.created()), self.board.task(card).status), (1, 'done'))
+        self.assertEqual((len(self.cloud.created()), self.board.task(card).status, len(self.hand_off_cards())), (1, 'done', 1))
+
+    def test_command_that_was_overtaken_leaves_nothing_wrong_behind(self):
+        """From the review: a check that was overtaken opened a settled incident again, for good."""
+        card = self.card()
+        self.set(card, status='blocked')
+        old = watch._waiting()
+        watch.resend()
+        self.succeed(card)
+        with patch.object(watch, '_waiting', return_value=old):
+            self.assertEqual(watch.resend(), ([card], []))
+        self.assertEqual((self.status()['waiting'], self.check()), (0, ''))
+        self.assertEqual((self.run_card(card)[-1], len(self.cloud.created())), ('closed', 1))
+
+    def test_package_without_a_card_needs_the_opt_in_of_its_own_profile(self):
+        self.queue()
+        self.profile = 'default'
+        opted_out = replace(self.cloud.config, features=replace(self.cloud.config.features, auto_observe=False))
+        for name, change in (('switched off', patch.object(self.cloud, 'config', opted_out)),
+                             ('not configured', patch.object(watch, 'configured', side_effect=watch.SetupError('missing'))),
+                             ('other profile', patch.object(self, 'profile', 'brain'))):
+            with self.subTest(name=name), change:
+                sent, (left,) = watch.resend()
+                self.assertEqual((sent, left[:6], self.hand_off_cards()), ([], 'Paket ', []))
+        self.assertEqual(self.status()['waiting'], 1)
+        (card,), left = watch.resend()
+        self.assertEqual((left, self.board.task(card).status), ([], 'ready'))
 
     def test_command_line(self):
         """As Hermes loads it: cli.py alone, below a package that never ran the plugin's __init__.py."""
@@ -615,28 +459,35 @@ class ResendTest(WatchCase):
         with patch.dict(sys.modules, {'cb_cli_fixture': package}):
             cli = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(cli)
+            loaded = importlib.import_module('cb_cli_fixture.central_brain.watch')
+            self.enterContext(patch.object(loaded, 'memory_config', return_value={}))
             parser = argparse.ArgumentParser()
             cli.register_cli(parser)
 
-            def run():
-                args, shown = parser.parse_args(['resend']), io.StringIO()
+            def run(command):
+                args, shown = parser.parse_args([command]), io.StringIO()
                 with redirect_stdout(shown):
                     args.func(args)
                 return shown.getvalue()
 
-            self.assertEqual(run(), 'Sending again: nothing waits\n')
-            card, gone = self.card(), self.card(FINDINGS[1], key='b')
+            self.assertEqual((run('check'), run('resend')), ('', 'Sending again: nothing waits\n'))
+            card = self.card()
             self.close_outside(card)
-            self.board.delete(gone)
-            self.assertEqual(run(), f'Sending again: {card}\nDeleted from the board, their text is lost: {gone}\n')
-            self.assertEqual(self.board.task(card).status, 'ready')
-            with self.assertRaises(SystemExit), patch.object(sys, 'stderr', io.StringIO()):
+            self.assertIn(card, run('check'))
+            self.assertEqual((run('resend'), self.board.task(card).status), (f'Sending again: {card}\n', 'ready'))
+            with patch.object(loaded, 'check', side_effect=OSError('/private/path')), self.assertRaises(SystemExit) as failed:
+                run('check')
+            self.assertIn('Prüfung gescheitert (OSError)', failed.exception.code)
+            self.assertNotIn('private', failed.exception.code)
+            with patch.object(loaded, 'resend', return_value=([], ['Paket 1'])):
+                self.assertIn('Left alone, because Auto-Observe is off or they belong to another profile: Paket 1', run('resend'))
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
                 parser.parse_args([])
 
 
 class StatusTest(WatchCase):
     def test_nothing_recorded_is_not_reported_as_working(self):
-        self.assertEqual(self.status(), {'state': 'unproven', 'waiting': 0, 'last_success': None, 'last_failure': None, 'last_check': None})
+        self.assertEqual(self.status(), NOTHING)
 
     def test_card_with_no_or_only_some_publish_calls_counts_as_undelivered(self):
         for sent in ((), (0,), (0, 2)):
@@ -654,7 +505,7 @@ class StatusTest(WatchCase):
                                  ('failing', len(missing), 'not_attempted'))
                 self.wake_up()
                 self.worker(card, self.close, self.close)
-                self.assertEqual((self.board.task(card).status, len(self.messages())), ('scheduled', 1))
+                self.assertEqual((self.board.task(card).status, self.overdue()), ('scheduled', [(card, 'not_attempted')]))
                 self.wake_up()
                 self.assertEqual(self.run_card(card, 3)[-1], 'closed')
                 self.assertEqual((self.status()['state'], self.status()['waiting'], len(self.cloud.created())), ('ok', 0, 3))
@@ -713,30 +564,29 @@ class StatusTest(WatchCase):
         self.succeed(self.card())
         self.assertEqual((self.status()['state'], self.status()['last_success']), ('unproven', None))
 
-    def test_first_failure_shows_at_once_and_queued_findings_count(self):
-        outbox = auto.Outbox(self.root)
-        outbox.enqueue('scope', 'session', (('measured', FINDINGS[0]), ('relayed', FINDINGS[1])), 'destination')
-        self.assertEqual((self.status()['state'], self.status()['waiting']), ('waiting', 2))
-        card = self.card(FINDINGS[2])
-        self.cloud.faults.append(FAILED_READ)
-        self.run_card(card)
-        self.assertEqual((self.status()['state'], self.status()['waiting']), ('failing', 3))
-
-    def test_last_complete_check_is_shown_and_warns_once_it_is_too_old(self):
-        self.card()
-        self.review()
-        checked = self.now
-        for wait, late in ((watch.LONGEST_WAIT, False), (1, True)):
-            self.now += wait
-            self.assertEqual(self.status()['last_check'], {'time': watch._iso(checked), 'late': late})
+    def test_declined_findings_are_listed_with_their_reason_and_are_neither_a_save_nor_overdue(self):
+        card = self.card(*FINDINGS[:2])
+        self.worker(card, self.decline, lambda: self.decline(1, 'out_of_scope'), self.close, lambda: self.close('kanban_block'))
+        declined = [{'card': card, 'reason': f'declined_{reason}', 'time': watch._iso(self.now)} for reason in ('not_durable', 'out_of_scope')]
+        self.now += watch.LONGEST_WAIT + 1
+        status = self.status()
+        self.assertEqual(sorted(status['declined'], key=lambda row: row['reason']), declined)
+        self.assertEqual((status['state'], status['waiting'], status['last_success'], self.check()), ('unproven', 0, None, ''))
+        self.assertEqual(self.board.task(card).status, 'blocked', 'The card itself waits for a person')
+        self.close_outside(card)
+        self.assertEqual(len(self.status()['declined']), 2, 'A closed card hides no refusal')
+        self.board.delete(card)
+        self.assertEqual({row['card'][:6] for row in self.status()['declined']}, {'Paket '})
+        self.now += watch.DECLINED_SHOWN
+        self.assertEqual(self.status()['declined'], [])
 
     def test_unreadable_board_or_ledger_is_unknown_never_ok(self):
         self.run_card(self.card())
         self.assertEqual(self.status()['state'], 'ok')
-        with patch.object(delivery, 'ledger', side_effect=OSError('private path')), self.assertLogs(watch.__name__, 'WARNING') as logs:
-            self.assertEqual(self.status(), {'state': 'unknown', 'waiting': None, 'last_success': None, 'last_failure': None,
-                                             'last_check': None})
-        self.assertNotIn('private path', ' '.join(logs.output))
+        for owner, broken in ((watch, '_cards'), (delivery, 'ledger')):
+            with patch.object(owner, broken, side_effect=OSError('private path')), self.assertLogs(watch.__name__, 'WARNING') as logs:
+                self.assertEqual(self.status(), NOTHING | {'state': 'unknown', 'waiting': None})
+            self.assertNotIn('private path', ' '.join(logs.output))
 
     def test_reading_the_status_creates_nothing(self):
         before = sorted(self.root.rglob('*'))

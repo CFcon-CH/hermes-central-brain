@@ -23,7 +23,7 @@ def verify_boundary_lease():
         tools = []
 
     agent = Agent()
-    with patch.object(leases, 'runtime_key', return_value='fixture'), \
+    with patch.object(leases, 'runtime_key', return_value='fixture', create=True), \
          patch.object(leases, '_consented_plugin_loaded', return_value=True), \
          patch.object(leases, 'time', SimpleNamespace(monotonic=lambda: 100.0)):
         expires = leases.issue_side_question_token(agent, [], 'first')
@@ -72,7 +72,7 @@ def verify_parking(home, board):
         kanban_db.recompute_ready(db)
         assert kanban_db.get_task(db, card).status == 'ready', 'The board timer must start the next attempt'
     digest, = delivery.package_digests(task)
-    delivery.Ledger(home).confirm(card, digest, None, '1', seen=False)
+    delivery.Ledger(home).confirm(task.idempotency_key, digest, 1, '1', seen=False)
     with closing(connect(board)) as db:
         claim = kanban_db.claim_task(db, card, expect_assignee='brain')
     with patch.dict(os.environ, {'HERMES_PROFILE_NAME': 'brain', 'HERMES_KANBAN_TASK': card,
@@ -82,7 +82,7 @@ def verify_parking(home, board):
     print(f'Native board: {card} parked while unconfirmed, woken by its timer, closable once confirmed')
 
 
-def verify_no_publish_call(home, board):
+def verify_no_publish_call(board):
     """The worker of a real loss: it reads the card, leaves a draft in a comment and completes, and never publishes.
 
     Through Hermes' own tool dispatcher. Without the gate this closes the card, which must still count as undelivered.
@@ -94,7 +94,7 @@ def verify_no_publish_call(home, board):
     from tools.calls import handle_function_call
     from tools.registry import discover_builtin_tools
 
-    from central_brain import brain_publication, delivery, watch
+    from central_brain import brain_publication, watch
 
     discover_builtin_tools()
     plugins.PluginContext(plugins.PluginManifest(name='fixture', key='fixture'), plugins.get_plugin_manager()).register_tool(
@@ -116,7 +116,7 @@ def verify_no_publish_call(home, board):
             return card, replies, kanban_db.get_task(db, card).status
 
     def waiting(card):
-        return [row for row in delivery.Ledger(home).waiting() if row['card'] == card]
+        return [state for package, states in watch._waiting() if package.card == card for state in states]
 
     done = ('kanban_complete', {'summary': 'Draft stored.', 'metadata': {}})
     with patch.object(plugins, '_dispatch_pre_tool_call_hooks', return_value=(None, None)):
@@ -124,22 +124,9 @@ def verify_no_publish_call(home, board):
     assert json.loads(replies[0]).get('ok') and status == 'done', (replies, status)
     assert len(waiting(early)) == 3, waiting(early)
 
-    with patch.dict(os.environ, {'HERMES_PROFILE_NAME': 'brain'}):
-        watch.review()
-        with closing(connect(board)) as db:
-            incident = watch._incident_card(db, waiting(early)[0]['incident'])
-            assert incident['status'] == 'blocked' and f'- {early}: ' in incident['body'], tuple(incident)
-            # Closed by a person although something waits, once also after an unblock: it comes back and nobody starts it.
-            for unblock in (False, True):
-                if unblock:
-                    assert kanban_db.unblock_task(db, incident['id'])
-                assert kanban_db.complete_task(db, incident['id'], summary='fixture')
-                watch.review()
-                kanban_db.recompute_ready(db)
-                again = kanban_db.get_task(db, incident['id'])
-                assert (again.status, again.completed_at) == ('blocked', None), again
-        sent, gone = watch.resend()
-    assert early in sent and gone == [], (sent, gone)
+    assert f'- {watch.EXPLAIN[watch.CARD_CLOSED]}: {early}' in watch.check(), watch.check()
+    assert watch.resend() == ([early], [])
+    assert watch.check() == '', 'It is on its way again'
     with closing(connect(board)) as db:
         kanban_db.recompute_ready(db)
         claim = kanban_db.claim_task(db, early, expect_assignee='brain')
@@ -148,12 +135,12 @@ def verify_no_publish_call(home, board):
 
     card, replies, status = run('7', done, done)
     assert 'index 0, index 1, index 2' in replies[0] and 'geparkt' in replies[1] and status == 'scheduled', (replies, status)
-    assert [row['failure'] for row in waiting(card)] == ['not_attempted'] * 3, waiting(card)
+    assert [state['failure'] for state in waiting(card)] == ['not_attempted'] * 3, waiting(card)
     blocked = ('kanban_block', {'reason': 'No read tools.', 'kind': 'needs_input'})
     _, replies, status = run('8', blocked, blocked)
     assert 'index 0' in replies[0] and 'geparkt' in replies[1] and status == 'scheduled', (replies, status)
     print(f'Native tools: {card} without any publish call is parked with 3 waiting findings; {early}, closed without the gate, '
-          f'still counts as undelivered, is reported on {incident["id"]} and starts again by hand')
+          f'still counts as undelivered, is listed at once and starts again by hand')
 
     decline = [(brain_publication.TOOL, {'index': index, 'decline': 'not_durable'}) for index in range(3)]
     refusing, replies, status = run('9', *decline, done, blocked)
@@ -162,64 +149,37 @@ def verify_no_publish_call(home, board):
     print(f'Native tools: {refusing} with declined findings cannot complete and stays blocked for a person')
 
 
-def verify_incident(home, board):
-    """What the native notifier would claim: one owner question per disruption, nothing for retries or recovery."""
-    from hermes_cli import kanban_db
+def verify_reminder(home, board):
+    """Silent while retries go on, the same list with every check after the deadline, silent again after the last save."""
     from hermes_cli.kanban_db_connect import connect
-    from hermes_cli.kanban_db_notify import add_notify_sub, list_notify_subs, unseen_events_for_sub
 
     from central_brain import delivery, watch
 
-    chat, stranger = {'platform': 'telegram', 'chat_id': '4711'}, {'platform': 'telegram', 'chat_id': 'somebody-else'}
-    (home / 'config.yaml').write_text('memory:\n  central_brain_incident_chat:\n    platform: telegram\n    chat_id: 4711\n', encoding='utf-8')
     payload = '{"version":1,"findings":[["measured","%s"]],"destination":"fixture"}'
-    texts = ('The first stuck package shares one message.', 'The second stuck package stays silent.')
-    with closing(connect(board)) as db:
-        ordinary = kanban_db.create_task(db, title='Ordinary', assignee='default')
-        add_notify_sub(db, task_id=ordinary, notifier_profile='default', delivery_mode='notify+wake', **stranger)
-    cards = [auto_observe.create_card(auto_observe.KEY_PREFIX + mark * 64, auto_observe._CARD_INSTRUCTION + payload % text,
-                                      board=board) for mark, text in zip('12', texts)]
-    digests = [delivery.finding_digest('fixture', text) for text in texts]
+    cards = [auto_observe.create_card(auto_observe.KEY_PREFIX + mark * 64, auto_observe._CARD_INSTRUCTION + payload % text, board=board)
+             for mark, text in zip('12', ('The first stuck package waits.', 'The second stuck package waits as well.'))]
 
-    def claimed():
+    def everything():
         with closing(connect(board)) as db:
-            incidents = [row[0] for row in db.execute('SELECT id FROM tasks WHERE idempotency_key LIKE ?', (watch.KEY_PREFIX + '%',))]
-            return incidents, [event for card in incidents for event in unseen_events_for_sub(
-                db, task_id=card, kinds=('completed', 'blocked', 'status', 'unblocked', 'archived'), **chat)[1]]
+            return [tuple(row) for table in ('tasks', 'task_events', 'kanban_notify_subs') for row in db.execute(f'SELECT * FROM {table}')]
 
-    book, now = delivery.Ledger(home), time.time
-    with patch.dict(os.environ, {'HERMES_PROFILE_NAME': 'brain'}):
-        for run in range(5):
-            for card, digest in zip(cards, digests):
-                book.fail(book.begin(card, digest, str(run)), 'incomplete_search')
-                watch.review()
-            assert claimed() == ([], []), 'Waiting for the next attempt is no disruption'
-        with patch.object(time, 'time', lambda: now() + watch.LONGEST_WAIT + 60):
-            for _ in range(3):
-                watch.review()
-        incidents, events = claimed()
-        with closing(connect(board)) as db:
-            assert [row['chat_id'] for card in incidents for row in list_notify_subs(db, card)] == ['4711'], incidents
-            body = kanban_db.get_task(db, incidents[0]).body
-        assert len(events) == len(incidents) == 1 and all(f'- {card}: ' in body for card in cards), (incidents, events, body)
-        assert events[0].kind == 'blocked' and events[0].payload['kind'] == 'needs_input', events
-        # The card of the first check waits as well, so the message counts three.
-        incident = book.waiting()[0]['incident']
-        assert events[0].payload['reason'] == watch.message(incident, dict.fromkeys('123', 'incomplete_search')), events
-        # A person has blocked the card with a reason of their own before the message was possible: it is still sent, once.
-        with closing(connect(board)) as db, kanban_db.write_txn(db):
-            db.execute('DELETE FROM task_events WHERE task_id=?', (incidents[0],))
-        book._write('UPDATE incidents SET reported=NULL', ())
-        with patch.object(time, 'time', lambda: now() + watch.LONGEST_WAIT + 60):
-            for _ in range(2):
-                watch.review()
-        assert [event.payload['reason'] for event in claimed()[1]] == [watch.message(incident, dict.fromkeys('123', 'incomplete_search'))]
-        for row in book.waiting():
-            book.confirm(row['card'], row['digest'], None, '1', seen=False)
-        watch.review()
-        with closing(connect(board)) as db:
-            assert kanban_db.get_task(db, incidents[0]).status == 'done' and not list_notify_subs(db, incidents[0])
-    print(f'Native board: ten failed attempts on two cards, one message on {incidents[0]} after the deadline, closed silently after recovery')
+    book, now, before = delivery.Ledger(home), time.time, everything()
+    for package, _ in watch._waiting():
+        for digest in delivery.body_digests(package.body):
+            book.fail(package.key, digest, book.begin(package.key, digest), 'incomplete_search')
+            assert book.begin(package.key, digest) is None, 'One attempt per date'
+    assert watch.check() == '', 'Waiting for the next attempt is not overdue'
+    with patch.object(time, 'time', lambda: now() + watch.LONGEST_WAIT + 60):
+        first = watch.check()
+        assert all(card in first for card in cards) and watch.EXPLAIN['incomplete_search'] in first, first
+        assert watch.check() == first, 'It comes back until it is solved'
+    assert everything() == before, 'A check changes nothing on the board'
+    for package, _ in watch._waiting():
+        for digest in delivery.body_digests(package.body):
+            book.confirm(package.key, digest, 1, '1', seen=False)
+    with patch.object(time, 'time', lambda: now() + watch.LONGEST_WAIT + 60):
+        assert (watch._waiting(), watch.check()) == ([], '')
+    print(f'Native board: {", ".join(cards)} listed by every check after the deadline, nothing listed after the save, board untouched')
 
 
 def main():
@@ -236,7 +196,7 @@ def main():
         from hermes_cli.kanban_db_connect import connect
         from hermes_cli.profiles import get_profile_dir
 
-        from central_brain import delivery
+        from central_brain import watch
 
         brain = get_profile_dir('brain')
         assert brain.resolve().is_relative_to(home.resolve()), brain
@@ -260,7 +220,7 @@ def main():
                 return []
 
             def on_pre_compress(self, messages):
-                outbox.flush('fixture', self.create)
+                outbox.flush('fixture', self.create, board)
                 return ''
 
             def create(self, key, body):
@@ -286,13 +246,13 @@ def main():
             assert task.body and finding in task.body and private not in task.body
             assert db.execute('select count(*) from tasks').fetchone()[0] == 1
         assert private.encode() not in outbox.path.read_bytes()
-        assert [row['card'] for row in delivery.Ledger(brain).waiting()] == ids[:1], 'Waits from the hand-over on'
+        assert [package.card for package, _ in watch._waiting()] == ids[:1], 'Waits from the hand-over on'
         print(f'Native MemoryManager callback: {ids[0]}, brain, ready, no overrides, '
               'one row after external-commit retry; raw text absent')
         os.environ['HERMES_PROFILE_NAME'] = 'brain'  # From here on this home is the brain profile's own.
         verify_parking(home, board)
-        verify_incident(home, board)
-        verify_no_publish_call(home, board)
+        verify_reminder(home, board)
+        verify_no_publish_call(board)
         verify_boundary_lease()
 
 

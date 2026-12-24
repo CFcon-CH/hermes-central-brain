@@ -1,12 +1,12 @@
 """No silent loss: a package stays open until every finding has a verified result."""
+from concurrent.futures import ThreadPoolExecutor
 import json
-import os
 import re
 import unittest
 from unittest.mock import patch
 
 from board_fixture import FINDINGS, BrainCase
-from central_brain import activity, brain_publication as brain, delivery
+from central_brain import activity, brain_publication as brain, delivery, watch
 from central_brain.observation_runtime import RESERVATION_SECONDS, Journal
 from central_brain.service_account import WireError
 
@@ -117,7 +117,7 @@ class DeliveryTest(BrainCase):
             waits.append(round(self.board.task(card).scheduled_until - self.now))
             self.now = self.board.task(card).scheduled_until + 1
             self.assertEqual(self.board.tick(), 1)
-        self.assertEqual(tuple(waits), delivery.RETRY_DELAYS)
+        self.assertEqual(tuple(waits), tuple(delay + 1 for delay in delivery.RETRY_DELAYS), 'Never woken before the finding is due')
         self.assertEqual(sorted(waits), waits)
         self.cloud.faults.append(FAILED_READ)
         self.run_card(card)
@@ -138,59 +138,73 @@ class DeliveryTest(BrainCase):
         self.assertEqual(sorted(page['title'] for page in self.cloud.created()),
                          sorted(text.rstrip('.') for text in FINDINGS[:2]))
 
-    def test_every_call_passes_the_one_gate_and_none_passes_after_the_last_attempt(self):
+    def test_one_attempt_per_date_also_within_one_run_and_none_after_the_last(self):
+        """From the review: eight failures in one run used up every attempt, without any wait between them."""
         card = self.card()
-        self.cloud.faults.extend([FAILED_READ] * delivery.MAX_ATTEMPTS)
-        *results, closed = self.worker(card, *[self.publish] * (delivery.MAX_ATTEMPTS + 2), self.close)
-        self.assertEqual([result['reason'] for result in results],
-                         ['read_unavailable'] * delivery.MAX_ATTEMPTS + ['publication_parked'] * 2)
-        self.assertEqual(self.cloud.faults, [], 'The refused calls sent nothing')
+        for number, delay in enumerate((*delivery.RETRY_DELAYS, None), 1):
+            self.cloud.faults[:] = [FAILED_READ]
+            first, *others, closed = self.worker(card, *[self.publish] * 9, self.close)
+            self.assertEqual(first['reason'], 'read_unavailable')
+            self.assertEqual(others, [{'result': 'not_due', 'reason': 'publication_not_due'}] * 8)
+            row, = self.states(card)
+            self.assertEqual((row['number'], row['due']), (number, delay and self.now + delay))
+            self.assertIn(f'Versuch {number})', closed)
+            if delay:  # Whoever wakes the card early changes nothing.
+                self.now += delay - 1
+                self.wake(card)
+                early, parked = self.worker(card, self.publish, self.close)
+                self.assertEqual((early['result'], self.states(card)), ('not_due', [row]))
+                self.assertIn(f'Versuch {number})', parked, 'Not asked to send what the gate refuses')
+                self.now += 2
+                self.board.tick()
         self.assertIn('Kein weiterer automatischer Termin', closed)
-        # Whoever wakes the card now, by a stale decision or by hand on the board: nothing is sent.
+        self.assertEqual((self.cloud.created(), self.cloud.kinds['create']), ([], 0))
         self.now += 90_000
         self.wake(card)
-        refused, parked = self.worker(card, self.publish, self.close)
-        self.assertEqual(refused['reason'], 'publication_parked')
-        self.assertIn('Kein weiterer automatischer Termin', parked, 'Not asked to send what the gate refuses')
-        self.assertEqual(self.cloud.created(), [])
+        self.assertEqual(self.worker(card, self.publish, self.close)[0]['result'], 'not_due')
+        self.assertEqual(self.status()['overdue'][0]['reason'], 'read_unavailable')
 
-    def test_gate_admits_one_attempt_at_a_time_for_the_same_finding_on_any_card(self):
-        book, digest = delivery.Ledger(self.home), 'd' * 64
-        for card in ('t_1', 't_2'):
-            book.register(card, [digest], self.now)
-        first = book.begin('t_1', digest, '1')
-        for card in ('t_1', 't_2'):
-            with self.assertRaisesRegex(brain.ObservationError, 'publication_in_progress'):
-                book.begin(card, digest, '2')
-        self.assertEqual([book.card(card)[digest]['attempts'] for card in ('t_1', 't_2')], [1, 0])
-        self.now += RESERVATION_SECONDS + 1
-        second = book.begin('t_1', digest, '3')
-        self.assertNotEqual(first, second)
-        self.assertEqual(book.card('t_1')[digest]['attempts'], 2)
+    def states(self, card):
+        return list(delivery.ledger().waiting({self.board.task(card).idempotency_key: delivery.package_digests(self.board.task(card))}).values())
+
+    def status(self):
+        return watch.status(self.cloud.target)
+
+    def test_not_due_is_no_refusal_and_no_failure(self):
+        card = self.card()
+        self.cloud.faults.append(FAILED_READ)
+        failure = self.worker(card, self.publish, self.publish, self.publish)[-1]
+        self.assertEqual(failure['result'], 'not_due')
+        self.assertEqual((self.status()['waiting'], self.status()['declined'], self.status()['last_failure']['reason']), (1, [], 'read_unavailable'))
+        self.assertEqual(len([row for row in self.history() if row['result'] == 'failed']), 1)
+
+    def test_shortest_wait_is_longer_than_any_publication_may_run(self):
+        self.assertGreater(delivery.RETRY_DELAYS[0], RESERVATION_SECONDS)
+
+    def test_simultaneous_calls_get_one_attempt(self):
+        book = delivery.ledger()
+        with ThreadPoolExecutor(8) as pool:
+            numbers = list(pool.map(lambda _: book.begin('key', 'digest'), range(16)))
+        self.assertEqual(sorted(filter(None, numbers)), [1])
 
     def test_late_failure_changes_nothing_and_a_late_page_always_counts(self):
-        book, digest = delivery.Ledger(self.home), 'd' * 64
-        book.register('t_1', [digest], self.now)
-        late = book.begin('t_1', digest, '1')
-        self.now += RESERVATION_SECONDS + 1
-        book.fail(late, 'timeout')
-        self.assertIsNone(book.card('t_1')[digest]['failed_at'])
-        running = book.begin('t_1', digest, '2')
-        book.fail(late, 'timeout')
-        self.assertGreater(book.card('t_1')[digest]['expires'], self.now, 'The running attempt keeps its reservation')
-        book.confirm('t_1', digest, late, '12', seen=False)
-        book.confirm('t_1', digest, running, '13', seen=False)
-        row = book.card('t_1')[digest]
-        self.assertEqual((row['result'], row['page_id'], book.waiting()), ('written', '12', []))
-        with self.assertRaisesRegex(brain.ObservationError, 'publication_parked'):
-            book.begin('t_1', digest, '3')
+        book, finding = delivery.ledger(), ('key', 'digest')
+        late = book.begin(*finding)
+        self.now += delivery.RETRY_DELAYS[0]
+        self.assertEqual(book.begin(*finding), late + 1)
+        book.fail(*finding, late, 'timeout')
+        self.assertIsNone(book.waiting({'key': ['digest']})[finding]['failed_at'])
+        book.confirm(*finding, 1, '12', seen=False)
+        book.confirm(*finding, 1, '13', seen=False)
+        self.assertEqual((book.outcome(*finding)['page_id'], book.waiting({'key': ['digest']})), ('12', {}))
+        self.now += 90_000
+        self.assertIsNone(book.begin(*finding), 'Settled for good')
 
-    def test_result_needs_a_page_unless_the_finding_was_declined(self):
-        book, digest = delivery.Ledger(self.home), 'd' * 64
-        book.register('t_1', [digest], self.now)
+    def test_outcome_needs_a_page_unless_the_finding_was_declined(self):
+        book = delivery.ledger()
         with self.assertRaisesRegex(brain.ObservationError, 'publication_journal_unavailable'):
-            book.confirm('t_1', digest, book.begin('t_1', digest, '1'), None, seen=False)
-        self.assertEqual(len(book.waiting()), 1)
+            book.confirm('key', 'digest', 1, None, seen=False)
+        self.assertEqual(len(book.waiting({'key': ['digest']})), 1)
 
     def test_lost_create_reply_is_reconciled_without_a_second_page(self):
         for error in (WireError(0), WireError(500), WireError(200)):
@@ -219,13 +233,12 @@ class DeliveryTest(BrainCase):
         self.cloud.faults.append(('create', 'before', WireError(0)))
         self.assertEqual(self.run_card(card)[0]['reason'], 'publication_reconciliation_required')
         self.assertEqual(self.cloud.created(), [])
-        # An operator can wake the card at once; a possibly running writer still owns the reservation.
+        # A person sends it again at once; a possibly running writer still owns the reservation.
         self.now += 5
-        with patch.dict(os.environ, {}):
-            self.wake(card)
+        watch.resend()
         self.assertEqual(self.run_card(card)[0]['reason'], 'publication_in_progress')
         self.assertEqual(self.cloud.created(), [])
-        self.now += delivery.RETRY_DELAYS[1] + 1
+        self.now += delivery.RETRY_DELAYS[0] + 1
         self.board.tick()
         result, closed = self.run_card(card)
         self.assertEqual((result['result'], closed, len(self.cloud.created())), ('written', 'closed', 1))
@@ -497,7 +510,7 @@ class DeliveryTest(BrainCase):
             self.assertIn('index 0', asked)
             self.assertIn('not_attempted', parked)
             waits.append(round(self.board.task(card).scheduled_until - self.now))
-        self.assertEqual(tuple(waits), delivery.RETRY_DELAYS[1:])
+        self.assertEqual(tuple(waits), tuple(delay + 1 for delay in delivery.RETRY_DELAYS[1:]))
 
     def test_restart_with_waiting_packages_needs_nothing_but_board_and_ledger(self):
         card = self.card()
@@ -567,13 +580,21 @@ class DeliveryTest(BrainCase):
         self.reclaim(card)
         self.assertEqual((self.run_card(card)[1], len(self.cloud.created())), ('closed', 1))
 
-    def test_refusal_on_another_card_leaves_a_begun_write_open(self):
+    def test_begun_write_cannot_be_refused_on_another_card_with_the_same_finding_either(self):
         first, second = self.card(), self.card(key='b')
         self.assertTrue(self.kill(first, self.publish, 'create', 'after'))
-        self.assertEqual(self.worker(second, self.decline, lambda: self.close('kanban_block'))[1], 'closed')
+        self.assertEqual(self.worker(second, self.decline)[0]['reason'], 'decline_after_publish')
         self.reclaim(first)
         self.assertEqual(self.worker(first, self.decline)[0]['reason'], 'decline_after_publish')
-        self.assertIsNotNone(delivery.gate('kanban_complete', {'task_id': first}))
+        self.reclaim(second)
+        self.assertEqual((self.run_card(second)[1], len(self.cloud.created())), ('closed', 1))
+        self.assertIsNotNone(delivery.gate('kanban_complete', {'task_id': first}), 'Every package needs its own proof')
+
+    def test_refusal_on_another_card_settles_only_that_one(self):
+        first, second = self.card(), self.card(key='b')
+        self.assertEqual(self.worker(second, self.decline, lambda: self.close('kanban_block'))[1], 'closed')
+        self.assertEqual(self.status()['waiting'], 1)
+        self.assertEqual((self.run_card(first)[1], len(self.cloud.created())), ('closed', 1))
 
     def test_worker_killed_at_any_request_never_loses_or_doubles_a_finding(self):
         kinds = ('tenant', 'user', 'space', 'search', 'page', 'title', 'labels', 'create', 'label')
@@ -651,7 +672,7 @@ class DeliveryTest(BrainCase):
         result, refused, _ = self.worker(card, self.publish, self.close, lambda: self.close('kanban_block'))
         self.assertEqual(result, {'result': 'failed', 'reason': 'already_declined'})
         self.assertIn('kanban_block', refused)
-        self.assertEqual((self.cloud.created(), delivery.Ledger(self.home).waiting()), ([], []))
+        self.assertEqual((self.cloud.created(), self.status()['waiting']), ([], 0))
         self.profile = 'default'
         self.assertIsNone(delivery.gate('kanban_complete', {'task_id': card}))
 

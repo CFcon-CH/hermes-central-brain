@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from central_brain import auto_observe as auto, delivery
+from central_brain import auto_observe as auto
 from central_brain.contracts import ConfigV2
 from central_brain.onboarding import SetupError
 from test_auto_observe import SUBSTANTIAL, FINDING, candidate
@@ -163,7 +163,7 @@ class CollectionTest(unittest.TestCase):
         self.create.side_effect = lambda *_: setattr(self, 'enabled', False)
         self.turn.flush(self.create)
         self.create.assert_called_once()
-        self.assertTrue(self.turn.outbox.has_pending(self.turn._scope(self.board)))
+        self.assertTrue(self.turn.outbox.queued(self.turn._scope(self.board)))
 
     def test_purged_snapshot_is_not_delivered_after_reenable(self):
         self.turn.sync('first', SUBSTANTIAL, candidate())
@@ -203,7 +203,7 @@ class CollectionTest(unittest.TestCase):
         other = auto.Collection(self.home, 'other', lambda: True, Mock())
         other.start('different', False)
         self.post(None, candidate())
-        self.assertTrue(self.turn.outbox.has_pending(self.turn._scope(self.board)))
+        self.assertTrue(self.turn.outbox.queued(self.turn._scope(self.board)))
 
     def test_auto_observe_setting_defaults_on_and_is_strict(self):
         config = CFG.to_dict()
@@ -279,7 +279,7 @@ class CollectionTest(unittest.TestCase):
         with self.assertLogs(auto.__name__, 'WARNING') as logs:
             self.assertIsNone(self.turn.flush(self.create))
         self.assertEqual(logs.records[0].getMessage(), 'flush_failed')
-        self.assertTrue(self.turn.outbox.has_pending(self.turn._scope(self.board)))
+        self.assertTrue(self.turn.outbox.queued(self.turn._scope(self.board)))
 
         with patch.object(auto._turn_state, 'turn', Mock()) as context:
             context.get.return_value = {}
@@ -296,7 +296,7 @@ class CollectionTest(unittest.TestCase):
             self.assertIsNone(self.post(ask))
             ask.assert_not_called()
             self.turn.sync('session', SUBSTANTIAL, candidate())
-            self.assertTrue(self.turn.outbox.has_pending(self.turn._scope(self.board)))
+            self.assertTrue(self.turn.outbox.queued(self.turn._scope(self.board)))
             self.turn.start('session', False)
             self.assertEqual(list(auto._turn_state.turn.get()), [id(self.turn)])
 
@@ -342,8 +342,8 @@ class BoardGuardTest(unittest.TestCase):
             return 't_fixture'
 
         creator = Mock(side_effect=create)
-        kb = module('hermes_cli.kanban_db', create_task=creator, write_txn=lambda db: db, get_task=lambda db, card: card)
-        with patch.object(delivery, 'register') as register, patch.dict(sys.modules, {'hermes_cli': module('hermes_cli', kanban_db=kb),
+        kb = module('hermes_cli.kanban_db', create_task=creator, write_txn=lambda db: db)
+        with patch.dict(sys.modules, {'hermes_cli': module('hermes_cli', kanban_db=kb),
                                       'hermes_cli.kanban_db_connect': module('hermes_cli.kanban_db_connect', connect=connect)}):
             self.assertEqual(auto.create_card('key', 'approved body', board=path), 't_fixture')
             self.assertEqual(auto.create_card('key', 'approved body', board=path), 't_fixture')
@@ -353,4 +353,3 @@ class BoardGuardTest(unittest.TestCase):
         self.assertEqual(creator.call_args.kwargs, {'title': auto.TITLE, 'body': 'approved body', 'assignee': 'brain',
                                                    'workspace_kind': 'scratch', 'idempotency_key': 'key'})
         creator.assert_called_once()
-        self.assertEqual([call.args for call in register.call_args_list], [('t_fixture', None, path)] * 2, 'Also after a lost acknowledgement')

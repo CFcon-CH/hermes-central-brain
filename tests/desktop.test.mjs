@@ -237,20 +237,23 @@ test('the status chip shows connection and activity, opens the setup page, and f
 const saved = { time: activityTime, page_id: '42', url: observation.url };
 const saveError = { time: activityTime, reason: 'incomplete_search' };
 const shown = localTime.format(new Date(activityTime));
-const checked = { time: activityTime, late: false };
+const nothing = { overdue: [], declined: [] };
+const stuck = (count) => Array.from({ length: count }, (_, index) => ({ card: `t_${index}`, findings: 1, reason: 'card_closed', since: activityTime }));
 for (const [state, delivery, connection, color, lines] of [
-  ['ok', { state: 'ok', waiting: 0, last_success: saved, last_failure: null, last_check: checked }, 'Connected', 'var(--ui-success)',
-    [`Last saved: ${shown}`, 'Last save error: None recorded', 'Waiting to be saved: 0', `Last check for stuck ones: ${shown}`]],
-  ['waiting', { state: 'waiting', waiting: 2, last_success: saved, last_failure: saveError, last_check: { ...checked, late: true } }, 'Connected', 'var(--ui-success)',
+  ['ok', { state: 'ok', waiting: 0, last_success: saved, last_failure: null, ...nothing,
+    declined: [{ card: 't_9', reason: 'declined_not_durable', time: activityTime }] }, 'Connected', 'var(--ui-success)',
+    [`Last saved: ${shown}`, 'Last save error: None recorded', 'Waiting to be saved: 0',
+      'Declined by the brain: t_9 (the brain judged it not durable)']],
+  ['waiting', { state: 'waiting', waiting: 2, last_success: saved, last_failure: saveError, ...nothing }, 'Connected', 'var(--ui-success)',
     [`Last saved: ${shown}`, `Last save error: ${shown} · Confluence returned an incomplete page list (incomplete_search)`,
-      'Waiting to be saved: 2', `Last check for stuck ones: ${shown} · overdue`]],
-  ['failing', { state: 'failing', waiting: 57, last_success: null, last_failure: saveError, last_check: checked }, 'Connected, but saving fails', 'var(--ui-red)',
+      'Waiting to be saved: 2']],
+  ['failing', { state: 'failing', waiting: 57, last_success: null, last_failure: saveError, ...nothing, overdue: stuck(12) },
+    'Connected, but saving fails', 'var(--ui-red)',
     ['Last saved: Nothing recorded yet', `Last save error: ${shown} · Confluence returned an incomplete page list (incomplete_search)`,
-      'Waiting to be saved: 57', `Last check for stuck ones: ${shown}`]],
-  ['unproven', { state: 'unproven', waiting: 0, last_success: null, last_failure: null, last_check: null }, 'Connected, saving not proven yet',
-    'var(--ui-status-warning, #d97706)', ['Last saved: Nothing recorded yet', 'Last save error: None recorded', 'Waiting to be saved: 0',
-      'Last check for stuck ones: None yet']],
-  ['unknown', { state: 'unknown', waiting: null, last_success: null, last_failure: null, last_check: null }, 'Connected, saving status unavailable',
+      'Waiting to be saved: 57', `Overdue: ${stuck(10).map(({ card }) => `${card} (the card was closed before it was saved)`).join(', ')}, 2 more`]],
+  ['unproven', { state: 'unproven', waiting: 0, last_success: null, last_failure: null, ...nothing }, 'Connected, saving not proven yet',
+    'var(--ui-status-warning, #d97706)', ['Last saved: Nothing recorded yet', 'Last save error: None recorded', 'Waiting to be saved: 0']],
+  ['unknown', { state: 'unknown', waiting: null, last_success: null, last_failure: null, ...nothing }, 'Connected, saving status unavailable',
     'var(--ui-status-warning, #d97706)', ['Saving status: Unavailable']],
 ]) {
   test(`a connection whose saving state is ${state} is shown as such in the chip and on the page`, async () => {
@@ -271,7 +274,6 @@ for (const [state, delivery, connection, color, lines] of [
     assert.equal(badge.variant, { ok: 'success', waiting: 'success', failing: 'destructive' }[state] ?? 'muted');
     const notice = (start) => ui.draw().some(({ props }) => typeof props.children === 'string' && props.children.startsWith(start));
     assert.equal(notice('Some observations are not saved yet.'), state === 'failing');
-    assert.equal(notice('Nothing has looked for stuck observations'), state === 'waiting');
     if (state !== 'unknown') assert.equal(ui.row('Waiting to be saved'), delivery.waiting);
     ui.unmount();
   });

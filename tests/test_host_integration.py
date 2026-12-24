@@ -127,7 +127,6 @@ class HostTests(unittest.TestCase):
 
     def plugin(self):
         plugin = load('_test_brain_plugin', ROOT / '__init__.py')
-        plugin.watch._next_review = float('inf')  # Its own tests start the review; elsewhere it would add a thread.
         self.service_wire(sys.modules[plugin.__package__ + '.central_brain.profile_setup'])
         return plugin
 
@@ -155,7 +154,7 @@ class HostTests(unittest.TestCase):
                                              'no_activity_since_setup': True})
         self.assertEqual(result['managed_pages'], {'total': 0})
         self.assertEqual(result['delivery'], {'state': 'unproven', 'waiting': 0, 'last_success': None, 'last_failure': None,
-                                              'last_check': None})
+                                              'overdue': [], 'declined': []})
         self.assertEqual(result['observations'], {'total': 0, 'newest': None, 'pages': []})
         self.save_config.assert_not_called()
         self.assertEqual(list(self.home.iterdir()), [self.path])
@@ -506,7 +505,7 @@ class HostTests(unittest.TestCase):
         after = self.read_config()['memory']
         for key in ('central_brain_verified_settings', 'central_brain_setup_generation', 'service_accounts'):
             self.assertEqual(previous[key], after[key])
-        self.assertEqual(outbox.flush('binding', {}.setdefault), 0)
+        self.assertEqual(outbox.flush('binding', {}.setdefault, 'board'), 0)
         self.assertEqual(setting({'enabled': True}, OWNER), {'result': 'saved', 'enabled': True})
         with patch.object(self.save_config, 'side_effect', lambda _: None):
             self.assertEqual(setting({'enabled': False}, OWNER)['result'], 'unknown')
@@ -552,7 +551,7 @@ class HostTests(unittest.TestCase):
         outbox = brain._collection.outbox
         self.assertEqual(outbox.path.exists(), release_early)
         if release_early:
-            self.assertTrue(outbox.has_pending(brain._collection._scope(self.home / 'board.db')))
+            self.assertTrue(outbox.queued(brain._collection._scope(self.home / 'board.db')))
         return plugin.activity.snapshot(brain._activity_key)['writes']
 
     def test_bounded_config_lock_shares_the_host_write_lock_holder(self):
@@ -663,29 +662,6 @@ class HostTests(unittest.TestCase):
                     brain.on_session_end([])
                     self.assertEqual(create.call_count, int(expected))
 
-    def test_source_sessions_review_deliveries_in_the_background_and_not_on_every_turn(self):
-        self.seed()
-        plugin = self.plugin()
-        plugin.watch._next_review = 0
-        with patch.object(plugin, 'spawn_context_thread') as spawn:
-            brain = plugin.CentralBrain()
-            brain.initialize('session', hermes_home=self.home, agent_context='primary')
-            for turn in range(3):
-                brain.on_turn_start(turn, 'Please check the card and report.')
-        spawn.assert_called_once_with(plugin.watch.review, name='central-brain-watch')
-
-    def test_background_agents_and_the_brain_never_start_a_review(self):
-        self.seed()
-        plugin = self.plugin()
-        for context, profile in (('subagent', 'default'), ('cron', 'default'), ('primary', 'brain')):
-            plugin.watch._next_review = 0
-            with (self.subTest(context=context, profile=profile), patch.object(plugin, 'spawn_context_thread') as spawn,
-                  patch.object(sys.modules['hermes_cli.profiles'], 'current_profile_name', return_value=profile)):
-                brain = plugin.CentralBrain()
-                brain.initialize('session', hermes_home=self.home, agent_context=context)
-                brain.on_turn_start(1, 'Please check the card and report.')
-                spawn.assert_not_called()
-
     def test_status_text_does_not_call_an_unproven_or_failing_connection_working(self):
         self.seed()
         plugin = self.plugin()
@@ -693,12 +669,14 @@ class HostTests(unittest.TestCase):
         failure = {'time': '2026-12-22T00:00:00Z', 'reason': 'incomplete_search'}
         for state, text in (('ok', 'working'), ('unproven', 'not proven yet'), ('unknown', 'status unavailable'),
                             ('failing', 'failing, some observations are not saved yet')):
+            stuck = [{'card': card, 'findings': 1, 'reason': 'card_closed', 'since': failure['time']} for card in ('t_1', 't_2')
+                     if state == 'failing']
+            refused = [{'card': 't_3', 'reason': 'declined_not_durable', 'time': failure['time']}] if state == 'failing' else []
             with self.subTest(state=state), patch.object(plugin.watch, 'status', return_value={
-                    'state': state, 'waiting': 3, 'last_success': None, 'last_failure': failure,
-                    'last_check': {'time': '2026-12-22T00:00:00Z', 'late': True} if state == 'failing' else None}):
+                    'state': state, 'waiting': 3, 'last_success': None, 'last_failure': failure, 'overdue': stuck, 'declined': refused}):
                 shown = plugin.CentralBrain().get_status_config(stored)
-                self.assertEqual(shown['last_delivery_check'], '2026-12-22T00:00:00Z (overdue, stuck observations may be unreported)'
-                                 if state == 'failing' else 'none yet')
+                self.assertEqual((shown['overdue'], shown['declined']), ('t_1 (card_closed), t_2 (card_closed)', 't_3 (declined_not_durable)')
+                                 if state == 'failing' else ('none known', 'none known'))
                 self.assertEqual((shown['saving'], shown['observations_waiting'], shown['last_saved'], shown['last_save_error']),
                                  (text, 3, 'nothing recorded yet', '2026-12-22T00:00:00Z (incomplete_search)'))
 
@@ -788,7 +766,7 @@ class HostTests(unittest.TestCase):
             brain.on_session_end([])
         adapter.assert_called_once()
         ready.assert_not_called()
-        self.assertTrue(brain._collection.outbox.has_pending(brain._collection._scope(self.home / 'board.db')))
+        self.assertTrue(brain._collection.outbox.queued(brain._collection._scope(self.home / 'board.db')))
 
     def test_auto_observe_profile_and_config_errors_do_not_interrupt_user_hooks(self):
         from test_auto_observe import SUBSTANTIAL, candidate

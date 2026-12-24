@@ -27,7 +27,6 @@ const historyEmpty = 'No activity recorded';
 const historyNotStarted = 'No agent turn since the gateway started';
 const savingFails = 'Some observations are not saved yet. Retries follow the dates on the board. '
   + 'To send everything that waits again now, run: hermes central-brain resend';
-const checkOverdue = 'Nothing has looked for stuck observations for too long, so some may be unreported.';
 const savingLabels = { failing: 'Connected, but saving fails', unproven: 'Connected, saving not proven yet',
   unknown: 'Connected, saving status unavailable' };
 const reasons = new Map(Object.entries({
@@ -60,6 +59,10 @@ const reasons = new Map(Object.entries({
   publication_reconciliation_required: 'Confluence did not confirm the write',
   publication_readback_mismatch: 'Confluence did not confirm the write',
   not_attempted: 'the brain run did not send the finding',
+  card_closed: 'the card was closed before it was saved',
+  card_gone: 'the card was deleted',
+  no_card: 'no card yet, check the setup of the profile',
+  not_processed: 'nobody works on the card',
   declined_not_durable: 'the brain judged it not durable',
   declined_out_of_scope: 'the brain judged it out of scope',
 }));
@@ -646,14 +649,19 @@ function saveError(failure) {
   return `${localActivityTime(failure.time)} · ${text === failure.reason ? text : `${text} (${failure.reason})`}`;
 }
 
+function stuckRow(label, rows = []) {
+  const shown = rows.slice(0, 10).map(({ card, reason }) => `${card} (${reasonText(reason)})`);
+  if (rows.length > shown.length) shown.push(`${rows.length - shown.length} more`);
+  return shown.length ? [[label, shown.join(', ')]] : [];
+}
+
 function savingRows(delivery, link = (_url, text) => text) {
   if (!delivery) return [];  // An older agent does not report it.
   if (delivery.state === 'unknown') return [['Saving status', 'Unavailable']];
   const success = delivery.last_success;
-  const check = delivery.last_check;
   return [['Last saved', success ? link(success.url, localActivityTime(success.time)) : 'Nothing recorded yet'],
     ['Last save error', saveError(delivery.last_failure)], ['Waiting to be saved', delivery.waiting],
-    ['Last check for stuck ones', check ? localActivityTime(check.time) + (check.late ? ' · overdue' : '') : 'None yet']];
+    ...stuckRow('Overdue', delivery.overdue), ...stuckRow('Declined by the brain', delivery.declined)];
 }
 
 function localActivityTime(timestamp) {
@@ -835,7 +843,6 @@ export function Settings({ ctx, scope = '' }) {
       data?.auto_write_block_reason && alert(`Automatic writing is blocked (${data.auto_write_block_reason}).`),
       data?.writing_paused && alert(writingPaused),
       delivery?.state === 'failing' && alert(savingFails),
-      delivery?.last_check?.late && alert(checkOverdue),
       data?.configured && details([...savingRows(delivery, (url, text) => externalLink(ctx, url, text)), ...overviewRows(data, ctx)]),
       jsxs('footer', { className: footer, children: [
         data?.configured && button('Change setup', () => setEditing(true), false, 'default'),

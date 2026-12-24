@@ -37,7 +37,7 @@ SCHEMA = {
                     'Every finding needs a result before the card can close: publish it with a node, or decline it '
                     'when its content is not durable or out of scope. A draft in a comment is no result. '
                     'A card with a declined finding ends with kanban_block, so that a person sees it. '
-                    'After a failed result, do not repeat the same call in this run; '
+                    'After a failed or not_due result, do not repeat the same call in this run; '
                     'close the card and the module parks it and tries again later.'),
     'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['index'],
                    'properties': {'index': {'type': 'integer', 'minimum': 0, 'maximum': auto_observe.MAX_LINES - 1},
@@ -157,10 +157,10 @@ def _record(home, result, reason, page_id=None):
     activity.write(home, key, config.target.site, 'auto_observe', result, reason, page_id)
 
 
-def _decline(home, book, card, digest, args):
+def _decline(home, book, key, digest, size, args):
     if args.keys() != {'index', 'decline'} or args['decline'] not in DECLINED:
         raise ObservationError('invalid_brain_selection')
-    if not book.decline(card, digest):
+    if not book.decline(key, digest, size, args['decline']):
         raise ObservationError('decline_after_publish')
     reason = 'declined_' + args['decline']
     _record(home, 'skipped', reason)
@@ -172,7 +172,7 @@ def handle(args, **_kwargs):
 
     if not worker_context():
         return json.dumps({'result': 'rejected', 'reason': 'brain_card_required'})
-    home, attempt = get_hermes_home().resolve(), None
+    home, number = get_hermes_home().resolve(), None
     try:
         task = auto_observe.current_task()
         if not _owns(task):
@@ -180,31 +180,32 @@ def handle(args, **_kwargs):
         index, digests, book = args.get('index'), delivery.package_digests(task), delivery.Ledger(home)
         if type(index) is not int or not 0 <= index < len(digests):
             raise ObservationError('invalid_brain_selection')
-        digest = digests[index]
-        book.register(task.id, digests, task.created_at)
+        key, digest, size = task.idempotency_key, digests[index], len(set(digests))
         if 'decline' in args:
-            return _decline(home, book, task.id, digest, args)
+            return _decline(home, book, key, digest, size, args)
         _, text = auto_observe.package(task)[1][index]
         node, topic = _selection(args, text)
-        known = book.card(task.id)[digest]
-        if known['result'] == 'declined':
+        known = book.outcome(key, digest)
+        if known and known['result'] == 'declined':
             raise ObservationError('already_declined')
-        page_id, duplicate = known['page_id'], True
+        page_id, duplicate = known and known['page_id'], True
         if page_id is None:
-            attempt = book.begin(task.id, digest, delivery.worker_run())
+            number = book.begin(key, digest)
+            if number is None:  # Neither a failure nor a refusal: nothing was sent, and the finding keeps waiting for its date.
+                return json.dumps({'result': 'not_due', 'reason': 'publication_not_due'})
             config, generation = _setup()
             receipt = _publish(home, book, config, generation, task, digest, text, node, topic,
                                lambda: worker_context() and get_hermes_home().resolve() == home and _same_card(task))
             page_id, duplicate = receipt.page_id, receipt.duplicate
             # Before the model hears of success: without this result the card cannot close.
-            book.confirm(task.id, digest, attempt, page_id, seen=duplicate)
+            book.confirm(key, digest, size, page_id, seen=duplicate)
     except Exception as error:
         # Never return the exception payload, card contents or connection details to a model.
         reason = failure_code(error)
         _logger.warning('Central Brain publication failed: %s (%s)', reason, type(error).__name__)
-        if attempt is not None:
-            with suppress(ObservationError):  # The attempt stays noted and ends by its time.
-                book.fail(attempt, reason)
+        if number is not None:
+            with suppress(ObservationError):  # The attempt itself is noted already, and so is the next date.
+                book.fail(key, digest, number, reason)
         _record(home, 'failed', reason)
         return json.dumps({'result': 'failed', 'reason': reason})
     result, reason = ('skipped', 'already_published') if duplicate else ('written', 'published')

@@ -1,10 +1,12 @@
-"""Is anything stuck between the hand-off and Confluence? One status for the user, one card per disruption.
+"""What still waits for Confluence, what of it is overdue, and how a person sends it again.
 
-A disruption is computed, never remembered from an event. Every check reads from the ledger what still waits, and from
-the board whether anything will still be done about it. The ledger decides which disruption a finding belongs to and when
-that is over. The board only shows it, so whatever a check leaves undone when it dies, the next one completes.
+Nothing here is remembered. The status, ``check`` and ``resend`` compute the same answer from the same question each time
+(``_waiting``): the packages in the outboxes and on the boards, minus every finding with an outcome in the ledger. So no
+card, message or mark can be left behind that says something else.
 """
+from collections import defaultdict
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import logging
@@ -14,21 +16,13 @@ import time
 from . import activity, auto_observe, delivery
 from .observation_writer import ObservationError
 from .onboarding import SetupError
-from .profile_setup import memory_config
+from .profile_setup import configured, memory_config
 
-KEY_PREFIX = 'central-brain:incident:v1:'
-OWNER_CHAT = 'central_brain_incident_chat'  # Both below ``memory`` in the profile's config.yaml.
-OWNER_HOURS = 'central_brain_incident_hours'
-AUTHOR = 'central-brain'
-TITLE = 'Central Brain: Beobachtungen werden nicht gespeichert'
+OVERDUE_HOURS = 'central_brain_overdue_hours'  # Below ``memory`` in the profile's config.yaml.
 LONGEST_WAIT = 6 * 3600  # Unless the owner sets another number of hours.
-REVIEW_INTERVAL = 600
+DECLINED_SHOWN = 30 * 24 * 3600
 CLOSED = ('done', 'archived')
-# Two disruptions the ledger cannot hold: it takes no notes itself, or a package never got from a profile's outbox to a card.
-LEDGER, OUTBOX = 'ledger', 'outbox-'
-CARD_CLOSED, CARD_GONE, NO_CARD, NOT_PROCESSED, UNDERWAY = 'card_closed', 'card_gone', 'no_card', 'not_processed', 'underway'
-LEDGER_UNAVAILABLE = 'publication_journal_unavailable'
-# Short, because the board notifier cuts a reason at 160 characters.
+CARD_CLOSED, CARD_GONE, NO_CARD, NOT_PROCESSED = 'card_closed', 'card_gone', 'no_card', 'not_processed'
 EXPLAIN = {
     'incomplete_search': 'Confluence liefert die Seitenliste unvollständig',
     'inventory_limit_reached': 'mehr als 500 verwaltete Seiten',
@@ -42,267 +36,186 @@ EXPLAIN = {
     'publication_reconciliation_required': 'Confluence bestätigt das Schreiben nicht',
     'publication_readback_mismatch': 'Confluence bestätigt das Schreiben nicht',
     delivery.NOT_ATTEMPTED: 'der brain-Lauf sendet das Paket nicht ab',
-    LEDGER_UNAVAILABLE: 'der Zustellnachweis lässt sich nicht schreiben',
     CARD_CLOSED: 'Karte geschlossen, bevor gespeichert war',
     CARD_GONE: 'Karte gelöscht',
     NO_CARD: 'noch keine Karte, Einrichtung des Profils prüfen',
     NOT_PROCESSED: 'die Karte wird nicht bearbeitet',
-    UNDERWAY: 'wird erneut gesendet',
 }
 _logger = logging.getLogger(__name__)
-_next_review = 0.0
 
 
-def _setting(name):
-    try:
-        return memory_config().get(name)
-    except (SetupError, OSError):
-        return None
+@dataclass
+class _Package:
+    key: str
+    since: float
+    body: str
+    board: str | None  # Where it was handed over to, None before that.
+    home: Path | None = None  # The profile whose outbox still has the text.
+    card: str | None = None
+    status: str | None = None
+    until: int | None = None
+
+    @property
+    def name(self):
+        return self.card or 'Paket ' + self.key[-8:]
+
+
+def _cards(board):
+    from hermes_cli.kanban_db_connect import connect
+
+    if not Path(board).exists():  # Opening it would bring a removed board back.
+        return []
+    with closing(connect(Path(board))) as db:
+        return db.execute('SELECT idempotency_key, created_at, body, id, status, scheduled_until FROM tasks WHERE idempotency_key LIKE ? '
+                          'ORDER BY created_at, id', (auto_observe.KEY_PREFIX + '%',)).fetchall()
+
+
+def _packages():
+    """Every package that is still in an outbox or on a board, in whichever state its card is.
+
+    The outbox has it from the first moment on, and keeps it if its card is closed, changed or deleted. The board has those
+    of an older version, whose outbox forgot them with the hand-over.
+    """
+    from hermes_cli.profiles import get_profile_dir
+
+    root, found = get_profile_dir('default'), {}
+    for home in (root, *sorted((root / 'profiles').glob('*'))):
+        for key, since, body, board, _ in auto_observe.Outbox(home).unsaved():
+            found[key] = _Package(key, since, body, board, home)
+    for board in {str(auto_observe.board_path()), *filter(None, [package.board for package in found.values()])}:
+        for key, since, body, card, status, until in _cards(board):
+            package = found.setdefault(key, _Package(key, since, body, board))
+            if package.card is None:
+                package.board, package.card, package.status, package.until = board, card, status, until
+    return found
+
+
+def _waiting():
+    """The one question: which findings have no outcome? Returns ``[(package, states of its waiting findings)]``."""
+    book, packages, digests, states = delivery.ledger(), _packages(), {}, defaultdict(list)
+    for key, package in packages.items():
+        try:
+            digests[key] = delivery.body_digests(package.body)
+        except ObservationError:
+            if package.status not in CLOSED and not book.settled(key):
+                digests[key] = [key]  # Somebody changed the only copy. It cannot be confirmed, so it waits as a whole.
+    for (key, _), state in book.waiting(digests).items():
+        states[key].append(state)
+    return [(packages[key], states[key]) for key in sorted(states, key=lambda key: packages[key].since)]
 
 
 def longest_wait():
-    """How long a finding may wait before that is a disruption, whatever the cause."""
-    hours = _setting(OWNER_HOURS)
+    """How long a finding may wait before it is overdue, whatever the cause."""
+    try:
+        hours = memory_config().get(OVERDUE_HOURS)
+    except (SetupError, OSError):
+        hours = None
     return hours * 3600 if type(hours) in (int, float) and hours > 0 else LONGEST_WAIT
 
 
-def _states(db, cards):
-    marks = ','.join('?' * len(cards))
-    return {card: (status, until) for card, status, until in db.execute(
-        f'SELECT id, status, scheduled_until FROM tasks WHERE id IN ({marks})', tuple(cards))}
+def _overdue(waiting):
+    """What nobody should wait for any longer, and why."""
+    limit, rows = longest_wait(), []
+    for package, states in waiting:
+        failure = max(states, key=lambda state: state['failed_at'] or 0)['failure']
+        parked = (package.status in ('blocked', 'triage') or (package.status == 'scheduled' and package.until is None)
+                  or any(state['due'] is None for state in states))  # Nothing will start it again.
+        if package.status in CLOSED:
+            reason = CARD_CLOSED
+        elif package.board and package.card is None:
+            reason = CARD_GONE
+        elif parked or time.time() - package.since > limit:
+            reason = failure or (NOT_PROCESSED if package.card else NO_CARD)
+        else:
+            continue
+        rows.append({'card': package.name, 'findings': len(states), 'reason': reason, 'since': _iso(package.since)})
+    return rows
 
 
-def _trouble(row, states, limit):
-    """Why this finding is stuck. None while it only waits for its turn."""
-    status, until = states.get(row['card'], (None, None))
-    if status is None:
-        return CARD_GONE
-    if status in CLOSED:
-        return CARD_CLOSED
-    parked = status in ('blocked', 'triage') or (status == 'scheduled' and until is None)  # Nothing will start it again.
-    return (row['failure'] or NOT_PROCESSED) if parked or time.time() - row['since'] > limit else None
+def check():
+    """The reminder for the owner's chat, empty if nothing is overdue. It comes back with every run until that is so."""
+    rows = _overdue(_waiting())
+    if not rows:
+        return ''
+    cards = defaultdict(list)
+    for row in rows:
+        cards[EXPLAIN.get(row['reason'], 'Grund ' + row['reason'][:60])].append(row['card'])
+    lines = [f'- {reason}: {", ".join(names[:10])}' + (f' und {len(names) - 10} weitere' if names[10:] else '')
+             for reason, names in cards.items()]
+    return '\n'.join([f'Central Brain: {sum(row["findings"] for row in rows)} Beobachtungen sind überfällig und noch nicht gespeichert.',
+                      *lines, 'Zuerst die Ursache beheben, dann alles erneut senden: hermes central-brain resend'])
 
 
-def _troubles(db, rows):
-    """``{card: reason or None}``, the newest failure last."""
-    states, limit = _states(db, {row['card'] for row in rows}), longest_wait()
-    return {row['card']: _trouble(row, states, limit) for row in sorted(rows, key=lambda row: row['failed_at'] or 0)}
+def _may_hand_over(package):
+    """Without a card so far, a package still needs the opt-in of its own profile, as in a session."""
+    from hermes_constants import get_hermes_home
+
+    try:
+        return package.home.resolve() == get_hermes_home().resolve() and configured()[0].features.auto_observe is True
+    except (SetupError, OSError):
+        return False
 
 
-def explain(code):
-    return EXPLAIN.get(code, 'Grund ' + code[:60])
+def _send(package):
+    from hermes_cli import kanban_db
+    from hermes_cli.kanban_db_connect import connect
 
-
-def message(incident, cards):
-    noun = 'Übergabekarte ist' if len(cards) == 1 else 'Übergabekarten sind'
-    reason = next(filter(None, reversed(cards.values())), UNDERWAY)
-    return f'Störung {incident}: {len(cards)} {noun} nicht im Central Brain gespeichert. Grund: {explain(reason)}.'
-
-
-def _body(cards):
-    lines = '\n'.join(f'- {card}: {explain(reason or UNDERWAY)} (`{reason or UNDERWAY}`)' for card, reason in sorted(cards.items()))
-    return ('Die Beobachtungen auf diesen Übergabekarten sind noch nicht im Central Brain gespeichert:\n\n' + lines + '\n\n'
-            'Zuerst die Ursache beheben, dann alles Wartende mit einem Befehl erneut senden: `hermes central-brain resend`. '
-            'Er gilt auch für geschlossene Karten. Von selbst wird nur gesendet, was noch einen Termin hat. Eine gelöschte '
-            'Karte lässt sich nicht mehr senden, ihr Text ist weg.\n\n'
-            'Prüfen: `hermes -p brain memory status` und das Log des Profils brain (Zeilen mit "Central Brain").\n\n'
-            'Diese Karte schliesst sich, sobald alles davon gespeichert ist. Wird sie vorher geschlossen, kommt sie wieder.')
-
-
-def _incident_card(db, incident):
-    return db.execute('SELECT id, status, body FROM tasks WHERE idempotency_key=? ORDER BY created_at, id',
-                      (KEY_PREFIX + incident,)).fetchone()
-
-
-def _reopen(db, card, status, kind, payload):
-    """Only Hermes' dashboard can do this. The event tells the board and its reader why the card is back."""
-    db.execute('UPDATE tasks SET status=?, completed_at=NULL WHERE id=?', (status, card))
-    db.execute('INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, ?, ?, ?)',
-               (card, kind, json.dumps(payload), int(time.time())))
-
-
-def _show(db, kanban_db, incident, body):
-    """Create, update or bring back the one card of a disruption."""
-    known = _incident_card(db, incident)
-    if known is None:
-        return kanban_db.create_task(db, title=TITLE, body=body, assignee='default', created_by=AUTHOR, workspace_kind='scratch',
-                                     idempotency_key=KEY_PREFIX + incident, initial_status='blocked')
-    card, status, shown = known
-    if status in CLOSED:
-        # Without a new event of this kind the board would start a card that somebody had unblocked before.
-        _reopen(db, card, 'blocked', 'blocked', {'reason': f'Störung {incident} besteht weiter.'})
-    if shown != body:
-        db.execute('UPDATE tasks SET body=? WHERE id=?', (body, card))
+    board, card = Path(package.board or auto_observe.board_path()), package.card
+    if card is None:
+        board = board if board.exists() else auto_observe.board_path()
+        card = auto_observe.create_card(package.key, package.body, board=board)
+        auto_observe.Outbox(package.home).handed_over(package.key, board)
+    with closing(connect(board)) as db:
+        with kanban_db.write_txn(db):
+            if package.home:  # Somebody may have changed the card. The outbox has the original.
+                db.execute('UPDATE tasks SET body=? WHERE id=? AND body IS NOT ?', (package.body, card, package.body))
+            # Only Hermes' dashboard can reopen a closed card. The event tells the board why it is back.
+            if db.execute("UPDATE tasks SET status='ready', completed_at=NULL WHERE id=? AND status IN ('done', 'archived', 'triage')",
+                          (card,)).rowcount:
+                db.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'status', ?, ?)",
+                           (card, json.dumps({'status': 'ready'}), int(time.time())))
+        kanban_db.unblock_task(db, card)
     return card
 
 
-def _owner_chat():
-    """The one chat the owner released for this message, or None. Subscriptions of other cards prove no permission."""
-    chat = _setting(OWNER_CHAT)
-    if not isinstance(chat, dict) or not {'platform', 'chat_id'} <= chat.keys() <= {'platform', 'chat_id', 'thread_id'}:
-        return None
-    chat = {name: str(value) if type(value) is int else value for name, value in chat.items()}
-    return chat if all(isinstance(value, str) and value and value.isprintable() for value in chat.values()) else None
-
-
-def _told(db, card, incident):
-    return any(f'Störung {incident}: ' in ((json.loads(payload) or {}).get('reason') or '') for payload, in db.execute(
-        "SELECT payload FROM task_events WHERE task_id=? AND kind='blocked' AND payload IS NOT NULL", (card,)))
-
-
-def _report(db, kanban_db, incident, affected, *, reported=False):
-    """The card first, then the message. True once it was sent. Without a released chat the blocked card is the only sign."""
-    from hermes_cli import kanban_db_notify as notify
-
-    with kanban_db.write_txn(db):
-        cards = affected()  # Under the board's lock: another check may have ended this disruption a moment ago.
-        if not cards:
-            return False
-        card = _show(db, kanban_db, incident, _body(cards))
-    chat = None if reported else _owner_chat()
-    if chat is None:
-        return False
-    notify.add_notify_sub(db, task_id=card, notifier_profile=auto_observe.KANBAN_PROFILE, **chat)
-    text = message(incident, cards)
-    # The board types a blocked card once. Repeated after a crash, this changes nothing and sends nothing.
-    if not kanban_db.block_task(db, card, reason=text, kind='needs_input') and not _told(db, card, incident):
-        with kanban_db.write_txn(db):  # Somebody else had blocked or moved the card before the message was possible.
-            _reopen(db, card, 'blocked', 'blocked', {'reason': text, 'kind': 'needs_input'})
-    return True
-
-
-def _end(db, kanban_db, incident):
-    """True once the card of a finished disruption is closed. That is no second message."""
-    from hermes_cli import kanban_db_notify as notify
-
-    known = _incident_card(db, incident)
-    if known is None or known[1] in CLOSED:
-        return True
-    for row in notify.list_notify_subs(db, known[0]):
-        notify.remove_notify_sub(db, task_id=known[0], platform=row['platform'], chat_id=row['chat_id'], thread_id=row.get('thread_id'))
-    return kanban_db.complete_task(db, known[0], summary='Behoben. Was noch wartet, wird eigens gemeldet.' if incident.startswith((LEDGER, OUTBOX))
-                                   else 'Zu jeder dieser Beobachtungen liegt ein Ergebnis vor.')
-
-
-def _open_handoffs(db):
-    """In the form of ledger rows, for the case that the ledger cannot be read."""
-    return [{'card': card, 'since': since, 'failure': LEDGER_UNAVAILABLE, 'failed_at': None} for card, since in db.execute(
-        "SELECT id, created_at FROM tasks WHERE idempotency_key LIKE ? AND status NOT IN ('done', 'archived')",
-        (auto_observe.KEY_PREFIX + '%',)).fetchall()]
-
-
-def _stuck(db, rows):
-    return [card for card, reason in _troubles(db, rows).items() if reason]
-
-
-def _register(db, kanban_db, book, handoffs):
-    """Cards that a version without this ledger handed over wait as well."""
-    for row in handoffs:
-        if not book.card(row['card']):
-            delivery.register(kanban_db.get_task(db, row['card']))
-
-
-def _unsent(home):
-    """This profile's packages that have waited too long for a card."""
-    return {'Paket ' + key[-8:]: NO_CARD for key in auto_observe.Outbox(Path(home)).pending(time.time() - longest_wait())}
-
-
-@auto_observe.best_effort('review_failed')
-def review():
-    """One check: find what is stuck, show and report it, end what is over. Sending again is up to the board's timer."""
-    from hermes_cli import kanban_db
-    from hermes_cli.kanban_db_connect import connect
-    from hermes_cli.profiles import current_profile_name
-    from hermes_constants import get_hermes_home
-
-    if not kanban_db.kanban_db_path().exists():
-        return
-    book, board, stuck, complete = delivery.ledger(), str(auto_observe.board_path()), [], True
-    queue, unsent = f'{OUTBOX}{current_profile_name()}', _unsent(get_hermes_home())
-    with closing(connect()) as db:
-        handoffs = _open_handoffs(db)
-        if not handoffs and not unsent and not book.path.exists():
-            return  # Nothing was ever handed over here.
-        try:
-            _register(db, kanban_db, book, handoffs)
-            # Each board looks after its own cards, and any of them after those of a board that is gone.
-            stuck = _stuck(db, [row for row in book.waiting() if row['board'] == board or not Path(row['board']).exists()])
-            incidents = book.assess(stuck, board)
-        except ObservationError:
-            # Without the ledger no attempt can begin, so nothing is saved. The board and the chat may still work.
-            cards = dict.fromkeys(stuck or _stuck(db, handoffs), LEDGER_UNAVAILABLE)
-            _report(db, kanban_db, LEDGER, lambda: cards)
-            raise
-        for incident in [*incidents, {'id': LEDGER, 'closed': True}, {'id': queue, 'closed': not unsent, 'reported': None}]:
-            try:
-                if not incident['closed']:
-                    if _report(db, kanban_db, incident['id'], lambda key=incident['id']:
-                               unsent if key == queue else _troubles(db, book.waiting(key)), reported=incident['reported']):
-                        book.reported(incident['id'])
-                elif _end(db, kanban_db, incident['id']):
-                    book.ended(incident['id'])
-            except Exception:  # One disruption that cannot be shown must not hide the others.
-                _logger.warning('Central Brain watch: incident_not_shown')
-                complete = False
-    if complete:
-        book.checked()
-
-
 def resend():
-    """By hand only: everything that waits gets all its attempts back and starts now. Returns the ``(sent, gone)`` cards."""
-    from hermes_cli import kanban_db
-    from hermes_cli.kanban_db_connect import connect
-
-    book, sent = delivery.ledger(), []
-    with closing(connect()) as db:
-        _register(db, kanban_db, book, _open_handoffs(db))
-    waiting = book.waiting()
-    for board in {Path(row['board']) for row in waiting if Path(row['board']).exists()}:
-        with closing(connect(board)) as db:
-            for card in _states(db, {row['card'] for row in waiting}):
-                book.release(card)
-                if not kanban_db.unblock_task(db, card):
-                    with kanban_db.write_txn(db):
-                        if _states(db, {card})[card][0] in (*CLOSED, 'triage'):
-                            _reopen(db, card, 'ready', 'status', {'status': 'ready'})
-                sent.append(card)
-    return sorted(sent), sorted({row['card'] for row in waiting}.difference(sent))
-
-
-def review_due():
-    """At most one review per interval and process."""
-    global _next_review
-    now = time.monotonic()
-    if now < _next_review:
-        return False
-    _next_review = now + REVIEW_INTERVAL
-    return True
+    """By hand only: everything that waits gets all its attempts back and starts now. Returns ``(cards, packages left alone)``."""
+    book, sent, left = delivery.ledger(), [], []
+    for package, _ in _waiting():
+        if package.board or _may_hand_over(package):
+            book.release(package.key)
+            sent.append(_send(package))
+        else:
+            left.append(package.name)
+    return sent, left
 
 
 def _iso(moment):
     return datetime.fromtimestamp(moment, timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
 
 
-def status(home, target):
-    """What the user may rely on: the last verified save, the last failure, what still waits, and the last complete check."""
+def status(target):
+    """What the user may rely on: the last verified save, the last failure, what waits, what is overdue, what was declined."""
     try:
-        return _status(home, target)
+        return _status(target)
     except Exception:
         _logger.warning('Central Brain watch: status_unavailable')
-        return {'state': 'unknown', 'waiting': None, 'last_success': None, 'last_failure': None, 'last_check': None}
+        return {'state': 'unknown', 'waiting': None, 'last_success': None, 'last_failure': None, 'overdue': [], 'declined': []}
 
 
-def _status(home, target):
-    book = delivery.ledger()
-    rows, (saved, failure, check) = book.waiting(), book.latest()
-    waiting = len(rows) + auto_observe.Outbox(Path(home)).pending_findings()
-    overdue = time.time() - longest_wait()
-    failing = any(row['failed_at'] or row['incident'] or row['since'] < overdue for row in rows) or _unsent(home)
+def _status(target):
+    waiting, book = _waiting(), delivery.ledger()
+    (saved, failure), overdue = book.latest(), _overdue(waiting)
+    states = [state for _, findings in waiting for state in findings]
     # A save from before the last failure does not prove that saving works again.
     proven = saved is not None and (failure is None or saved['at'] >= failure['failed_at'])
-    return {'state': 'failing' if failing else 'waiting' if waiting else 'ok' if proven else 'unproven', 'waiting': waiting,
+    failing = overdue or any(state['failed_at'] for state in states)
+    declined = book.declined(time.time() - DECLINED_SHOWN)
+    cards = {key: package.name for key, package in _packages().items()} if declined else {}
+    return {'state': 'failing' if failing else 'waiting' if waiting else 'ok' if proven else 'unproven', 'waiting': len(states),
             'last_success': saved and {'time': _iso(saved['at']), 'page_id': saved['page_id'],
                                        'url': activity.page_url(target.site, saved['page_id'])},
             'last_failure': failure and {'time': _iso(failure['failed_at']), 'reason': failure['failure']},
-            # Later than the longest wait, something may be stuck without anybody having been told.
-            'last_check': check and {'time': _iso(check['at']), 'late': time.time() - check['at'] > longest_wait()}}
+            'overdue': overdue,
+            'declined': [{'card': cards.get(row['key'], 'Paket ' + row['key'][-8:]), 'reason': 'declined_' + row['reason'],
+                          'time': _iso(row['at'])} for row in declined]}

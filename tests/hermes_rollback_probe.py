@@ -140,7 +140,7 @@ def verify(home):
     assert outbox.enqueue('fixture', 'session', (('measured', 'A package without a card stops the rollback.'),))
     code, output = rehearsal.tool('hold')
     assert code == 1 and '1 package(s)' in output, output
-    assert outbox.flush('fixture', lambda key, body: auto_observe.create_card(key, body, board=rehearsal.board)) == 1
+    assert outbox.flush('fixture', lambda key, body: auto_observe.create_card(key, body, board=rehearsal.board), rehearsal.board) == 1
     rehearsal.refused('check', '(ready)')
 
     code, output = rehearsal.tool('hold')
@@ -150,6 +150,12 @@ def verify(home):
     assert states[done][0] == 'done' and states[parent][0] == 'ready', 'Only open hand-offs may change'
     assert rehearsal.tool('hold')[0] == rehearsal.tool('check')[0] == 0 and rehearsal.states() == states
     assert rehearsal.started_by_an_older_version(parent) == set()
+
+    (key, *_), = outbox.unsaved()  # Its text is still there, and that was no reason to refuse.
+    handed_over = rehearsal.call(lambda db: db.execute('SELECT id FROM tasks WHERE idempotency_key=?', (key,)).fetchone()[0])
+    assert rehearsal.call(rehearsal.kanban.delete_task, handed_over)
+    rehearsal.refused('check', '1 package(s)')
+    outbox.forget(key)
 
     late = rehearsal.card()
     rehearsal.refused('check', f'{late} (ready)')

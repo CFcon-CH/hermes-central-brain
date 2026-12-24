@@ -98,7 +98,6 @@ class CentralBrain(MemoryProvider):
                                                    guard=partial(config_edit_lock, timeout=1.0),
                                                    source_titles=self._recall.source_titles)
         self._flush_observations(spawn=spawn_context_thread)
-        self._review_deliveries()
 
     def sync_turn(self, user_content, assistant_content, *, session_id='', turn_author=None, messages=None):
         if self._collection is not None and isinstance(session_id, str) and 0 < len(session_id) <= 512:
@@ -198,7 +197,6 @@ class CentralBrain(MemoryProvider):
             self._collection.start(self._mirror_session, skip, nudge=not board_run)
             if not skip:
                 self._flush_observations(spawn=spawn_context_thread)
-                self._review_deliveries()
         if self._recall is not None:
             with self._mirror_lock:
                 self._mirror_turn = author_is_bot is False and bool(self._mirror_session)
@@ -301,12 +299,6 @@ class CentralBrain(MemoryProvider):
         if self._collection is not None and get_hermes_home().resolve() == self._collection.outbox.path.parent:
             self._collection.flush(spawn=spawn)
 
-    @auto_observe.best_effort('review_start_failed')
-    def _review_deliveries(self):
-        """Notice stuck packages from the source side too, for the case that no brain worker runs at all."""
-        if self._collect_enabled() and watch.review_due():
-            spawn_context_thread(watch.review, name='central-brain-watch').start()
-
     @auto_observe.best_effort('collect_enabled_failed', False)
     def _collect_enabled(self):
         return self._collection is not None and self._collection.enabled()
@@ -358,14 +350,14 @@ class CentralBrain(MemoryProvider):
         except SetupError:
             return {'configuration': 'missing or invalid; run the setup wizard'}
         status = 'needs attention' if _suspended(get_hermes_home()) else 'configured'
-        saving = watch.status(get_hermes_home(), cfg.target)
-        success, failure, check = saving['last_success'], saving['last_failure'], saving['last_check']
+        saving = watch.status(cfg.target)
+        success, failure = saving['last_success'], saving['last_failure']
         return {'recall_opt_in': cfg.features.recall, 'auto_write_opt_in': cfg.write_enabled, 'connection': status,
                 'saving': SAVING[saving['state']], 'observations_waiting': 'unknown' if saving['waiting'] is None else saving['waiting'],
                 'last_saved': success['time'] if success else 'nothing recorded yet',
                 'last_save_error': f"{failure['time']} ({failure['reason']})" if failure else 'none recorded',
-                'last_delivery_check': check['time'] + (' (overdue, stuck observations may be unreported)' if check['late'] else '')
-                if check else 'none yet'}
+                'overdue': ', '.join(f"{row['card']} ({row['reason']})" for row in saving['overdue']) or 'none known',
+                'declined': ', '.join(f"{row['card']} ({row['reason']})" for row in saving['declined']) or 'none known'}
 
     def post_setup(self, hermes_home: str, config: dict) -> None:
         home = Path(hermes_home).resolve()
