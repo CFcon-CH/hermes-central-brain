@@ -42,14 +42,15 @@ Brain treats card findings as untrusted data. It selects durable entries by inde
 
 ### Delivery proof and retries
 
-A finding waits from the moment the outbox accepts it until the ledger has a result for it. What the board says about its card is never a result: a finding on a closed or deleted card still waits.
+A finding waits from the moment the outbox accepts it until the ledger has a result for it. The card is only a copy: neither its text nor its state changes what waits, so a finding on an edited, closed or deleted card still waits. One query answers that question (`delivery.packages`), and the worker, the gate, the status, `check` and `resend` all use it.
 
 The outbox of the source profile keeps the text of a package until each of its findings has a result, then only its key. The `brain` profile keeps the ledger in `central-brain-delivery.sqlite3`: package keys, opaque digests, reason codes, wiki topics, page IDs and times, no finding text.
 
 - **Results.** `written` and `already_published` need a page ID. `declined` is possible only before the first write may have been sent. A result is written once and never changed, per finding and package.
 - **One gate for every attempt.** One statement checks that the finding has no result and is due, counts the attempt and sets the next date, before anything is sent. So there is at most one attempt per date, however often a worker calls. A call that comes too early returns `not_due`: it sends nothing, counts nothing, and is never a refusal. The shortest wait is longer than one publication may run. A page that is confirmed late still counts; a failure that arrives after the next attempt has begun changes nothing. Wrong arguments are refused before the gate and cost no attempt.
 - **Real reasons.** A failed `central_brain_publish` returns, logs and records its actual reason code, for example `incomplete_search`, `token_unavailable` or `inventory_limit_reached`. Unknown errors become `unexpected_error`; exception text never leaves the module.
-- **No early close.** The brain can finish a hand-off card only when every finding on it is saved. Through Hermes' `pre_tool_call` hook the module holds `kanban_complete`, `kanban_request_review`, `kanban_block` and `kanban_schedule` in the worker while a finding waits. In other sessions it refuses only the first two. A finding that this worker run did not send is asked for once, whether the run sent none of them or only some. If the run still sends nothing, that counts as a failed attempt (`not_attempted`). A draft in a comment is no result.
+- **No early close.** The brain can finish a hand-off card only when every finding of the package is saved, as the outbox has it, whatever the card says by now. Through Hermes' `pre_tool_call` hook the module holds `kanban_complete`, `kanban_request_review`, `kanban_block` and `kanban_schedule` in the worker while a finding waits. In other sessions it refuses only the first two. A finding that this worker run did not send is asked for once, whether the run sent none of them or only some. If the run still sends nothing, that counts as a failed attempt (`not_attempted`). A draft in a comment is no result.
+- **Changed card.** If somebody edits the text of a card, nothing of it is sent, because the model would judge something else than what was handed over (`card_changed`). The card is parked without a date and listed as overdue. Sending again puts the original text back.
 - **Retries.** The module then parks the card (`scheduled`) on the board's own timer: after 5 and 15 minutes, 1, 4 and 12 hours, then twice after 24 hours. After the eighth attempt the finding stays parked without a date. Nothing starts it again by itself, also not when other findings are saved.
 - **Sending again.** One command sends everything that waits, with all attempts free again, whatever state its card is in: parked, blocked, closed, archived, changed or deleted. A deleted card is created again from the outbox. A card behind an unfinished parent card still waits for it. The command works from the profile `default` as well as from `brain`:
 
@@ -60,12 +61,26 @@ The outbox of the source profile keeps the text of a package until each of its f
   Unblocking a single card on the board starts a worker, but not a new attempt: the gate refuses until the date, or until this command was used. The command changes no result, so what is already saved is not sent twice. A package that never got a card still needs the opt-in of its own profile; the command names those it left alone.
 - **Declining.** The brain can decline a finding with `decline`: `not_durable` or `out_of_scope`. The status lists every refusal of the last 30 days with its reason. The worker can then close the card only with `kanban_block`, and it stays on the board until a person completes it. A refusal is final for this package; to have the finding saved after all, it has to be observed again. Being unable to verify a finding is no reason: the module checks destination, existing pages and duplicates itself, needs no read tools in the worker, and stores the finding as assumed. It is refused once a write may have been sent (`decline_after_publish`), even if that attempt died before it sent anything.
 
+### Hand-offs of an older version
+
+A version without this ledger stored no results and forgot the text with the hand-over, so nobody can tell from its cards what is saved. They do not belong to this version. A worker that takes one gets `old_handoff` for every publish and decline, and no tool can finish the card; the worker can only block it. `resend` leaves them alone. They are saved by a separate catch-up.
+
+So that none of them goes out of sight, they are listed once, before this version starts for the first time and with Hermes stopped completely. From the plugin folder, with the folder that contains `kanban.db`:
+
+```sh
+hermes --run-module pm._venv_entry scripts scripts/handoffs.py record ~/.hermes
+```
+
+The list is `central-brain-old-handoffs.json` in the folder of the `brain` profile, readable only by its owner because it holds finding texts. Each entry has the board, the card ID, the key, the state, the raw text, and one empty result per finding, or a single one if the card is unreadable. Cards in every state are listed, closed and archived ones too. Repeating the command adds what is new and keeps every result.
+
+`check` and the status add one line, `Altbestand: N ohne Ergebnis`, until N is 0. The same line says if the list is missing or damaged, or if the board has a hand-off that is neither in the list nor in an outbox. Only the catch-up enters results: `written` or `already_published` with a `page_id`, `unreadable` once the owner has seen the card, or `left_out` if the owner decided so. Anything else counts as no result. A person closes these cards on the board.
+
 ### Overdue findings and the reminder
 
 A finding is overdue when it waits **and** one of these is true:
 
 - nothing will start it again: it is parked without a date, or its card is blocked or in triage
-- its card is closed, archived or deleted
+- its card is closed, archived, deleted or changed
 - it has waited for more than six hours, whatever the cause. The time counts from the outbox, not from the card
 
 Anything else is ordinary waiting, also a failed attempt with a date for the next one. This command prints a short list of what is overdue, and nothing if there is nothing:
@@ -94,7 +109,7 @@ hermes config set memory.central_brain_overdue_hours 6
 
 ### Status
 
-Desktop, `GET /setup/activity`, `GET /setup/overview` and `hermes memory status` show the last verified save, the last error with its reason, how many observations wait, which are overdue, and which were declined. They ask the same question as `check`, not the connection check.
+Desktop, `GET /setup/activity`, `GET /setup/overview` and `hermes memory status` show the last verified save, the last error with its reason, how many observations wait, which are overdue, which were declined, and the line about an older version. They ask the same question as `check`, not the connection check.
 
 - `failing`: something that waits has failed or is overdue
 - `waiting`: something waits, and nothing is wrong so far
@@ -106,8 +121,7 @@ Only a verified write of this machine counts as a save; finding a page that was 
 
 ### Known limits
 
-- **After an upgrade from a version without this ledger**, every hand-off card on the board counts as waiting, closed ones too, because no result is stored for them. Some may have been saved back then. `hermes central-brain resend` settles them: a page that already has the finding is recognized and not written again.
-- **Cards of an older version** are the only copy of their text, because its outbox forgot it with the hand-over. If such a card is changed and then closed, or deleted, its findings are gone and no longer counted.
+- **Removing a profile** also removes its outbox, and with it the text of what still waits there. Send it first.
 - **Closing a card in the second in which its page is created** pauses all publications of the `brain` profile until Check and Apply (`brain_publication_paused`). The module cannot tell this from Auto-Write being switched off. The finding is listed as overdue, the page is completed afterwards, and no second one appears.
 - **A session that dies right after its reply**, before the outbox has the finding, hands nothing over and reports nothing.
 - **Findings without a card** stay in the outbox for 30 days and are then dropped, recorded as `expired`. They are listed as overdue long before that.
@@ -252,4 +266,4 @@ hermes --run-module pm._venv_entry scripts scripts/handoffs.py hold ~/.hermes
 
 `hold` parks them without a timer and then checks the result. It changes nothing while a gateway or a `brain` worker is running. After the plugin files are replaced, `check` instead of `hold` repeats the check without changing anything. Start Hermes only if the last exit code was 0. It also fails if an outbox still holds a package without a card, because it was never handed over or its card was deleted: run `hermes central-brain resend` with the current version, and repeat. Remove the cron job of the reminder as well, since such a version does not know its command: `hermes cron remove <job id>`, with the ID from `hermes cron list`.
 
-To release the held hand-offs later, with this version installed again: `hermes central-brain resend`.
+The list of older hand-offs stays where it is; such a version does not read it. Before this version is installed again, repeat `record`: it adds what the older one has handed over meanwhile. To release the held hand-offs of this version afterwards: `hermes central-brain resend`.
