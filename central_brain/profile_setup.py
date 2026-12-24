@@ -256,6 +256,7 @@ def persist(checked_revision, settings, _operation):
 def set_auto_observe(enabled):
     from hermes_cli.config import load_config, save_config
     from .auto_observe import Outbox
+    from .delivery import withdraw
 
     with config_edit_lock():
         settings, _ = configured()
@@ -267,5 +268,5 @@ def set_auto_observe(enabled):
         if actual != updated:
             raise SetupError('auto_observe_save_unconfirmed')
         if not enabled:
-            Outbox(_home()).discard_pending()
+            withdraw(Outbox(_home()))
     return actual.features.auto_observe

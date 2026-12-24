@@ -50,15 +50,15 @@ def waiting(card=None):
     """The states of all findings that wait, or of those of one card, by the names of their cards."""
     from central_brain import watch
 
-    packages, cards = watch._look()
-    found = {cards[package.key].id: list(package.waiting.values()) for package in watch._waiting(packages)}
+    view = watch._look()
+    found = {view.cards[package.key].id: list(package.waiting.values()) for package in watch._waiting(view.packages)}
     return found if card is None else found.get(card, [])
 
 
 def package_of(card):
     from central_brain import delivery, watch
 
-    _, cards = watch._look()
+    cards = watch._look().cards
     return next(package for package in delivery.packages().values() if cards[package.key].id == card)
 
 
@@ -243,7 +243,7 @@ def main():
         brain = get_profile_dir('brain')
         assert brain.resolve().is_relative_to(home.resolve()), brain
         brain.mkdir(parents=True)
-        board = home / 'fixture.db'
+        board = home / 'kanban.db'
         ids = []
         outbox = auto_observe.Outbox(home)
         private = 'Velvet Umbrella'

@@ -85,7 +85,8 @@ class HostTests(unittest.TestCase):
             'fastapi': module('fastapi', APIRouter=Router, Depends=lambda fn: fn, Request=object, Response=object),
             'hermes_constants': module('hermes_constants', get_hermes_home=self.home_call),
             'hermes_cli': module('hermes_cli', __path__=[]),
-            'hermes_cli.kanban_db': module('hermes_cli.kanban_db', kanban_db_path=lambda: self.home / 'board.db'),
+            'hermes_cli.kanban_db': module('hermes_cli.kanban_db', kanban_db_path=lambda: self.home / 'board.db',
+                                           kanban_home=lambda: self.home),
             'hermes_cli.config_backend': module('hermes_cli.config_backend', ConfigBackendUnavailable=ConfigBackendUnavailable,
                                                 _WRITE_LOCK_HOLDERS={}, _WRITE_LOCK_GUARD=Lock()),
             'hermes_cli.kanban_db_connect': module('hermes_cli.kanban_db_connect', connect=Mock(side_effect=OSError('no board'))),
@@ -153,8 +154,8 @@ class HostTests(unittest.TestCase):
         self.assertEqual(result['history'], {'status': 'available', 'recalls': [], 'writes': [],
                                              'no_activity_since_setup': True})
         self.assertEqual(result['managed_pages'], {'total': 0})
-        self.assertEqual(result['delivery'], {'state': 'unproven', 'waiting': 0, 'last_success': None, 'last_failure': None,
-                                              'overdue': [], 'declined': [], 'old': 'Liste fehlt'})
+        self.assertEqual(result['delivery'], {'state': 'unknown', 'waiting': 0, 'last_success': None, 'last_failure': None, 'overdue': [],
+                                              'declined': [], 'old': 'Liste fehlt; Board fehlt oder ist nicht lesbar: default'})
         self.assertEqual(result['observations'], {'total': 0, 'newest': None, 'pages': []})
         self.save_config.assert_not_called()
         self.assertEqual(list(self.home.iterdir()), [self.path])

@@ -6,6 +6,7 @@ against what the test itself knows, not against what the plugin noted. A failure
 runs exactly that order again, ``CB_RANDOM_RUNS=<number>`` runs more of them.
 """
 from contextlib import closing, contextmanager
+from functools import partial
 import json
 import os
 import random
@@ -30,8 +31,8 @@ FAULTS = [('search', 'before', 500), ('title', 'before', 500), ('create', 'befor
           ('label', 'after', 0), ('update', 'before', 0), ('update', 'after', 0)]
 USUAL = {'collect': 3, 'session': 4, 'look': 5, 'work': 9, 'clock': 6}
 # Each order has only some of these. With all of them at once, one trouble would hide the other.
-TROUBLES = {'person': 3, 'resend': 1, 'fault': 3, 'index': 1, 'other': 2, 'caught up': 0.2}
-WAITS = (1, 60, 301, 1000, 3700, 6 * 3600 + 1, 25 * 3600)
+TROUBLES = {'person': 3, 'resend': 1, 'fault': 3, 'index': 1, 'other': 2, 'caught up': 0.2, 'late': 0.5, 'board': 1, 'switched off': 0.3}
+WAITS = (1, 60, 301, 1000, 3700, 6 * 3600 + 1, 25 * 3600, 40 * 24 * 3600)  # The last one is longer than anything was ever kept.
 KANBAN = ('HERMES_KANBAN_TASK', 'HERMES_KANBAN_RUN_ID', 'HERMES_KANBAN_CLAIM_LOCK')
 CARD_STATES = ('todo', 'ready', 'scheduled', 'blocked', 'triage', 'done', 'archived')
 EDITS = {'remove': lambda rows: rows.pop(0), 'replace': lambda rows: rows[0].__setitem__(1, 'Somebody wrote another finding here.'),
@@ -42,9 +43,9 @@ WRITE_TXN, TRANSACTION, REQUEST, CONNECT = Board.write_txn, Journal.transaction,
 class Participant(threading.Thread):
     """A process of its own: with its environment and its memory, and nothing left of either once it is dead."""
 
-    def __init__(self, name, body, profile='default', environment=()):
+    def __init__(self, name, body, profile='default', environment=(), board=None):
         super().__init__(name=name, daemon=True)
-        self.body, self.profile, self.environment = body, profile, dict(environment)
+        self.body, self.profile, self.environment, self.board = body, profile, dict(environment), board
         self.asked, self.holds = set(), set()
         self.mine, self.back = threading.Semaphore(0), threading.Semaphore(0)
         self.depth, self.asleep, self.dying, self.over, self.error = 0, 0, False, False, None
@@ -117,14 +118,17 @@ class RandomOrderCase(BrainCase):
                     who.wrote |= cloud.pages.keys() != before
 
         self.participants, self.hasty, self.lagging = [], [], False
-        self.expected, self.declined, self.attempts, self.sessions, self.old = {}, set(), {}, 0, None
+        self.expected, self.declined, self.attempts, self.sessions = {}, set(), {}, 0
+        self.old, self.old_pages, self.late, self.away, self.switched_off = None, 0, 0, False, False
         for owner, name, wrapper in ((Board, 'write_txn', write_txn), (Cloud, 'request', request),
                                      (Board, 'connect', lambda board, *args, **kwargs: fast(CONNECT(board, *args, **kwargs))),
                                      (Journal, 'transaction', lambda journal, deadline=None: step(TRANSACTION(journal, deadline)))):
             self.enterContext(patch.object(owner, name, wrapper))
         super().setUp()
-        with closing(self.board.connect()) as db:
-            db.execute('PRAGMA journal_mode=WAL')  # As on the native board: a reader blocks nobody.
+        self.main, self.side = self.board.path, self.side_board()
+        for path in (self.main, self.side):
+            with closing(self.board.connect(path)) as db:
+                db.execute('PRAGMA journal_mode=WAL')  # As on the native board: a reader blocks nobody.
         begin, release, confirm = delivery.Ledger.begin, delivery.Ledger.release, delivery.Ledger.confirm
 
         def counted(book, key, digest, *args, **kwargs):
@@ -153,8 +157,10 @@ class RandomOrderCase(BrainCase):
         """Let one participant go on until it pauses or ends."""
         os.environ.update({name: who.environment.get(name, '') for name in KANBAN})
         self.profile, delivery._asked, Journal._pending_holds = who.profile, who.asked, who.holds
+        self.board.path = who.board or self.main
         who.mine.release()
         who.back.acquire()
+        self.board.path = self.main
         os.environ.update(dict.fromkeys(KANBAN, ''))
         self.profile, delivery._asked, Journal._pending_holds = 'default', set(), set()
         if who.over:
@@ -181,9 +187,10 @@ class RandomOrderCase(BrainCase):
 
     # --- What the participants do. A version with another command set overrides these. ---
 
-    def session(self):
-        self.outbox.flush('scope', auto.create_card, self.board.path)
+    def session(self, board=None):
+        board = board or self.main
         delivery.forget_saved()
+        self.outbox.flush('scope', partial(auto.create_card, board=board), board)
 
     def look(self):
         watch.check()
@@ -200,15 +207,19 @@ class RandomOrderCase(BrainCase):
 
     def everything_overdue_is_listed(self):
         """Without any session, only by the clock and the schedule."""
-        reminder, waiting, old = watch.check().splitlines(), self.waiting(), self.old_line()
-        self.assertEqual(reminder[-1:] if old else [], ['Altbestand: ' + old] if old else [])
-        reminder = reminder[:-1] if old else reminder
+        reminder, waiting = watch.check().splitlines(), self.waiting()
+        old = reminder.pop().removeprefix('Altbestand: ') if reminder and reminder[-1].startswith('Altbestand: ') else None
+        self.old_is_said(old)
         self.assertEqual(bool(reminder), waiting > 0, 'Nothing waits, nothing is listed')
         self.assertEqual(any(line.startswith(f'Central Brain: {waiting} Beobachtung') for line in reminder), waiting > 0, reminder)
 
-    def old_line(self):
-        """What is said about the card an older version left, if there is one."""
-        return self.old and {'recorded': '1 ohne Ergebnis', 'caught up': None}[self.old]
+    def old_is_said(self, line):
+        """What there is to say about the cards an older version left, and about a board nobody can read."""
+        old, _, board = (line or '').partition('; ') if 'Board' not in (line or '')[:5] else ('', '', line)
+        self.assertEqual(old, ', '.join(['1 ohne Ergebnis'] * (self.old == 'recorded') + [f'{self.late} Karte(n) fehlen in der Liste'] * bool(self.late)),
+                         'A hand-off of an older version went out of sight')
+        if board or self.away:  # An archived board is named as long as a package waits for its card there.
+            self.assertEqual((board, self.away or not self.side.exists()), ('Board fehlt oder ist nicht lesbar: second', True), 'A board nobody can read')
 
     def nobody_is_alarmed(self):
         self.assertEqual(watch.check(), '')
@@ -221,7 +232,8 @@ class RandomOrderCase(BrainCase):
     def refused(self, key, text):
         """A model asked for it, and it was stored. A model that dies in between leaves the finding open."""
         outcome = delivery.ledger().outcome(key, delivery.finding_digest(auto.destination_key(self.cloud.target), text))
-        return (key, text) in self.declined and outcome is not None and outcome['result'] == 'declined'
+        return outcome is not None and outcome['result'] == 'declined' and (
+            self.switched_off if outcome['reason'] == 'opted_out' else (key, text) in self.declined)
 
     def worker(self, card, order):
         """A model that may repeat a call, change its mind, decline or forget a finding, and close whenever it likes."""
@@ -260,12 +272,20 @@ class RandomOrderCase(BrainCase):
     def key_of(self, card):
         return next((row['idempotency_key'] for row in self.board.all('SELECT idempotency_key FROM tasks WHERE id=?', card)), None)
 
+    def boards(self):
+        return [path for path in (self.main, self.side) if path.exists()]
+
     def cards(self, *states):
-        return [row for row in self.board.all('SELECT id, idempotency_key, status, body FROM tasks WHERE idempotency_key LIKE ? ORDER BY rowid',
-                                              auto.KEY_PREFIX + '%') if not states or row['status'] in states]
+        return [row | {'board': path} for path in self.boards() for row in self.on(
+            path, self.board.all, 'SELECT id, idempotency_key, status, body FROM tasks WHERE idempotency_key LIKE ? ORDER BY rowid', auto.KEY_PREFIX + '%')
+                if not states or row['status'] in states]
+
+    def at(self, card):
+        """The board of a card. No two cards have the same ID."""
+        return next((path for path in self.boards() if self.on(path, self.board.task, card)), self.main)
 
     def put(self, card, **values):
-        with closing(self.board.connect()) as db, db:
+        with closing(self.board.connect(self.at(card))) as db, db:
             db.execute(f'UPDATE tasks SET {", ".join(name + "=?" for name in values)} WHERE id=?', (*values.values(), card))
 
     def reclaim(self):
@@ -299,13 +319,48 @@ class RandomOrderCase(BrainCase):
         self.record_old()
         self.old = 'recorded'
 
+    def come_late(self, rng):
+        """An older version hands over once more after its cards were listed: on any board, and its outbox may know it or not."""
+        self.sessions += 1
+        key, board = f'{auto.KEY_PREFIX}{self.sessions:064x}', rng.choice(self.boards())
+        with closing(self.board.connect(board)) as db:
+            card = self.board.create_task(db, title=auto.TITLE, body='unreadable', assignee='brain', workspace_kind='scratch', idempotency_key=key)
+        self.put(card, status=rng.choice(CARD_STATES))
+        if rng.random() < 0.3:
+            with self.outbox.transaction() as db:
+                self.outbox._prepare(db)
+                db.execute('INSERT INTO packages VALUES (?, ?, ?, NULL, ?)', (key, 'session', self.now, 'scope'))
+            if rng.random() < 0.5:
+                self.on(board, self.board.delete, card)
+        self.late += 1
+
+    def move_board(self, rng):
+        """The file of the second board is gone for a while, or Hermes archives it for good. Nobody works on it just then."""
+        kept = self.side.with_name('elsewhere.db')
+        if self.away:
+            kept.rename(self.side)
+        elif self.side.exists() and not self.participants:
+            if rng.random() < 0.3:
+                self.archive(self.side)
+                return
+            with closing(self.board.connect(self.side)) as db:
+                db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            self.side.rename(kept)
+        else:
+            return
+        self.away = not self.away
+
+    def switch_off(self):
+        delivery.withdraw(self.outbox)
+
     def catch_up(self):
         """The only one that enters results for the cards of an older version."""
         path = delivery.old_list()
         cards = old_handoffs.load(path)
-        cards[0]['results'] = [{'result': 'written', 'page_id': '999'}]
+        for card in cards:
+            card['results'] = [{'result': 'written', 'page_id': '999'}]
         old_handoffs.save(path, cards)
-        self.old = 'caught up'
+        self.old = self.old and 'caught up'
 
     # --- What must hold after every step ---
 
@@ -324,18 +379,19 @@ class RandomOrderCase(BrainCase):
             self.assertLessEqual(len(self.pages(text)), 1, 'Two pages for one finding')
         unsaved = {(key, text) for key, texts in self.expected.items() for text in texts
                    if not self.pages(text) and not self.refused(key, text)}
-        self.assertGreaterEqual(self.waiting(), len(unsaved), 'A finding without a page is not counted as waiting')
-        self.every_finding_is_accounted_for()
+        status = watch.status(self.cloud.target)
+        self.assertGreaterEqual(status['waiting'], len(unsaved), 'A finding without a page is not counted as waiting')
+        self.every_finding_is_accounted_for(status['old'])
 
-    def every_finding_is_accounted_for(self):
+    def every_finding_is_accounted_for(self, old_line):
         """Each finding of an outbox has a result or waits, and the card of an older version is seen and left alone."""
         found, book, target = delivery.packages(), delivery.ledger(), auto.destination_key(self.cloud.target)
         for key, texts in self.expected.items():
             for text in texts:
                 digest = delivery.finding_digest(target, text)
                 self.assertNotEqual(key in found and digest in found[key].waiting, book.outcome(key, digest) is not None, 'Neither a result nor waiting')
-        if self.old:
-            self.assertEqual((watch.status(self.cloud.target)['old'], len(self.pages(OLD_TEXT))), (self.old_line(), self.old_pages))
+        self.old_is_said(old_line)
+        self.assertEqual(len(self.pages(OLD_TEXT)), self.old_pages)
 
     # --- One random order ---
 
@@ -356,19 +412,19 @@ class RandomOrderCase(BrainCase):
         event, = rng.choices(list(self.events), self.events.values())
         if event == 'collect' and len(self.expected) < 4:
             self.collect(rng.sample(list(TEXTS), rng.choice((1, 1, 2))))
-        elif event in ('session', 'look', 'resend') and sum(who.name == event for who in self.participants) < 2:
+        elif event == 'session' and sum(who.name == event for who in self.participants) < 2:
+            self.start(event, partial(self.session, rng.choice(self.boards())))
+        elif event in ('look', 'resend') and sum(who.name == event for who in self.participants) < 2:
             self.start(event, getattr(self, event))
         elif event == 'work':
             self.reclaim()
             ready = self.cards('ready')
             if ready:
-                card = rng.choice(ready)['id']
-                self.start('worker', self.worker(card, self.whims(self.findings(card), rng)), profile='brain', environment=self.board.claim(card))
+                self.work(rng.choice(ready), self.start, lambda card: self.whims(self.findings(card), rng))
         elif event == 'person' and (cards := self.cards()):
             self.meddle(rng.choice(cards), rng.choice(('done', 'done', 'archived', 'blocked', 'ready', 'triage', 'delete', 'edit', 'edit', *EDITS)))
         elif event == 'clock':
-            self.now += rng.choice(WAITS)
-            self.board.tick()
+            self.time_passes(rng.choice(WAITS))
         elif event == 'fault' and len(self.cloud.faults) < 2:
             kind, moment, status = rng.choice(FAULTS)
             self.cloud.faults.append((kind, moment, WireError(status)))
@@ -380,14 +436,30 @@ class RandomOrderCase(BrainCase):
             self.somebody_else(rng)
         elif event == 'caught up' and self.old:
             self.catch_up()
+        elif event == 'late' and self.late < 2:
+            self.come_late(rng)
+        elif event == 'board':
+            self.move_board(rng)
+        elif event == 'switched off' and not self.switched_off:
+            self.switched_off = True
+            self.start(event, self.switch_off)
+
+    def time_passes(self, seconds):
+        self.now += seconds
+        for path in self.boards():
+            self.on(path, self.board.tick)
+
+    def work(self, row, begin, order):
+        card, board = row['id'], row['board']
+        environment = self.on(board, self.board.claim, card)
+        begin('worker', self.worker(card, order(card)), profile='brain', environment=environment, board=board)
 
     def ordinary_run(self):
         """A session, the dispatcher and a check, each from its start to its end. Whoever was interrupted before stays so."""
         self.alone('session', self.session)
         self.reclaim()
-        for card in self.cards('ready'):
-            order = [(index, 'observation') for index in range(len(self.findings(card['id'])))]
-            self.alone('worker', self.worker(card['id'], order), profile='brain', environment=self.board.claim(card['id']))
+        for row in self.cards('ready'):
+            self.work(row, self.alone, lambda card: [(index, 'observation') for index in range(len(self.findings(card)))])
             self.promises_hold()
         self.alone('look', self.look)
 
@@ -406,17 +478,19 @@ class RandomOrderCase(BrainCase):
 
     def findings(self, card):
         try:
-            return [text for _, text in auto.package(self.board.task(card))[1]]
+            return [text for _, text in auto.package(self.on(self.at(card), self.board.task, card))[1]]
         except auto.ObservationError:
             return []
 
     def meddle(self, card, action):
-        if action == 'delete':
-            self.board.delete(card['id'])
+        if action == 'delete' and self.expected.get(card['idempotency_key']) is None and card['idempotency_key'] != auto.KEY_PREFIX + 'f' * 64:
+            pass  # Nobody can notice that a late card is gone, unless an outbox knows it. That one is deleted at once.
+        elif action == 'delete':
+            self.on(card['board'], self.board.delete, card['id'])
         elif action == 'edit' or action in EDITS and not self.findings(card['id']):
             self.put(card['id'], body='Changed by somebody')
         elif action in EDITS:
-            self.put(card['id'], body=self.edited(card['id'], EDITS[action]))
+            self.put(card['id'], body=self.on(card['board'], self.edited, card['id'], EDITS[action]))
         else:
             self.put(card['id'], status=action, scheduled_until=None, current_run_id=None, claim_lock=None)
 
@@ -438,12 +512,17 @@ class RandomOrderCase(BrainCase):
     def settle(self):
         """Nobody disturbs any more. First only the clock runs, then ordinary days follow, and then a person sends what is left."""
         self.cloud.faults.clear()
-        self.now += watch.LONGEST_WAIT + 1
-        self.board.tick()
+        self.time_passes(watch.LONGEST_WAIT + 1)
         self.alone('look', self.look)
         self.everything_overdue_is_listed()
         self.lagging = False
         self.cloud.unindexed.clear()
+        if self.away:
+            self.move_board(None)
+        if self.late:
+            self.record_old()
+            self.late, self.old = 0, self.old or 'caught up'
+            self.catch_up()
         self.generation = 'applied again'  # A write that lost its card holds all others until Check and Apply.
         for day in range(4):
             if day >= 2 and self.waiting():
@@ -451,8 +530,7 @@ class RandomOrderCase(BrainCase):
             for card in self.cards('todo'):
                 self.put(card['id'], status='ready')
             self.ordinary_run()
-            self.now += 25 * 3600
-            self.board.tick()
+            self.time_passes(25 * 3600)
             self.alone('look', self.look)
             self.everything_overdue_is_listed()
         self.assertEqual(self.waiting(), 0, 'The command reaches everything that waits')

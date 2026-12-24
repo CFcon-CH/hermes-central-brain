@@ -19,7 +19,7 @@ def _resend(_args):
     sent, left = watch.resend()
     print(f'Sending again: {", ".join(sent) or "nothing waits"}')
     if left:
-        print(f'Left alone, because Auto-Observe is off or they belong to another profile: {", ".join(left)}')
+        print(f'Left alone, because Auto-Observe is off, they belong to another profile or their board cannot be read: {", ".join(left)}')
 
 
 def register_cli(parser):

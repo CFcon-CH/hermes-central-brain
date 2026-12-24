@@ -189,9 +189,54 @@ def verify_list(home):
     code, output = rehearsal.tool('record')
     assert code == 0 and '3 hand-off(s)' in output and '4 finding(s) without a result' in output, output
     assert [card['card'] for card in old_handoffs.load(path)] == [*(card['card'] for card in listed), late]
+    verify_boards(rehearsal, path, body)
     path.write_text('damaged', encoding='utf-8')
     rehearsal.refused('record', 'damaged')
     print('Native board: hand-offs of an older version recorded, results kept, own packages left out, board untouched')
+
+
+def verify_boards(rehearsal, path, body):
+    """Recording and the later look see the same boards: another one, an archived one, and one whose file is gone."""
+    from hermes_cli import kanban_db, kanban_db_boards
+
+    from central_brain import watch
+
+    def old():
+        with patch.object(watch, 'configured', side_effect=watch.SetupError('fixture')):
+            return watch._old(watch._look())
+
+    listed = old_handoffs.load(path)
+    assert old() == '4 ohne Ergebnis', old()
+    for number, archive in enumerate((False, True), 1):
+        kanban_db_boards.create_board(f'side-{number}')
+        board = kanban_db.kanban_db_path(f'side-{number}')
+        assert old() == f'{3 + number} ohne Ergebnis', 'An empty board changes nothing'
+        with closing(rehearsal.connect(board)) as db:
+            card = kanban_db.create_task(db, title=auto_observe.TITLE, body='unreadable', assignee='brain', workspace_kind='scratch',
+                                         idempotency_key=f'{auto_observe.KEY_PREFIX}{number:0>63}f')
+            assert kanban_db.complete_task(db, card, summary='fixture')
+        if archive:
+            board = Path(kanban_db_boards.remove_board(f'side-{number}')['new_path']) / 'kanban.db'
+        assert old() == f'{3 + number} ohne Ergebnis, 1 Karte(n) fehlen in der Liste', old()
+        code, output = rehearsal.tool('record')
+        assert code == 0 and f'{3 + number} hand-off(s)' in output, output
+        newest = old_handoffs.load(path)[-1]
+        assert (newest['card'], newest['status'], Path(newest['board'])) == (card, 'done', board) and old() == f'{4 + number} ohne Ergebnis', (newest, old())
+    kept = board.with_name('elsewhere.db')
+    for suffix in ('', '-wal', '-shm'):
+        side = Path(f"{kanban_db.kanban_db_path('side-1')}{suffix}")
+        if side.exists():
+            side.rename(side.with_name('elsewhere' + suffix))
+    assert old() == '6 ohne Ergebnis; Board fehlt oder ist nicht lesbar: side-1', old()
+    assert not kanban_db.kanban_db_path('side-1').exists() and not kept.exists(), 'Looking brings no board back'
+    rehearsal.refused('record', 'cannot read')
+    for suffix in ('', '-wal', '-shm'):
+        side = kanban_db.kanban_db_path('side-1').with_name('elsewhere' + suffix)
+        if side.exists():
+            side.rename(Path(f"{kanban_db.kanban_db_path('side-1')}{suffix}"))
+    assert rehearsal.tool('hold')[0] == 1, 'The package without a card still stops the way back'
+    assert old() == '6 ohne Ergebnis' and [card for card in old_handoffs.load(path)[:3]] == listed, 'Every earlier entry is kept'
+    print('Native boards: a late hand-off on another and on an archived board is noticed and recorded, a missing board is named')
 
 
 def main():

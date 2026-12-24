@@ -10,7 +10,7 @@ import time
 from contextlib import closing, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import partial, wraps
+from functools import wraps
 from pathlib import Path
 from threading import Lock
 from time import monotonic
@@ -20,6 +20,7 @@ from weakref import ref
 
 from .observation_runtime import Journal
 from .observation_writer import ObservationError, safe_candidate
+from .old_handoffs import there
 from .recall_input import MAX_INPUT_CHARS, write_input, write_input_skip
 
 TITLE = 'Central Brain observation hand-off'
@@ -29,10 +30,7 @@ MAX_LINES = 4
 # excluded until the owner decides otherwise.
 KANBAN_AUTHOR = 'kanban:dispatcher'
 KANBAN_PROFILE = 'default'
-MAX_PENDING = 128
-TTL = 7 * 24 * 60 * 60
-# A finding that never reached the board is the only copy. It must survive a holiday of its profile.
-PENDING_TTL = 30 * 24 * 60 * 60
+MAX_PENDING = 128  # Without a card. Beyond that a new package is refused and recorded, none is dropped for it.
 INSTRUCTION = (
     'At the end of each substantial primary reply, add a final [obs] block, one line per durable finding '
     'starting with measured: or relayed:, closed by [/obs]. Use independent paraphrases only. Never quote '
@@ -305,11 +303,13 @@ _QUEUED = 'payload IS NOT NULL AND key NOT IN (SELECT key FROM handed_over)'
 
 
 class Outbox(Journal):
-    """One SQLite outbox per profile. It keeps a package until each of its findings has a result, then only its key."""
+    """One SQLite outbox per profile. It keeps a package until each of its findings has a result, then only its key.
 
-    def __init__(self, profile, on_expired=None):
+    No row is ever deleted, whatever its age. A key without text and without a result is a hand-off of an older version.
+    """
+
+    def __init__(self, profile):
         self._path = profile / 'central-brain-outbox.sqlite3'
-        self.on_expired = on_expired
 
     def _prepare(self, db):
         db.execute('BEGIN IMMEDIATE')
@@ -318,19 +318,8 @@ class Outbox(Journal):
         # A table of its own: an older plugin version inserts into packages by position.
         db.execute('CREATE TABLE IF NOT EXISTS handed_over (key TEXT PRIMARY KEY NOT NULL, board TEXT NOT NULL)')
         if 'scope' not in {column[1] for column in db.execute('PRAGMA table_info(packages)')}:
-            # Preview rows have no provable binding/board scope. Let them expire rather than rerouting them.
+            # Preview rows have no provable binding/board scope. No session routes them, they wait until a person sends them.
             db.execute('ALTER TABLE packages ADD COLUMN scope TEXT')
-
-    def _prune(self, db, now):
-        expired = db.execute(f'DELETE FROM packages WHERE created < ? AND {_QUEUED}', (now - PENDING_TTL,)).rowcount
-        db.execute('DELETE FROM packages WHERE created < ? AND payload IS NULL', (now - TTL,))
-        db.execute('DELETE FROM handed_over WHERE key NOT IN (SELECT key FROM packages)')
-        return expired
-
-    @best_effort('expiry_activity_failed')
-    def _record_expiry(self, expired):
-        if expired and self.on_expired is not None:
-            self.on_expired()
 
     def enqueue(self, scope, session, findings, destination=None, *, guard=nullcontext, allowed=lambda: True):
         if not _valid_findings(findings):
@@ -345,20 +334,16 @@ class Outbox(Journal):
             now = time.time()
             with self.transaction(monotonic() + 0.1) as db:
                 self._prepare(db)
-                expired = self._prune(db, now)
                 changed = db.execute('INSERT OR IGNORE INTO packages SELECT ?, ?, ?, ?, ? '
                                      f'WHERE (SELECT count(*) FROM packages WHERE {_QUEUED}) < ?',
                                      (key, session, now, payload, scope, MAX_PENDING)).rowcount
-        self._record_expiry(expired)
         return changed == 1
 
     def flush(self, scope, create, board):
         with self.transaction() as db:
             self._prepare(db)
-            expired = self._prune(db, time.time())
             pending = db.execute(f'SELECT key, payload FROM packages WHERE scope=? AND {_QUEUED} '
                                  'ORDER BY created, key', (scope,)).fetchall()
-        self._record_expiry(expired)
         for key, payload in pending:
             create(key, _CARD_INSTRUCTION + payload)
             self.handed_over(key, board)
@@ -373,27 +358,22 @@ class Outbox(Journal):
         """Every finding of this package has a result, so its text is not needed any more."""
         with self.transaction() as db:
             db.execute('UPDATE packages SET payload=NULL WHERE key=?', (key,))
-            db.execute('DELETE FROM packages WHERE key IN (SELECT key FROM packages WHERE payload IS NULL '
-                       'ORDER BY created DESC, key DESC LIMIT -1 OFFSET ?)', (MAX_PENDING,))
 
-    def discard_pending(self, before=float('inf')):
-        if self.path.exists():
-            with self.transaction() as db:
-                self._prepare(db)
-                db.execute(f'DELETE FROM packages WHERE {_QUEUED} AND created < ?', (before,))
-
-    def unsaved(self):
-        """``(key, accepted, card text, board or None before the hand-over, scope)`` of every package that is still needed.
-
-        Rows without a scope are never delivered.
-        """
-        if not self.path.exists():
+    def _rows(self):
+        if not there(self.path):
             return []
         with self.transaction() as db:
             self._prepare(db)
-            return [(key, created, _CARD_INSTRUCTION + payload, board, scope) for key, created, payload, board, scope in db.execute(
-                'SELECT key, created, payload, board, scope FROM packages LEFT JOIN handed_over USING (key) '
-                'WHERE payload IS NOT NULL AND scope IS NOT NULL')]
+            return db.execute('SELECT key, created, payload, board, scope FROM packages LEFT JOIN handed_over USING (key)').fetchall()
+
+    def unsaved(self):
+        """``(key, accepted, card text, board or None before the hand-over, scope)`` of every package that is still needed."""
+        return [(key, created, _CARD_INSTRUCTION + payload, board, scope) for key, created, payload, board, scope in self._rows()
+                if payload is not None]
+
+    def forgotten(self):
+        """The keys without a text."""
+        return [key for key, _, payload, *_ in self._rows() if payload is None]
 
     def queued(self, scope):
         return [key for key, _, _, board, bound in self.unsaved() if board is None and bound == scope]
@@ -410,7 +390,7 @@ class _Turn:
 class Collection:
     def __init__(self, home, scope, state, record, *, eligible=lambda: True, destination=None,
                  guard=nullcontext, board=board_path, source_titles=lambda _session, _user: ()):
-        self.outbox = Outbox(home, partial(record, 'auto_observe', 'failed', 'expired'))
+        self.outbox = Outbox(home)
         self.scope, self.state, self.record = scope, state, record
         self.eligible = eligible
         self.destination = destination
@@ -482,6 +462,8 @@ class Collection:
 
     @best_effort('flush_failed')
     def _flush(self, create):
+        from . import delivery
+
         try:
             eligible = self.eligible()
             if eligible is False:
@@ -490,7 +472,7 @@ class Collection:
             state = self.state() if eligible is True else None
             if state is False:
                 # Do not touch rows enqueued after a concurrent re-enable.
-                self.outbox.discard_pending(before=checked_at)
+                delivery.withdraw(self.outbox, before=checked_at)
                 return
             board = self.board()
             scope = self._scope(board)
@@ -515,9 +497,8 @@ class Collection:
                     check()
                     create(key, body)
 
+            delivery.forget_saved()  # First: what has all its results needs no card.
             if self.outbox.flush(scope, still_enabled, board):
                 self.record('auto_observe', 'handed_over', 'kanban_created')
-            from .delivery import forget_saved
-            forget_saved()
         except (ObservationError, OSError, sqlite3.Error):
             self.record('auto_observe', 'failed', 'handoff_unavailable')

@@ -135,8 +135,8 @@ class CrashCase(WatchCase):
     def session(self):
         """A turn of the default profile: hand over what waits, and let go of what is saved."""
         self.profile = 'default'
-        self.outbox.flush('scope', auto.create_card, self.board.path)
         delivery.forget_saved()
+        self.outbox.flush('scope', auto.create_card, self.board.path)
         self.profile = 'brain'
 
     def brain(self, card, refuse=()):
@@ -210,7 +210,8 @@ class CrashCase(WatchCase):
         self.process(self.session)
         self.assertEqual((self.status()['waiting'], self.check()), (0, ''))
         self.assertEqual(self.cards('ready', 'running', 'scheduled', 'todo', 'triage'), [])
-        self.assertEqual(bool(self.cards('blocked')), bool(self.declined()), 'A refusal waits for a person, nothing else does')
+        refused = delivery.ledger()._rows("SELECT 1 FROM outcomes WHERE result='declined' AND reason != 'opted_out'")
+        self.assertEqual(bool(self.cards('blocked')), bool(refused), 'A refusal waits for a person, nothing else does')
         self.assertEqual(sum(len(self.pages(text)) for text in self.texts), len(self.accepted - self.declined()))
 
     def sweep(self, scenario, expected, *, refuse=((),)):
@@ -298,6 +299,15 @@ class CrashPointTest(CrashCase):
             self.doCleanups()
             self.setUp()
             self.sweep(lambda moment=moment: self.stopped_early(moment, self.close_outside), {'Board._send', 'Ledger.release'})
+
+    def test_collection_switched_off_before_there_is_a_card(self):
+        def scenario():
+            self.collect(*self.texts)
+            self.process(delivery.withdraw, self.outbox)
+            if self.accepted and not self.outbox.unsaved():
+                self.assertEqual(self.declined(), self.accepted, 'Its text goes only after the result is stored')
+
+        self.sweep(scenario, {'Outbox.enqueue', 'Ledger.withdraw', 'Outbox.forget'})
 
     def test_card_deleted_during_a_write(self):
         self.sweep(lambda: self.stopped_early('after', self.board.delete), {'Board.create_card', 'Outbox.handed_over', 'Ledger.release'})

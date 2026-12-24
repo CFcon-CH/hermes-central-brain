@@ -42,6 +42,7 @@ def main():
 
         job = cron('create', '0 0,6,12,18 * * *', '--name', 'central-brain', '--no-agent', '--script', SCRIPT,
                    '--deliver', 'telegram:4711')['id']
+        subprocess.run([sys.executable, '-m', 'hermes_cli.main', 'kanban', 'init'], env=env, cwd=directory, capture_output=True, timeout=120, check=True)
         old_list = home / 'profiles' / 'brain' / old_handoffs.NAME
         old_list.parent.mkdir(parents=True)
         old_handoffs.save(old_list, [])

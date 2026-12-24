@@ -19,7 +19,10 @@ import sqlite3
 import sys
 import time
 
-KEYS = 'central-brain:auto-observe:v1:%'
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from central_brain import old_handoffs  # noqa: E402
+
+KEYS = old_handoffs.KEYS
 REASON = 'Held: Central Brain goes back to an older version'
 # A worker can outlive the run it was started for. Older process IDs may belong to something else by now.
 RECENT = 24 * 60 * 60
@@ -30,15 +33,19 @@ class NotSafe(Exception):
 
 
 def boards(home):
-    main = home / 'kanban.db'
-    if not main.is_file():
+    """Those in use. No older version starts anything on an archived one."""
+    used, _ = old_handoffs.boards(home)
+    if not used[0].is_file():
         raise NotSafe(f'no Kanban board in {home}')
-    return [main, *sorted((home / 'kanban' / 'boards').glob('*/kanban.db'))]
+    return used
 
 
 def rows(path, sql, *values):
-    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=10)) as db:
-        return db.execute(sql, values).fetchall()
+    try:
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=10)) as db:
+            return db.execute(sql, values).fetchall()
+    except sqlite3.Error as error:
+        raise NotSafe(f'cannot read {path}: {error}') from None
 
 
 def loose(board):
@@ -49,8 +56,8 @@ def loose(board):
 
 
 def outboxes(home):
-    return [path for path in (home / 'central-brain-outbox.sqlite3', *sorted((home / 'profiles').glob('*/central-brain-outbox.sqlite3')))
-            if path.is_file()]
+    folders = home, *sorted((home / 'profiles').glob('*'))
+    return [path for path in (folder / 'central-brain-outbox.sqlite3' for folder in folders) if old_handoffs.there(path)]
 
 
 def require_stopped(home):
@@ -80,31 +87,33 @@ def findings(text):
 
 def record(home):
     require_stopped(home)
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from central_brain import delivery, old_handoffs
+    from central_brain import delivery
 
     brain = home / 'profiles' / 'brain'
     path = brain / old_handoffs.NAME
     try:
-        listed = old_handoffs.load(path) if path.exists() else []
+        listed = old_handoffs.load(path) if old_handoffs.there(path) else []
     except ValueError:
         raise NotSafe(f'{path} is damaged, put it aside and repeat') from None
     kept, queued, gone = set(), set(), {}
     for outbox in outboxes(home):
-        texts = dict(rows(outbox, 'SELECT key, payload FROM packages WHERE scope IS NOT NULL'))
+        texts = dict(rows(outbox, 'SELECT key, payload FROM packages'))
         gone |= {key: ('', 'Paket ' + key[-8:], key, 'deleted', None) for key in texts if texts[key] is None}
         kept |= texts.keys() - gone.keys()
         noted = rows(outbox, "SELECT 1 FROM sqlite_master WHERE name = 'handed_over'")
         queued |= texts.keys() - gone.keys() - ({key for key, in rows(outbox, 'SELECT key FROM handed_over')} if noted else set())
-    cards = [(str(board), *row) for board in boards(home) for row in rows(
-        board, 'SELECT id, idempotency_key, status, body FROM tasks WHERE idempotency_key LIKE ? ORDER BY created_at, id', KEYS)]
+    used, archived = old_handoffs.boards(home)
+    try:
+        cards = [card[:5] for board in used + archived for card in old_handoffs.cards(board)]
+    except (OSError, sqlite3.Error) as error:
+        raise NotSafe(f'a board cannot be read: {error}') from None
     present = {card[2] for card in cards}
     if queued & present:
         raise NotSafe('a card was created, but its outbox has not noted that yet. Start the installed version once more, stop it and repeat')
-    known = {(card['board'], card['card']) for card in listed}
+    known = {card['key'] for card in listed}  # Not by board: archiving one moves its cards.
     ours = kept | delivery.Ledger(brain).settled()
     for card in cards + [gone[key] for key in sorted(gone.keys() - present)]:
-        if card[:2] not in known and card[2] not in ours:
+        if card[2] not in known | ours:
             listed.append(dict(zip(old_handoffs.RECORDED, card)) | {'results': [None] * (findings(card[4]) or 1)})
     old_handoffs.save(path, listed)
     print(f'Recorded: {len(listed)} hand-off(s) of an older version, {sum(map(old_handoffs.without_result, listed))} finding(s) '
@@ -117,7 +126,7 @@ def check(home):
     # find the card there is, in whichever state, and leave it alone. Only without any card it would create one, and start it.
     cards = {key for board in boards(home) for key in rows(board, 'SELECT idempotency_key FROM tasks WHERE idempotency_key LIKE ?', KEYS)}
     for outbox in outboxes(home):
-        missing = set(rows(outbox, 'SELECT key FROM packages WHERE payload IS NOT NULL AND scope IS NOT NULL')) - cards
+        missing = set(rows(outbox, 'SELECT key FROM packages WHERE payload IS NOT NULL')) - cards
         if missing:
             raise NotSafe(f'{len(missing)} package(s) in {outbox} have no card, an older version would create one')
     left = [f'{card} ({status}{", timed" if until else ""})' for board in boards(home) for card, status, until in loose(board)]

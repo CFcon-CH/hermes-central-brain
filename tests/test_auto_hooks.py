@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from central_brain import auto_observe as auto
+from central_brain import auto_observe as auto, delivery
 from central_brain.contracts import ConfigV2
 from central_brain.onboarding import SetupError
 from test_auto_observe import SUBSTANTIAL, FINDING, candidate
@@ -23,6 +23,10 @@ class CollectionTest(unittest.TestCase):
         self.record, self.create = Mock(), Mock()
         self.board = self.home / 'board.db'
         self.turn = auto.Collection(self.home, 'binding', lambda: self.enabled, self.record, board=lambda: self.board)
+        profiles = module('hermes_cli.profiles', current_profile_name=lambda: 'default',
+                          get_profile_dir=lambda name: self.home if name == 'default' else self.home / 'profiles' / name)
+        self.enterContext(patch.dict(sys.modules, {'hermes_cli': module('hermes_cli'), 'hermes_cli.profiles': profiles,
+                                                   'hermes_constants': module('hermes_constants', get_hermes_home=lambda: self.home)}))
 
     def post(self, ask, reply='Unmarked private codename Velvet Umbrella.'):
         return auto.post_turn(ask, session_id='session', user_message=SUBSTANTIAL,
@@ -44,10 +48,11 @@ class CollectionTest(unittest.TestCase):
         self.assertNotIn(b'Velvet Umbrella', auto.Outbox(self.home).path.read_bytes())
         self.record.assert_called_once_with('auto_observe', 'handed_over', 'kanban_created')
 
-    def test_opt_out_discards_pending_candidate(self):
+    def test_opt_out_discards_pending_candidate_even_without_a_brain_profile(self):
         self.turn.sync('session', SUBSTANTIAL, candidate())
         self.enabled = False
         self.turn.flush(self.create)
+        self.assertEqual(self.turn.outbox.unsaved(), [])
         self.enabled = True
         self.turn.flush(self.create)
         self.create.assert_not_called()
@@ -58,7 +63,7 @@ class CollectionTest(unittest.TestCase):
         self.assertFalse(self.turn.outbox.path.exists())
 
     def test_explicit_opt_out_without_outbox_does_not_create_one(self):
-        auto.Outbox(self.home).discard_pending()
+        delivery.withdraw(auto.Outbox(self.home))
         self.assertFalse(auto.Outbox(self.home).path.exists())
 
     def test_unreadable_state_defers_without_discarding_pending_candidate(self):
@@ -86,33 +91,18 @@ class CollectionTest(unittest.TestCase):
         self.create.assert_called_once()
         self.record.assert_called_once_with('auto_observe', 'handed_over', 'kanban_created')
 
-    def test_pending_expiry_is_reported_without_a_card(self):
-        with patch.object(auto, 'time', SimpleNamespace(time=lambda: 100)):
-            self.turn.sync('crashed-session', SUBSTANTIAL, candidate())
-        with patch.object(auto, 'time', SimpleNamespace(time=lambda: 101 + auto.PENDING_TTL)):
-            self.turn.flush(self.create)
-            self.turn.flush(self.create)
-        self.create.assert_not_called()
-        self.record.assert_called_once_with('auto_observe', 'failed', 'expired')
-
-    def test_expiry_activity_sees_committed_deletion_even_if_recording_fails(self):
+    def test_package_of_a_crashed_session_is_handed_over_however_late(self):
         with patch.object(auto.time, 'time', return_value=100):
-            self.turn.sync('old', SUBSTANTIAL, candidate())
-        counts = []
-
-        def record(*_args):
-            with closing(sqlite3.connect(self.turn.outbox.path)) as db:
-                counts.append(db.execute('SELECT count(*) FROM packages WHERE created=100').fetchone()[0])
-            raise RuntimeError('private activity payload')
-
-        self.record.side_effect = record
-        with patch.object(auto.time, 'time', return_value=101 + auto.PENDING_TTL), self.assertLogs(auto.__name__, 'WARNING'):
-            self.turn.sync('new', SUBSTANTIAL, candidate())
-        self.assertEqual(counts, [0])
-        self.record.side_effect = None
-        with patch.object(auto.time, 'time', return_value=102 + auto.PENDING_TTL):
+            self.turn.sync('crashed-session', SUBSTANTIAL, candidate())
+        with patch.object(auto.time, 'time', return_value=10**9):
+            self.create.side_effect = OSError('no board')
             self.turn.flush(self.create)
-        self.create.assert_called_once()
+            self.create.side_effect = None
+            self.turn.sync('new', SUBSTANTIAL, candidate())
+            self.turn.flush(self.create)
+        self.assertEqual(len({call.args[0] for call in self.create.call_args_list}), 2)
+        self.assertEqual([call.args for call in self.record.call_args_list], [
+            ('auto_observe', 'failed', 'handoff_unavailable'), ('auto_observe', 'handed_over', 'kanban_created')])
 
     def test_admission_holds_config_lock_only_for_enqueue_and_never_for_delivery(self):
         calls = []
@@ -168,7 +158,7 @@ class CollectionTest(unittest.TestCase):
     def test_purged_snapshot_is_not_delivered_after_reenable(self):
         self.turn.sync('first', SUBSTANTIAL, candidate())
         self.turn.sync('second', SUBSTANTIAL, candidate())
-        self.create.side_effect = lambda *_: self.turn.outbox.discard_pending()
+        self.create.side_effect = lambda *_: delivery.withdraw(self.turn.outbox)
         self.turn.flush(self.create)
         self.create.assert_called_once()
 

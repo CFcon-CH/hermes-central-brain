@@ -243,7 +243,7 @@ for (const [state, delivery, connection, color, lines] of [
   ['ok', { state: 'ok', waiting: 0, last_success: saved, last_failure: null, ...nothing,
     declined: [{ card: 't_9', reason: 'declined_not_durable', time: activityTime }], old: '4 ohne Ergebnis' }, 'Connected', 'var(--ui-success)',
     [`Last saved: ${shown}`, 'Last save error: None recorded', 'Waiting to be saved: 0',
-      'Declined by the brain: t_9 (the brain judged it not durable)', 'Altbestand: 4 ohne Ergebnis']],
+      'Declined: t_9 (the brain judged it not durable)', 'Altbestand: 4 ohne Ergebnis']],
   ['waiting', { state: 'waiting', waiting: 2, last_success: saved, last_failure: saveError, ...nothing }, 'Connected', 'var(--ui-success)',
     [`Last saved: ${shown}`, `Last save error: ${shown} · Confluence returned an incomplete page list (incomplete_search)`,
       'Waiting to be saved: 2']],
@@ -255,8 +255,11 @@ for (const [state, delivery, connection, color, lines] of [
     'var(--ui-status-warning, #d97706)', ['Last saved: Nothing recorded yet', 'Last save error: None recorded', 'Waiting to be saved: 0']],
   ['unknown', { state: 'unknown', waiting: null, last_success: null, last_failure: null, ...nothing }, 'Connected, saving status unavailable',
     'var(--ui-status-warning, #d97706)', ['Saving status: Unavailable']],
+  ['unknown', { state: 'unknown', waiting: 1, last_success: saved, last_failure: null, ...nothing, old: 'Board fehlt oder ist nicht lesbar: second' },
+    'Connected, saving status unavailable', 'var(--ui-status-warning, #d97706)',
+    [`Last saved: ${shown}`, 'Last save error: None recorded', 'Waiting to be saved: 1', 'Altbestand: Board fehlt oder ist nicht lesbar: second']],
 ]) {
-  test(`a connection whose saving state is ${state} is shown as such in the chip and on the page`, async () => {
+  test(`a connection whose saving state is ${state} with ${delivery.waiting} waiting is shown as such in the chip and on the page`, async () => {
     const data = { ...activityData, delivery };
     const chip = chipFixture(() => data);
     chip.draw();
@@ -274,7 +277,7 @@ for (const [state, delivery, connection, color, lines] of [
     assert.equal(badge.variant, { ok: 'success', waiting: 'success', failing: 'destructive' }[state] ?? 'muted');
     const notice = (start) => ui.draw().some(({ props }) => typeof props.children === 'string' && props.children.startsWith(start));
     assert.equal(notice('Some observations are not saved yet.'), state === 'failing');
-    if (state !== 'unknown') assert.equal(ui.row('Waiting to be saved'), delivery.waiting);
+    if (delivery.waiting !== null) assert.equal(ui.row('Waiting to be saved'), delivery.waiting);
     ui.unmount();
   });
 }
@@ -305,7 +308,7 @@ test('every reason a turn can end with is shown in words', () => {
   for (const code of ['brief_missing', 'no_finding', 'trivial_turn', 'user_opt_out', 'privacy_skip', 'echo_skip', 'brief_invalid',
     'input_unchecked', 'outbox_unavailable', 'duplicate_or_queue_full', 'expired', 'handoff_deferred', 'handoff_unavailable',
     'kanban_created', 'incomplete_search', 'inventory_limit_reached', 'token_unavailable', 'brain_publication_paused', 'read_unavailable',
-    'timeout', 'not_attempted', 'declined_not_durable', 'declined_out_of_scope', 'agent_message']) {
+    'timeout', 'not_attempted', 'declined_not_durable', 'declined_out_of_scope', 'declined_opted_out', 'board_unread', 'agent_message']) {
     assert.match(reasonText(code), /^[A-Za-z].* .*[a-z]$/, code);
     assert.ok(!reasonText(code).includes('_'), code);
   }

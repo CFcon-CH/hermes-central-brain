@@ -58,18 +58,28 @@ def _digests(key, body):
     return [finding_digest(destination, text) for _, text in findings]
 
 
+def _homes():
+    """Every profile's folder on this machine. Each may have an outbox."""
+    from hermes_cli.profiles import get_profile_dir
+
+    root = get_profile_dir('default')
+    return root, *sorted((root / 'profiles').glob('*'))
+
+
 def packages():
     """Every package an outbox on this machine still has, by key. Nothing else belongs to this module.
 
     The outbox has a package from the first moment until all its findings have an outcome, whatever becomes of its card.
     """
-    from hermes_cli.profiles import get_profile_dir
-
-    root = get_profile_dir('default')
-    rows = [(key, since, body, board, home, _digests(key, body)) for home in (root, *sorted((root / 'profiles').glob('*')))
+    rows = [(key, since, body, board, home, _digests(key, body)) for home in _homes()
             for key, since, body, board, _ in auto_observe.Outbox(home).unsaved()]
     waiting = ledger().waiting({key: digests for key, *_, digests in rows})
     return {row[0]: Package(*row, waiting[row[0]]) for row in rows}
+
+
+def forgotten():
+    """The keys of which an outbox has no text any more: settled ones, and whatever an older version has handed over."""
+    return {key for home in _homes() for key in auto_observe.Outbox(home).forgotten()}
 
 
 def accepted(task):
@@ -110,7 +120,7 @@ class Ledger(Journal):
 
     def _rows(self, sql, *params):
         """Without a write lock, so a ledger that takes no more notes still shows what waits."""
-        if not self.path.exists():
+        if not old_handoffs.there(self.path):
             return []
         with self.transaction() as db:
             db.row_factory = sqlite3.Row
@@ -176,6 +186,15 @@ class Ledger(Journal):
                        'AND NOT EXISTS (SELECT 1 FROM choices WHERE digest=?)', (key, digest, size, reason, time.time(), key, digest, digest))
         return (self.outcome(key, digest) or {}).get('result') == 'declined'
 
+    def withdraw(self, key, digests):
+        """The owner does not want this package any more. False if a finding still waits, because this package may have sent it."""
+        with self._open() as db:
+            for digest in digests:
+                db.execute("INSERT INTO outcomes SELECT ?, ?, ?, 'declined', NULL, 'opted_out', ? WHERE NOT EXISTS "
+                           '(SELECT 1 FROM attempts WHERE key=? AND digest=? AND sent) ON CONFLICT DO NOTHING',
+                           (key, digest, len(digests), time.time(), key, digest))
+        return not self.waiting({key: digests})[key]
+
     def release(self, key):
         """A person sends the package again: all its attempts are free once more, the first one now."""
         with self._open() as db:
@@ -223,8 +242,17 @@ def old_list():
 def forget_saved():
     """The outboxes let go of the text of every package that is completely settled."""
     for package in packages().values():
-        if package.board and not package.waiting:
+        if not package.waiting:
             auto_observe.Outbox(package.home).forget(package.key)
+
+
+def withdraw(outbox, before=float('inf')):
+    """Auto-Observe was switched off. That is the result of every package without a card, and its text goes at once."""
+    book = ledger()
+    for key, since, body, board, _ in outbox.unsaved():
+        # Without a brain profile there is no place for a result. Nothing can be saved on such a machine either.
+        if board is None and since < before and (not old_handoffs.there(book.path.parent) or book.withdraw(key, set(_digests(key, body)))):
+            outbox.forget(key)
 
 
 def is_handoff(task):

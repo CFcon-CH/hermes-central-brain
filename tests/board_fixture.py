@@ -167,7 +167,8 @@ class BrainCase(unittest.TestCase):
         self.enterContext(patch.object(time, 'time', side_effect=lambda: self.now))
         self.enterContext(patch.object(delivery, '_asked', set()))  # A real run has a process of its own.
         kanban = module('hermes_cli.kanban_db', **{name: getattr(self.board, name) for name in (
-            'write_txn', 'get_task', 'create_task', 'schedule_task', 'unblock_task')}, kanban_db_path=lambda: self.board.path)
+            'write_txn', 'get_task', 'create_task', 'schedule_task', 'unblock_task')},
+                        kanban_db_path=lambda: self.board.path, kanban_home=lambda: self.root)
         self.enterContext(patch.dict(sys.modules, {
             'hermes_constants': module('hermes_constants', get_hermes_home=lambda: self.home if self.profile == 'brain' else self.root),
             'hermes_cli': module('hermes_cli', kanban_db=kanban), 'hermes_cli.kanban_db': kanban,
@@ -187,7 +188,7 @@ class BrainCase(unittest.TestCase):
 
     def record_old(self):
         """The step of the installation that lists what an older version left. hermes_rollback_probe.py runs it with a real Hermes."""
-        with patch.object(handoffs, 'require_stopped'), patch.object(sys, 'path', [*sys.path]), redirect_stdout(io.StringIO()) as shown:
+        with patch.object(handoffs, 'require_stopped'), redirect_stdout(io.StringIO()) as shown:
             handoffs.record(self.root)
         return shown.getvalue()
 
@@ -195,6 +196,34 @@ class BrainCase(unittest.TestCase):
     def outbox(self):
         """The default profile's."""
         return auto.Outbox(self.root)
+
+    def on(self, path, step, *args, **kwargs):
+        """The same step on another board."""
+        before, self.board.path = self.board.path, path
+        try:
+            return step(*args, **kwargs)
+        finally:
+            self.board.path = before
+
+    def side_board(self, name='second'):
+        path = self.root / 'kanban' / 'boards' / name / 'kanban.db'
+        self.note(path, archived=False)
+        self.on(path, self.board.create)
+        return path
+
+    @staticmethod
+    def note(path, *, archived):
+        """What Hermes writes beside the file of a board."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        (path.parent / 'board.json').write_text(json.dumps({'slug': path.parent.name, 'archived': archived}), encoding='utf-8')
+
+    def archive(self, path):
+        """As Hermes does it: the folder moves, and a note stays behind."""
+        target = path.parent.parent / '_archived' / (path.parent.name + '-1')
+        target.parent.mkdir(exist_ok=True)
+        path.parent.rename(target)
+        self.note(path, archived=True)
+        return target / path.name
 
     def queue(self, *texts, session='a'):
         """A finished turn of the default profile."""

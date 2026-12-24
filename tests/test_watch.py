@@ -18,6 +18,7 @@ from test_host_integration import module
 
 FAILED_READ = ('search', 'before', WireError(500))
 UNAVAILABLE = ObservationError('publication_journal_unavailable')
+STAT = Path.stat
 NOTHING = {'state': 'unproven', 'waiting': 0, 'last_success': None, 'last_failure': None, 'overdue': [], 'declined': [], 'old': None}
 CARD_STATES = ('todo', 'ready', 'running', 'scheduled', 'blocked', 'triage', 'done', 'archived')
 
@@ -221,28 +222,106 @@ class WaitingTest(WatchCase):
         self.assertEqual(self.status()['waiting'], 2)
 
     def test_card_on_another_board_is_asked_as_well_and_a_board_that_is_gone_stays_gone(self):
-        main, second = self.board.path, self.root / 'second.db'
+        for name, leave in (('deleted', lambda path: path.unlink()), ('archived', self.archive)):
+            with self.subTest(board=name):
+                self.setUp()
+                second = self.side_board() if name == 'archived' else self.root / 'second.db'
+                if name == 'deleted':
+                    self.on(second, self.board.create)
+                there = self.on(second, self.card)
+                self.assertEqual((self.status()['waiting'], self.overdue()), (1, []))
+                self.on(second, self.close_outside, there)
+                self.assertEqual(self.overdue(), [(there, 'card_closed')])
+                self.assertEqual(watch.resend(), ([there], []))
+                self.assertEqual(self.on(second, self.board.task, there).status, 'ready')
+                leave(second)
+                self.assertEqual([reason for _, reason in self.overdue()], ['board_unread'])
+                (moved,), left = watch.resend()
+                self.assertEqual((second.exists(), left, self.board.task(moved).status), (False, [], 'ready'))
+                self.succeed(moved)
+                self.assertEqual((self.status()['waiting'], self.status()['state'], self.check()), (0, 'ok', ''))
 
-        def on(path, step, *args):
-            self.board.path = path
-            try:
-                return step(*args)
-            finally:
-                self.board.path = main
+    def test_board_that_cannot_be_read_hides_nothing_and_gets_no_second_card(self):
+        second = self.side_board()
+        there, here = self.on(second, self.card), self.card(FINDINGS[1], key='b')
+        self.close_outside(here)
+        whole = second.read_bytes()
+        for damaged in (b'This is no database. ' * 100, b''):
+            with self.subTest(damaged=damaged[:10]):
+                second.write_bytes(damaged)
+                (missing, reason), (closed, _) = self.overdue()
+                self.assertEqual((missing[:6], reason, closed, self.status()['waiting']), ('Paket ', 'board_unread', here, 2))
+                self.assertIn(watch.EXPLAIN['board_unread'], self.check())
+                self.assertEqual(watch.resend(), ([here], [missing]))
+                self.close_outside(here)
+        self.assertEqual(len(self.hand_off_cards()), 1, 'Its card may still be there, so it gets no other one')
+        second.write_bytes(whole)
+        self.assertEqual(set(watch.resend()[0]), {there, here})
 
-        on(second, self.board.create)
-        there = on(second, self.card)
-        self.assertEqual((self.status()['waiting'], self.overdue()), (1, []))
-        on(second, self.close_outside, there)
-        self.assertEqual(self.overdue(), [(there, 'card_closed')])
-        self.assertEqual(watch.resend(), ([there], []))
-        self.assertEqual(on(second, self.board.task, there).status, 'ready')
-        second.unlink()
-        self.assertEqual([reason for _, reason in self.overdue()], ['card_gone'])
-        (moved,), _ = watch.resend()
-        self.assertFalse(second.exists())
-        self.succeed(moved)
-        self.assertEqual(self.status()['waiting'], 0)
+    def test_package_without_a_card_waits_however_long_and_every_flush_keeps_it(self):
+        """From the review: an ordinary flush after 30 days dropped a package that never got a card."""
+        self.queue()
+        for days in (8, 31, 400):
+            with self.subTest(days=days):
+                self.now += days * 24 * 3600
+                self.assertEqual(self.outbox.flush('another scope', auto.create_card, self.board.path), 0)
+                with self.assertRaises(OSError):
+                    self.outbox.flush('scope', lambda *_: (_ for _ in ()).throw(OSError('no board')), self.board.path)
+                delivery.forget_saved()
+                self.assertEqual((self.status()['waiting'], [reason for _, reason in self.overdue()]), (1, ['no_card']))
+                self.assertIn('1 Beobachtung ist', self.check())
+        with patch.object(self, 'profile', 'default'):
+            (card,), left = watch.resend()
+        self.succeed(card)
+        self.assertEqual((left, self.status()['waiting'], self.check()), ([], 0, ''))
+
+    def test_package_of_a_preview_version_waits_until_a_person_sends_it(self):
+        self.queue()
+        with self.outbox.transaction() as db:
+            db.execute('UPDATE packages SET scope=NULL')
+        self.record_old()
+        self.now += 31 * 24 * 3600
+        self.assertEqual((self.hand_over(), self.status()['waiting'], [reason for _, reason in self.overdue()]), ([], 1, ['no_card']))
+        with patch.object(self, 'profile', 'default'):
+            (card,), _ = watch.resend()
+        self.succeed(card)
+        self.assertEqual((self.status()['waiting'], self.check()), (0, ''))
+
+    def test_profile_that_cannot_be_looked_at_is_an_error_and_not_an_empty_one(self):
+        other = self.root / 'profiles' / 'other'
+        other.mkdir()
+        (self.root / 'profiles' / 'a file.txt').write_text('no profile', encoding='utf-8')
+        self.assertEqual(self.check(), '')
+        with patch.object(Path, 'stat', autospec=True, side_effect=lambda path, **kwargs: (_ for _ in ()).throw(PermissionError(path))
+                          if other in path.parents else STAT(path, **kwargs)):
+            with self.assertRaises(PermissionError):
+                self.check()
+            self.assertEqual(self.status()['state'], 'unknown')
+
+    def test_collection_switched_off_is_the_result_of_what_has_no_card(self):
+        sent = self.card(FINDINGS[2], key='b')
+        self.queue(*FINDINGS[:2])
+        with patch.object(delivery.Ledger, '_open', side_effect=UNAVAILABLE), self.assertRaises(ObservationError):
+            delivery.withdraw(self.outbox)
+        self.assertEqual((self.status()['waiting'], len(self.outbox.unsaved())), (3, 2), 'Without a stored result the text stays')
+        delivery.withdraw(self.outbox, before=self.now)
+        self.assertEqual(self.status()['waiting'], 3, 'Not what was accepted afterwards')
+        delivery.withdraw(self.outbox)
+        status = self.status()
+        self.assertEqual((status['waiting'], [row['reason'] for row in status['declined']], status['old']), (1, ['declined_opted_out'] * 2, None))
+        self.assertEqual((len(self.outbox.unsaved()), self.hand_over()), (1, []))
+        self.succeed(sent)
+
+    def test_collection_switched_off_changes_nothing_about_a_write_that_has_begun(self):
+        card = self.card()
+        with self.outbox.transaction() as db:
+            db.execute('DELETE FROM handed_over')  # The session died between the card and its note.
+        self.kill(card, self.publish, 'create', 'after')
+        delivery.withdraw(self.outbox)
+        self.assertEqual((self.status()['waiting'], self.status()['declined'], len(self.outbox.unsaved())), (1, [], 1))
+        self.reclaim(card)
+        self.succeed(card)
+        self.assertEqual((len(self.cloud.created()), self.check()), (1, ''))
 
     def test_changed_card_waits_and_is_sent_with_the_original_text(self):
         card = self.card()
@@ -424,7 +503,7 @@ class ResendTest(WatchCase):
             self.assertIn('Prüfung gescheitert (OSError)', failed.exception.code)
             self.assertNotIn('private', failed.exception.code)
             with patch.object(loaded, 'resend', return_value=([], ['Paket 1'])):
-                self.assertIn('Left alone, because Auto-Observe is off or they belong to another profile: Paket 1', run('resend'))
+                self.assertIn('Left alone, because Auto-Observe is off, they belong to another profile or their board cannot be read: Paket 1', run('resend'))
             with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
                 parser.parse_args([])
 
@@ -563,12 +642,82 @@ class OldHandoffTest(WatchCase):
         self.record_old()
         self.assertEqual((self.old(), self.status()['waiting']), ('2 ohne Ergebnis', 0))
 
-    def test_deleted_card_of_an_older_version_is_listed_as_long_as_its_outbox_knows_it(self):
+    def test_deleted_card_of_an_older_version_is_listed_because_its_outbox_knows_it(self):
         self.board.delete(self.old_card())
+        self.now += 400 * 24 * 3600
+        delivery.forget_saved()
+        self.card(FINDINGS[1], key='b')
+        self.assertEqual(self.old(), '1 Karte(n) fehlen in der Liste')
         self.assertIn('1 card(s) unreadable', self.record_old())
         self.assertEqual(self.old(), '1 ohne Ergebnis')
         self.record_old()
         self.assertEqual(self.old(), '1 ohne Ergebnis', 'Not listed twice')
+
+    def test_late_hand_off_is_noticed_on_every_board_and_stays_so_when_its_board_is_archived(self):
+        """From the review: one on another board, unreadable and closed, was in nobody's sight."""
+        for name in ('main', 'second', 'without a note', 'archived'):
+            with self.subTest(board=name):
+                self.setUp()
+                board = self.board.path if name == 'main' else self.side_board()
+                if name == 'without a note':
+                    (board.parent / 'board.json').unlink()
+                listed = self.on(board, self.old_card, key='listed')
+                self.record_old()
+                self.enter({'result': 'written', 'page_id': '12'})
+                self.assertEqual((self.old(), self.check()), (None, ''))
+                late = auto.create_card(auto.KEY_PREFIX + '7' * 64, 'unreadable', board=board)
+                self.on(board, self.close_outside, late)
+                if name == 'archived':
+                    self.archive(board)
+                for _ in range(2):
+                    self.assertEqual((self.old(), watch.resend()), ('1 Karte(n) fehlen in der Liste', ([], [])))
+                    self.now += 400 * 24 * 3600
+                self.record_old()
+                self.assertEqual(self.old(), '1 ohne Ergebnis')
+                self.assertEqual([card['card'] for card in old_handoffs.load(self.path)], [listed, late], 'Not listed again under its new place')
+
+    def test_board_that_is_gone_or_cannot_be_read_is_named_and_stops_the_recording(self):
+        gone = 'Board fehlt oder ist nicht lesbar: {}'
+        for name, spoil in (('gone', lambda path: path.unlink()), ('no database', lambda path: path.write_bytes(b'no database ' * 100)),
+                            ('empty', lambda path: path.write_bytes(b''))):
+            for place in ('default', 'second', 'second-1'):
+                with self.subTest(name=name, place=place):
+                    self.setUp()
+                    main, board = self.board.path, self.side_board()
+                    if place == 'second-1':
+                        board = self.archive(board)
+                    spoil(main if place == 'default' else board)
+                    if (name, place) == ('gone', 'second-1'):
+                        self.assertEqual(self.old(), None, 'An archived board without its file is none')
+                        continue
+                    self.assertEqual((self.old(), self.status()['state']), (gone.format(place), 'unknown'))
+                    with self.assertRaises(handoffs.NotSafe):
+                        self.record_old()
+        self.setUp()
+        board = self.side_board()
+        self.old_card()
+        self.record_old()
+        board.unlink()
+        self.assertEqual(self.old(), '1 ohne Ergebnis; ' + gone.format('second'))
+        self.path.unlink()
+        self.assertEqual(self.old(), 'Liste fehlt; ' + gone.format('second'))
+
+    def test_what_hermes_leaves_beside_the_boards_is_no_missing_board(self):
+        self.archive(self.side_board())
+        self.note(self.root / 'kanban' / 'boards' / 'default' / 'kanban.db', archived=False)
+        (self.root / 'kanban' / 'boards' / 'a file.txt').write_text('no board', encoding='utf-8')
+        (self.root / 'kanban' / 'boards' / 'empty').mkdir()
+        self.assertEqual((self.old(), self.check()), (None, ''))
+        (self.root / 'kanban' / 'boards' / 'empty' / 'board.json').write_text('damaged', encoding='utf-8')
+        self.assertEqual(self.old(), 'Board fehlt oder ist nicht lesbar: empty', 'In doubt it is named')
+
+    def test_card_with_a_text_that_is_no_text_is_listed_like_any_other(self):
+        card = self.old_card()
+        with closing(self.board.connect()) as db, db:
+            db.execute("UPDATE tasks SET body=CAST(x'ff00fe' AS TEXT) WHERE id=?", (card,))
+        self.assertEqual(self.old(), '1 Karte(n) fehlen in der Liste')
+        self.assertIn('1 card(s) unreadable', self.record_old())
+        self.assertEqual(self.old(), '1 ohne Ergebnis')
 
     def test_card_whose_hand_over_was_not_noted_belongs_to_nobody_yet(self):
         card = self.card()
@@ -586,7 +735,7 @@ class OldHandoffTest(WatchCase):
         def overtaken():
             found = look()
             self.card()
-            return found[0], look()[1]
+            return look()._replace(packages=found.packages)
 
         with patch.object(watch, '_look', overtaken):
             self.assertIsNone(self.status()['old'])

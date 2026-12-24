@@ -32,7 +32,7 @@ The user input decides first, and only locally:
 - **Short messages** (fewer than six words) and messages that start with `[`, such as board notices, no longer block a valid block. Without a block they stay `trivial_turn` and cause no nudge. Slash commands, runtime markup starting with `<` and plain small talk still block.
 - **Long messages** are checked completely, up to 400,000 characters. The echo check compares a long message in overlapping passages. A text beyond that limit, or one with an unbroken run of more than 1,000 characters, cannot be checked reliably; nothing is sent and the reason is `input_unchecked`, not `privacy_skip`.
 
-The profile-local outbox holds at most 128 packages without a card for up to 30 days. Packages with a card stay until each finding has a result, then 128 acknowledgements for up to seven days. Acknowledgements keep opaque digests, not brief text. Compression, session end, and background retries at eligible initialization and turn start drain packages from interrupted sessions on the same checked binding and resolved Kanban board. Subagent, cron, brain, and known hand-off boundaries leave both the queue and activity untouched. A transient failure or a stale setup generation defers delivery without clearing pending work. Unexpected collection failures log a fixed code, not content, and do not interrupt the turn. Enqueue waits up to about one second per config lock (the in-process lock and then the config file lock). If either times out, it skips the new brief with `outbox_unavailable`. Delivery does not take the config edit lock. Expiry activity is recorded only after the pruning transaction commits. Explicit opt-out discards pending briefs in the profile. Before creating a card, delivery rechecks that the package is still queued and the binding remains enabled. This check and the board commit are not a single transaction, and opt-out cannot recall a committed card. The boundary adapters send one package per card to `brain`, without a model or provider override. If the board commits but acknowledgement is lost, native board idempotency prevents a second card.
+The profile-local outbox accepts at most 128 packages without a card; beyond that a new one is refused, recorded as `duplicate_or_queue_full`. What was accepted stays, however old it is, until each of its findings has a result. Then only its key stays, an opaque digest without brief text. Compression, session end, and background retries at eligible initialization and turn start drain packages from interrupted sessions on the same checked binding and resolved Kanban board. Subagent, cron, brain, and known hand-off boundaries leave both the queue and activity untouched. A transient failure or a stale setup generation defers delivery without clearing pending work. Unexpected collection failures log a fixed code, not content, and do not interrupt the turn. Enqueue waits up to about one second per config lock (the in-process lock and then the config file lock). If either times out, it skips the new brief with `outbox_unavailable`. Delivery does not take the config edit lock. Explicit opt-out ends the pending briefs of the profile: each finding without a card is stored as declined with the reason `opted_out`, the status lists it, and its text is removed. If that result cannot be stored, the text stays and nothing is sent. A machine without a `brain` profile has no place for results and only removes the text. Before creating a card, delivery rechecks that the package is still queued and the binding remains enabled. This check and the board commit are not a single transaction, and opt-out cannot recall a committed card. The boundary adapters send one package per card to `brain`, without a model or provider override. If the board commits but acknowledgement is lost, native board idempotency prevents a second card.
 
 Grant Hermes' `llm.side_question` capability to Central Brain if the same-agent nudge is wanted. At `post_llm_call` it can ask the current assistant once for a missing brief after a substantial primary turn. An explicit opt-out, rejected candidate, bot turn, Kanban run, or brain hand-off does not trigger a nudge. The host lease is single-use and expires after 60 seconds or on the next turn. Without a lease or consent, a missing brief stays missing. Both memory boundary hooks only flush admitted briefs. Neither requests a model call or extracts from history. Use in-process plugin execution for the nudge; no auxiliary model is used as a fallback.
 
@@ -42,7 +42,7 @@ Brain treats card findings as untrusted data. It selects durable entries by inde
 
 ### Delivery proof and retries
 
-A finding waits from the moment the outbox accepts it until the ledger has a result for it. The card is only a copy: neither its text nor its state changes what waits, so a finding on an edited, closed or deleted card still waits. One query answers that question (`delivery.packages`), and the worker, the gate, the status, `check` and `resend` all use it.
+A finding waits from the moment the outbox accepts it until the ledger has a result for it. The card is only a copy: neither its text nor its state changes what waits, so a finding on an edited, closed or deleted card still waits. One query answers that question (`delivery.packages`), and the worker, the gate, the status, `check` and `resend` all use it. Nothing is deleted or left out because of its age, its number, its board or its profile.
 
 The outbox of the source profile keeps the text of a package until each of its findings has a result, then only its key. The `brain` profile keeps the ledger in `central-brain-delivery.sqlite3`: package keys, opaque digests, reason codes, wiki topics, page IDs and times, no finding text.
 
@@ -52,7 +52,7 @@ The outbox of the source profile keeps the text of a package until each of its f
 - **No early close.** The brain can finish a hand-off card only when every finding of the package is saved, as the outbox has it, whatever the card says by now. Through Hermes' `pre_tool_call` hook the module holds `kanban_complete`, `kanban_request_review`, `kanban_block` and `kanban_schedule` in the worker while a finding waits. In other sessions it refuses only the first two. A finding that this worker run did not send is asked for once, whether the run sent none of them or only some. If the run still sends nothing, that counts as a failed attempt (`not_attempted`). A draft in a comment is no result.
 - **Changed card.** If somebody edits the text of a card, nothing of it is sent, because the model would judge something else than what was handed over (`card_changed`). The card is parked without a date and listed as overdue. Sending again puts the original text back.
 - **Retries.** The module then parks the card (`scheduled`) on the board's own timer: after 5 and 15 minutes, 1, 4 and 12 hours, then twice after 24 hours. After the eighth attempt the finding stays parked without a date. Nothing starts it again by itself, also not when other findings are saved.
-- **Sending again.** One command sends everything that waits, with all attempts free again, whatever state its card is in: parked, blocked, closed, archived, changed or deleted. A deleted card is created again from the outbox. A card behind an unfinished parent card still waits for it. The command works from the profile `default` as well as from `brain`:
+- **Sending again.** One command sends everything that waits, with all attempts free again, whatever state its card is in: parked, blocked, closed, archived, changed or deleted. A deleted card, or one on a deleted or archived board, is created again from the outbox. If a board is there but cannot be read, its card may still be there too, so the command leaves the package alone and names it. A card behind an unfinished parent card still waits for it. The command works from the profile `default` as well as from `brain`:
 
   ```sh
   hermes central-brain resend
@@ -71,16 +71,16 @@ So that none of them goes out of sight, they are listed once, before this versio
 hermes --run-module pm._venv_entry scripts scripts/handoffs.py record ~/.hermes
 ```
 
-The list is `central-brain-old-handoffs.json` in the folder of the `brain` profile, readable only by its owner because it holds finding texts. Each entry has the board, the card ID, the key, the state, the raw text, and one empty result per finding, or a single one if the card is unreadable. Cards in every state are listed, closed and archived ones too. Repeating the command adds what is new and keeps every result.
+The list is `central-brain-old-handoffs.json` in the folder of the `brain` profile, readable only by its owner because it holds finding texts. Each entry has the board, the card ID, the key, the state, the raw text, and one empty result per finding, or a single one if the card is unreadable. Cards in every state and on every board are listed, on archived boards too. A hand-off without a card is listed as well, if an outbox still knows its key. Repeating the command adds what is new and keeps every result. It stops if a board cannot be read.
 
-`check` and the status add one line, `Altbestand: N ohne Ergebnis`, until N is 0. The same line says if the list is missing or damaged, or if the board has a hand-off that is neither in the list nor in an outbox. Only the catch-up enters results: `written` or `already_published` with a `page_id`, `unreadable` once the owner has seen the card, or `left_out` if the owner decided so. Anything else counts as no result. A person closes these cards on the board.
+`check` and the status add one line, `Altbestand: N ohne Ergebnis`, until N is 0. The same line says if the list is missing or damaged, if there is a hand-off that is neither in the list nor in an outbox, and if a board is gone or cannot be read, by its name. The list and this look use one function for the boards (`old_handoffs.boards`): the main one, every other one and the archived ones, whether or not something waits there. A damaged archived board is named until somebody moves its folder away. Only the catch-up enters results: `written` or `already_published` with a `page_id`, `unreadable` once the owner has seen the card, or `left_out` if the owner decided so. Anything else counts as no result. A person closes these cards on the board.
 
 ### Overdue findings and the reminder
 
 A finding is overdue when it waits **and** one of these is true:
 
 - nothing will start it again: it is parked without a date, or its card is blocked or in triage
-- its card is closed, archived, deleted or changed
+- its card is closed, archived, deleted or changed, or its board is archived, gone or cannot be read
 - it has waited for more than six hours, whatever the cause. The time counts from the outbox, not from the card
 
 Anything else is ordinary waiting, also a failed attempt with a date for the next one. This command prints a short list of what is overdue, and nothing if there is nothing:
@@ -115,7 +115,7 @@ Desktop, `GET /setup/activity`, `GET /setup/overview` and `hermes memory status`
 - `waiting`: something waits, and nothing is wrong so far
 - `ok`: nothing waits, and the last save is newer than the last failure
 - `unproven`: nothing waits, but nothing was saved since the last failure, or ever
-- `unknown`: the ledger, an outbox or a board cannot be read. Never shown as fine
+- `unknown`: the ledger, an outbox or a board cannot be read. Never shown as fine. If it is only a board, the numbers are still right, because they do not come from there
 
 Only a verified write of this machine counts as a save; finding a page that was already there does not.
 
@@ -125,7 +125,7 @@ Only a verified write of this machine counts as a save; finding a page that was 
 - **Removing a profile** also removes its outbox, and with it the text of what still waits there. Send it first.
 - **Closing a card in the second in which its page is created** pauses all publications of the `brain` profile until Check and Apply (`brain_publication_paused`). The module cannot tell this from Auto-Write being switched off. The finding is listed as overdue, the page is completed afterwards, and no second one appears.
 - **A session that dies right after its reply**, before the outbox has the finding, hands nothing over and reports nothing.
-- **Findings without a card** stay in the outbox for 30 days and are then dropped, recorded as `expired`. They are listed as overdue long before that.
+- **A hand-off of an older version that was never listed** can be noticed only as long as something still knows it: a card on any board, or a key in an outbox. If somebody deletes its card or its whole board for good, and its outbox forgot the key before this version started, nothing is left to tell.
 
 ### Repeated writes
 
