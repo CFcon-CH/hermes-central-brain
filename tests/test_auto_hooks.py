@@ -57,6 +57,16 @@ class CollectionTest(unittest.TestCase):
         self.turn.flush(self.create)
         self.create.assert_not_called()
 
+    def test_package_withdrawn_right_before_a_crash_gets_no_card_after_opting_in_again(self):
+        (self.home / 'profiles' / 'brain').mkdir(parents=True)
+        self.turn.sync('opted-out', SUBSTANTIAL, candidate())
+        with patch.object(auto.Outbox, 'forget', side_effect=OSError('crash')), self.assertRaises(OSError):
+            delivery.withdraw(self.turn.outbox)
+        self.assertEqual(len(self.turn.outbox.unsaved()), 1, 'The result is stored, the text is still there')
+        self.turn.flush(self.create)
+        self.create.assert_not_called()
+        self.assertEqual(self.turn.outbox.unsaved(), [])
+
     def test_opt_out_with_no_queue_does_not_create_a_file(self):
         self.enabled = False
         self.turn.flush(self.create)
