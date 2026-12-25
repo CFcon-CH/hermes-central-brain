@@ -21,7 +21,7 @@ def _resend(_args):
     sent, left = watch.resend()
     print(f'Sending again: {", ".join(sent) or "nothing waits"}')
     if left:
-        print('Left alone, because Auto-Observe is off in their profile, their board cannot be read '
+        print('Left alone, because Auto-Observe is off in their profile or just being switched, their board cannot be read '
               f'or the brain profile is missing: {", ".join(left)}')
 
 

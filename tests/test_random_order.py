@@ -11,6 +11,7 @@ from functools import partial
 import json
 import os
 import random
+import sys
 import threading
 import unittest
 from unittest.mock import patch
@@ -20,6 +21,7 @@ from central_brain import auto_observe as auto, brain_publication as brain, deli
 from central_brain.observation_runtime import Journal
 from central_brain.service_account import WireError
 from cloud_fixture import Cloud, NODE, body_of
+from test_host_integration import module
 
 RUNS, STEPS = int(os.environ.get('CB_RANDOM_RUNS', 40)), 150
 FIRST_SEED = 20261224
@@ -28,12 +30,13 @@ TEXTS = {'Repeated verification gave the same result.': ('verification', 'result
          'The nightly export finishes within two minutes.': ('export',),
          'The export repeats every verification step.': ('export', 'verification')}
 OLD_TEXT = 'An older version has handed over this finding.'
+ASK, CALM, OPT_OUT = 'Please look after both machines tonight, then report.', 'Please be brief.', 'Bitte nichts davon speichern.'
 FAULTS = [('search', 'before', 500), ('title', 'before', 500), ('create', 'before', 0), ('create', 'after', 0), ('label', 'before', 0),
           ('label', 'after', 0), ('update', 'before', 0), ('update', 'after', 0)]
-USUAL = {'collect': 3, 'session': 4, 'look': 5, 'work': 9, 'clock': 6}
+USUAL = {'chat': 3, 'session': 4, 'look': 5, 'work': 9, 'clock': 6}
 # Each order has only some of these. With all of them at once, one trouble would hide the other.
-TROUBLES = {'person': 3, 'resend': 1, 'fault': 3, 'index': 1, 'other': 2, 'caught up': 0.2, 'late': 0.5, 'board': 3, 'brain': 1.5,
-            'recorded': 0.5, 'switched': 2}
+TROUBLES = {'person': 3, 'resend': 2, 'fault': 3, 'index': 1, 'other': 2, 'caught up': 0.2, 'late': 0.5, 'board': 3, 'brain': 1.5,
+            'recorded': 0.5, 'switched': 3, 'back': 0.7}
 WAITS = (1, 60, 301, 1000, 3700, 6 * 3600 + 1, 25 * 3600, 40 * 24 * 3600)  # The last one is longer than anything was ever kept.
 KANBAN = ('HERMES_KANBAN_TASK', 'HERMES_KANBAN_RUN_ID', 'HERMES_KANBAN_CLAIM_LOCK')
 CARD_STATES = ('todo', 'ready', 'scheduled', 'blocked', 'triage', 'done', 'archived')
@@ -60,7 +63,6 @@ class Participant(threading.Thread):
         self.mine, self.back = threading.Semaphore(0), threading.Semaphore(0)
         self.depth, self.asleep, self.dying, self.over, self.error = 0, 0, False, False, None
         self.wrote = False  # A page of which this process has not noted anything yet.
-        self.switches = 0  # How often Auto-Observe had been switched when it started.
 
     def run(self):
         self.mine.acquire()
@@ -116,9 +118,8 @@ class RandomOrderCase(BrainCase):
             return opened if db.in_transaction else step(opened)
 
         def create_task(board, db, **kwargs):
-            who = threading.current_thread()
-            if isinstance(who, Participant):  # A command may have been started before somebody switched it off.
-                case.assertFalse(case.off and (who.name != 'resend' or who.switches == case.switches), 'A new card although it is off')
+            if isinstance(threading.current_thread(), Participant):
+                case.assertFalse(case.off, 'A new card although it is off')
             return CREATE(board, db, **kwargs)
 
         def request(cloud, method, url, **kwargs):
@@ -136,8 +137,11 @@ class RandomOrderCase(BrainCase):
 
         self.participants, self.hasty, self.lagging = [], [], False
         self.expected, self.declined, self.attempts, self.sessions = {}, set(), {}, 0
-        self.old, self.old_pages, self.late, self.listed, self.switches = None, 0, [], 0, 0
+        self.old, self.old_pages, self.late, self.listed = None, 0, [], 0
+        self.taken = {}  # The findings of the packages an older version took over, by key. They belong to the list.
+        self.transcript, self.told, self.hermes = [], [], '1.1'
         self.away, self.archived = None, None  # What is gone of the second board: ``(where it is, where it belongs, its name)``.
+        self.note_away = None  # The note at the old place of the archived one.
         self.brain_away, self.brain_moves, self.refusals = None, 0, set()
         for owner, name, wrapper in ((Board, 'write_txn', write_txn), (Cloud, 'request', request), (Board, 'create_task', create_task),
                                      (Board, 'connect', lambda board, *args, **kwargs: fast(CONNECT(board, *args, **kwargs))),
@@ -145,6 +149,9 @@ class RandomOrderCase(BrainCase):
             self.enterContext(patch.object(owner, name, wrapper))
         super().setUp()
         self.main, self.side = self.board.path, self.side_board()
+        self.chat = auto.Collection(self.root, 'fixture', lambda: not self.off, lambda *entry: self.told.append(entry[2]),
+                                    destination=auto.destination_key(self.cloud.target), board=lambda: self.main)
+        self.chat._scope = lambda board: 'scope'
         for path in (self.main, self.side):
             with closing(self.board.connect(path)) as db:
                 db.execute('PRAGMA journal_mode=WAL')  # As on the native board: a reader blocks nobody.
@@ -190,7 +197,6 @@ class RandomOrderCase(BrainCase):
 
     def start(self, name, body, **kwargs):
         who = Participant(name, body, **kwargs)
-        who.switches = self.switches
         self.participants.append(who)
         who.start()
         return who
@@ -224,9 +230,6 @@ class RandomOrderCase(BrainCase):
         except auto.ObservationError:
             if moves == self.brain_moves:
                 raise
-
-    def queued(self):
-        return self.outbox
 
     def waiting(self):
         """The number the user is shown."""
@@ -345,16 +348,53 @@ class RandomOrderCase(BrainCase):
             if row['id'] not in alive:
                 self.put(row['id'], status='ready', current_run_id=None, claim_lock=None)
 
-    def collect(self, texts):
+    def talk(self, rng, texts):
+        """One reply in the only chat there is, with what the user writes meanwhile, a compression, and an end or none."""
+        self.now += 5
         self.sessions += 1
+        session, rows, meanwhile, said = f'session {self.sessions}', self.transcript, [], []
+        for row in rows if rng.random() < 0.3 else ():
+            row.pop('_turn_token', None)  # The chat is loaded from the store again.
+
+        def add(role, content, **more):
+            rows.append({'role': role, 'content': content, 'timestamp': self.now} | more | (
+                {'_turn_token': session} if self.hermes == '1.1' else {}))
+
+        host = {'agent': module('agent'), 'agent.message_metadata': module('agent.message_metadata', current_turn_token=lambda: session)}
+        with patch.dict(sys.modules, host if self.hermes == '1.1' else {}):
+            self.chat.start(session, bool(self.off), user=ASK)
+        add('user', rng.choice(('{}', '[Fri 2026-12-25 15:00] {}', '[Fri 2026-12-25 15:00] {}\n\n[Note: a notice of the host.]')).format(ASK),
+            timestamp=self.now - 1)
+        for kind in rng.choices(('steer', 'redirect', 'compression'), (3, 3, 1), k=rng.choice((0, 0, 1, 2, 3))):
+            self.now += 1
+            text = rng.choice((CALM, CALM, OPT_OUT))
+            if kind == 'compression':
+                self.chat.overhear(list(rows))
+                rows[:] = [{'role': 'user', 'content': 'A summary of the chat so far.', 'timestamp': self.now - 2}]
+                continue
+            add('assistant', 'Half a reply.')
+            if kind == 'steer':
+                add('user', f'[OUT-OF-BAND USER MESSAGE]\n{text}\n[/OUT-OF-BAND USER MESSAGE]', display_kind='steer')
+            else:
+                add('user', text, api_content=f'{auto._REDIRECT}\nHalf a reply.\n\n{text}')
+                meanwhile.append(text)
+            said.append(text)
+        if rng.random() < 0.2:
+            return  # Broken off for good: there is no reply, and what was said about it counts for no other one.
         findings = [('measured', text) for text in texts]
-        session = f'session {self.sessions}'
-        accepted = self.queued().enqueue('scope', session, findings, auto.destination_key(self.cloud.target), allowed=lambda: not self.off)
-        self.assertIs(accepted, None if self.off else True)
-        if not accepted:
-            return
+        reply = '\n'.join(('Done.', '', '[obs]', *(f'{origin}: {text}' for origin, text in findings), '[/obs]'))
+        add('assistant', reply)
+        user = ASK + ''.join(f'\n\nUser correction during the turn: {text}' for text in meanwhile)
+        self.told.clear()
+        if rng.random() < 0.5:
+            auto.post_turn(None, session_id=session, user_message=user, assistant_response=reply, conversation_history=list(rows))
+        self.chat.sync(session, user, reply, list(rows))
         key = auto.KEY_PREFIX + auto._hash((auto._hash(('scope', session)), findings))
-        self.expected[key] = tuple(texts)
+        accepted = key in [row[0] for row in self.outbox.unsaved()]
+        self.assertEqual(accepted, not self.off and OPT_OUT not in said, 'What the user said about this reply, and only about this one')
+        self.assertEqual(self.told, ['user_opt_out'] * (OPT_OUT in said and not self.off))
+        if accepted:
+            self.expected[key] = tuple(texts)
 
     def leave_behind(self, rng):
         """A card of an older version, whose outbox forgot its text. Its page may be there, and known to the search or not."""
@@ -390,19 +430,27 @@ class RandomOrderCase(BrainCase):
         self.late.append(late)
 
     def move_board(self, rng):
-        """Hermes archives the second board for good, or its file is gone for a while, or with an archived one even its folder."""
+        """Hermes archives the second board for good, or its file is gone for a while. Of an archived one the folder may be gone
+        as well, or everything but the folder."""
         if self.away:
             kept, place, _ = self.away
+            if self.note_away:
+                place.rmdir()
+                self.note_away.rename(self.side.parent)
             kept.rename(place)
-            self.away = None
+            self.away = self.note_away = None
         elif not any(who.board == self.side or who.name == 'resend' for who in self.participants):  # Nobody works on it just then.
             board = self.archived or self.side
             with closing(self.board.connect(board)) as db:
                 db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
             if not self.archived and rng.random() < 0.5:
                 self.archived = self.archive(self.side)
-            elif self.archived and rng.random() < 0.5:
+            elif self.archived and rng.random() < 0.6:
                 self.away = board.parent.rename(self.root / 'elsewhere'), board.parent, 'second'
+                if rng.random() < 0.5:
+                    self.note_away = self.side.parent.rename(self.root / 'note elsewhere')
+                    board.parent.mkdir()
+                    self.away = *self.away[:2], board.parent.name
             else:
                 self.away = board.rename(board.with_name('elsewhere.db')), board, board.parent.name
 
@@ -432,10 +480,36 @@ class RandomOrderCase(BrainCase):
         self.late = [late for late in self.late if late not in seen]
         self.listed += len(seen)
 
+    def still_open(self, package):
+        """How many of its findings the list has to show as open, once an older version has taken the package over."""
+        return len(package.waiting)
+
+    def back_and_forth(self, rng):
+        """Somebody goes back to an older version, which runs for a while or not at all, and installs this one again."""
+        self.finish(kill=True)
+        texts, there = {row[0] for row in self.outbox.unsaved()}, {card['idempotency_key'] for card in self.cards()}
+        before = None if self.brain_away else {key: package for key, package in delivery.packages().items() if package.waiting}
+        try:
+            self.go_back()
+        except handoffs.NotSafe as reason:
+            # Hermes parks no card that is in triage, so a person has to move that one first.
+            self.assertTrue(self.brain_away or self.away and not self.archived or texts - there or self.cards('triage'), reason)
+            return
+        self.assertFalse(self.brain_away or texts - there)
+        runs = rng.choice(('on', 'off', 'not at all'))
+        if runs != 'not at all':
+            self.older_version_runs(off=runs == 'off')
+            for key in before:
+                self.taken[key] = self.expected.pop(key)
+                self.listed += self.still_open(before[key])
+        for card in self.cards():
+            if rng.random() < 0.3:
+                self.meddle(card, rng.choice(('delete', 'edit', *EDITS)))
+        self.record_again()
+
     def switch(self):
         """Somebody turns Auto-Observe off or on again, at whatever moment."""
         self.off ^= {self.root}
-        self.switches += 1
 
     def catch_up(self):
         """The only one that enters results for the cards of an older version."""
@@ -489,6 +563,10 @@ class RandomOrderCase(BrainCase):
             self.assertEqual(ended + sum(len(package.waiting) for package in found.values()), sum(map(len, self.expected.values())), 'The balance')
         self.old_is_said(old_line)
         self.assertEqual(len(self.pages(OLD_TEXT)), self.old_pages)
+        if self.taken and not self.brain_away:
+            listed = {card['key']: card['text'] for card in old_handoffs.load(delivery.old_list())}
+            for key, texts in self.taken.items():
+                self.assertEqual([text for text in texts if text not in listed.get(key, '')], [], 'A finding got lost on the way back')
 
     # --- One random order ---
 
@@ -507,8 +585,8 @@ class RandomOrderCase(BrainCase):
             self.turn(who)
             return self.ordinary_run() if rng.random() < 0.5 else None
         event, = rng.choices(list(self.events), self.events.values())
-        if event == 'collect' and len(self.expected) < 4:
-            self.collect(rng.sample(list(TEXTS), rng.choice((1, 1, 2))))
+        if event == 'chat' and len(self.expected) < 4:
+            self.talk(rng, rng.sample(list(TEXTS), rng.choice((1, 1, 2))))
         elif event == 'session' and sum(who.name == event for who in self.participants) < 2:
             board = rng.choice(self.boards())
             self.start(event, partial(self.session, board), board=board)
@@ -544,6 +622,8 @@ class RandomOrderCase(BrainCase):
             self.move_board(rng)
         elif event == 'switched':
             self.switch()
+        elif event == 'back':
+            self.back_and_forth(rng)
 
     def time_passes(self, seconds):
         self.now += seconds
@@ -600,9 +680,11 @@ class RandomOrderCase(BrainCase):
         self.profile, self.last = 'default', None
         self.events = USUAL | {name: weight for name, weight in TROUBLES.items() if rng.random() < 0.5}
         self.deadly, self.sleepy = rng.choice((0, 0.01)), rng.choice((0.02, 0.1, 0.2))
+        self.hermes = rng.choice(('1.0', '1.1'))
         if rng.random() < 0.3:
             self.leave_behind(rng)
-        self.collect(rng.sample(list(TEXTS), 1))
+        while not self.expected:
+            self.talk(rng, rng.sample(list(TEXTS), 1))
         for _ in range(STEPS):
             self.disturb(rng)
             self.promises_hold()
@@ -643,7 +725,7 @@ class RandomOrderCase(BrainCase):
             self.alone('look', self.look)
             self.everything_overdue_is_listed()
         self.assertEqual(self.waiting(), 0, 'The command reaches everything that waits')
-        results = delivery.ledger()._rows('SELECT key, digest FROM outcomes')
+        results = [row for row in delivery.ledger()._rows('SELECT key, digest FROM outcomes') if row['key'] not in self.taken]
         self.assertEqual(len(results), sum(map(len, self.expected.values())), 'Each finding has exactly one result')
         if self.old:
             self.catch_up()

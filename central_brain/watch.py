@@ -7,6 +7,7 @@ behind that says something else.
 from collections import defaultdict
 from contextlib import closing
 from datetime import datetime, timezone
+from functools import partial
 import logging
 from pathlib import Path
 import time
@@ -14,7 +15,7 @@ from typing import NamedTuple
 
 from . import activity, auto_observe, delivery, old_handoffs
 from .onboarding import SetupError
-from .profile_setup import memory_config, observing
+from .profile_setup import config_edit_lock, memory_config, observing
 
 OVERDUE_HOURS = 'central_brain_overdue_hours'  # Below ``memory`` in the profile's config.yaml.
 LONGEST_WAIT = 6 * 3600  # Unless the owner sets another number of hours.
@@ -88,9 +89,38 @@ def longest_wait():
     return hours * 3600 if type(hours) in (int, float) and hours > 0 else LONGEST_WAIT
 
 
+def open_findings():
+    """All that waits, for ``old_handoffs.save_aside``: with the full text, and whether its card still says the same."""
+    view, packages = _look(), []
+    late = {package.key: reason for package, reason in _overdue(view)}
+    for package in _waiting(view.packages):
+        card, texts = view.cards.get(package.key), dict(zip(package.digests, _texts(package.body)))
+        findings = []
+        for digest, state in package.waiting.items():
+            reasons = [EXPLAIN.get(code, code) for code in dict.fromkeys((state['failure'], late.get(package.key))) if code]
+            if package.key in view.held:
+                reasons.append('angehalten, Auto-Observe ist aus')
+            findings.append({'befund': texts.get(digest, package.body), 'grund': '; '.join(reasons) or 'wartet noch auf den nächsten Versuch',
+                             'seit': _iso(package.since)})
+        packages.append({'key': package.key, 'profil': _profile(package.home), 'karte': card and card.id,
+                         'karte_weicht_ab': card is not None and card.body != package.body, 'befunde': findings, 'paket': package.body})
+    return packages
+
+
+def _texts(body):
+    try:
+        return [text for _, text in auto_observe.read_body(body)[1]]
+    except auto_observe.ObservationError:
+        return []
+
+
+def _profile(home):
+    return home.name if home.parent.name == 'profiles' else 'default'
+
+
 def _overdue(view):
-    """What nobody should wait for any longer, and why."""
-    limit, rows = longest_wait(), []
+    """``(package, reason)`` of what nobody should wait for any longer."""
+    limit = longest_wait()
     for package in _waiting(view.packages):
         card, states = view.cards.get(package.key), package.waiting.values()
         parked = any(state['due'] is None for state in states) or card is not None and (  # Nothing will start it again.
@@ -109,8 +139,12 @@ def _overdue(view):
             reason = max(states, key=lambda state: state['failed_at'] or 0)['failure'] or (NOT_PROCESSED if card else NO_CARD)
         else:
             continue
-        rows.append({'card': _name(package.key, view.cards), 'findings': len(states), 'reason': reason, 'since': _iso(package.since)})
-    return rows
+        yield package, reason
+
+
+def _rows(view):
+    return [{'card': _name(package.key, view.cards), 'findings': len(package.waiting), 'reason': reason, 'since': _iso(package.since)}
+            for package, reason in _overdue(view)]
 
 
 def _held(view):
@@ -119,7 +153,7 @@ def _held(view):
     if not held:
         return None
     count = sum(len(package.waiting) for package in held)
-    profiles = {package.home.name if package.home.parent.name == 'profiles' else 'default' for package in held}
+    profiles = {_profile(package.home) for package in held}
     since = datetime.fromtimestamp(held[0].since).strftime('%d.%m.%Y')
     return (f'{count} angehalten, Auto-Observe ist aus (Profil {", ".join(sorted(profiles))}, seit {since}). '
             'Beim Wiedereinschalten werden sie gesendet.')
@@ -132,6 +166,7 @@ def _old(view):
     """
     try:
         listed = old_handoffs.load(delivery.old_list())
+        aside = old_handoffs.load_aside(delivery.old_list().with_name(old_handoffs.ASIDE))
     except FileNotFoundError:
         lines = ['Liste fehlt' if view.brain else 'Profil brain fehlt']
     except (OSError, ValueError):
@@ -140,7 +175,7 @@ def _old(view):
         # The balance: a hand-off is one of ours, which waits or is settled, or it is in the list. Any other one is missing.
         # Asked after the look: whatever is newer than it belongs to a package that is there by now.
         ours = delivery.packages().keys() | delivery.ledger().settled()
-        unlisted = len(view.keys - {card['key'] for card in listed} - ours)
+        unlisted = len((view.keys | aside.keys()) - {card['key'] for card in listed} - ours)
         count = sum(old_handoffs.without_result(card) for card in listed if card['key'] not in ours)
         lines = [f'{count} ohne Ergebnis'] * (count > 0) + [f'{unlisted} Karte(n) fehlen in der Liste'] * (unlisted > 0)
     names = ', '.join(dict.fromkeys(view.unread.values()))
@@ -150,7 +185,7 @@ def _old(view):
 def check():
     """The reminder for the owner's chat, empty if nothing is overdue or on hold. It comes back with every run until that is so."""
     view = _look()
-    rows, held, old, lines = _overdue(view), _held(view), _old(view), []
+    rows, held, old, lines = _rows(view), _held(view), _old(view), []
     if rows:
         reasons, count = defaultdict(list), sum(row['findings'] for row in rows)
         for row in rows:
@@ -162,36 +197,50 @@ def check():
     return '\n'.join(lines + (['Central Brain: ' + held] if held else []) + (['Altbestand: ' + old] if old else []))
 
 
-def _send(package, card):
+def _hand_over_again(package):
+    """The way every package takes, once more. It makes a card or not: while Auto-Observe is off the package stays on hold."""
+    outbox, board = auto_observe.Outbox(package.home), Path(package.board or auto_observe.board_path())
+    outbox.ask_again(package.key, package.board)
+    board = board if board.exists() else auto_observe.board_path()
+    place = partial(outbox.place, board=board, guard=partial(config_edit_lock, package.home, timeout=1.0), allowed=partial(observing, package.home))
+    try:
+        outbox.flush(None, place, board, key=package.key)
+    except (auto_observe.ObservationError, TimeoutError):
+        pass  # It is off, or somebody is just switching it.
+
+
+def _start(package, card):
     from hermes_cli import kanban_db
     from hermes_cli.kanban_db_connect import connect
 
-    board = Path(card.board if card else package.board or auto_observe.board_path())
-    if card is None:
-        board = board if board.exists() else auto_observe.board_path()
-        name = auto_observe.create_card(package.key, package.body, board=board)
-        auto_observe.Outbox(package.home).handed_over(package.key, board)
-    else:
-        name = card.id
-    with closing(connect(board)) as db:
+    with closing(connect(Path(card.board))) as db:
         with kanban_db.write_txn(db):  # Somebody may have changed the card. The outbox has the original.
-            db.execute('UPDATE tasks SET body=? WHERE id=? AND body IS NOT ?', (package.body, name, package.body))
-            db.execute("UPDATE tasks SET status='scheduled', completed_at=NULL WHERE id=? AND status IN ('done', 'archived', 'triage')", (name,))
-        kanban_db.unblock_task(db, name)  # Hermes decides: behind an unfinished parent the card still has to wait.
-    return name
+            db.execute('UPDATE tasks SET body=? WHERE id=? AND body IS NOT ?', (package.body, card.id, package.body))
+            db.execute("UPDATE tasks SET status='scheduled', completed_at=NULL WHERE id=? AND status IN ('done', 'archived', 'triage')", (card.id,))
+        kanban_db.unblock_task(db, card.id)  # Hermes decides: behind an unfinished parent the card still has to wait.
 
 
 def resend():
-    """By hand only: everything that waits gets all its attempts back and starts now. Returns ``(cards, packages left alone)``."""
-    view, book, sent, left = _look(), delivery.ledger(), [], []
-    for package in _waiting(view.packages):
+    """By hand only: everything that waits gets all its attempts back and starts now. Returns ``(cards, packages left alone)``.
+
+    It makes no card itself. What has none is handed over again like a new package, then every card is put right and started.
+    """
+    before, book, blocked = _look(), delivery.ledger(), set()
+    for package in _waiting(before.packages):
         # A board that is there but cannot be read may still have the card. Without the brain profile nobody could work on one.
-        blocked = not view.brain or package.board in view.unread and old_handoffs.there(Path(package.board))
-        # A new card needs Auto-Observe to be on in the profile of the package, as in a session.
-        if not blocked and (package.key in view.cards or observing(package.home)):
-            book.release(package.key)
-            sent.append(_send(package, view.cards.get(package.key)))
-        else:
+        if not before.brain or package.board in before.unread and old_handoffs.there(Path(package.board)):
+            blocked.add(package.key)
+            continue
+        book.release(package.key)
+        if package.key not in before.cards:
+            _hand_over_again(package)
+    view, sent, left = _look(), [], []
+    for package in _waiting(view.packages):
+        card = view.cards.get(package.key)
+        if card and package.key in before.packages.keys() - blocked:
+            _start(package, card)
+            sent.append(card.id)
+        elif package.key in before.packages:
             left.append(_name(package.key, view.cards))
     return sent, left
 
@@ -212,7 +261,7 @@ def status(target):
 
 def _status(target):
     view, book = _look(), delivery.ledger()
-    (saved, failure), overdue = book.latest(), _overdue(view)
+    (saved, failure), overdue = book.latest(), _rows(view)
     states = [state for package in view.packages.values() for state in package.waiting.values()]
     # A save from before the last failure does not prove that saving works again.
     proven = saved is not None and (failure is None or saved['at'] >= failure['failed_at'])

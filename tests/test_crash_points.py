@@ -295,7 +295,7 @@ class CrashPointTest(CrashCase):
         for moment in ('before', 'after'):
             self.doCleanups()
             self.setUp()
-            self.sweep(lambda moment=moment: self.stopped_early(moment, self.close_outside), {'Board._send', 'Ledger.release'})
+            self.sweep(lambda moment=moment: self.stopped_early(moment, self.close_outside), {'Board._start', 'Ledger.release'})
 
     def test_collection_switched_off_and_on_again_before_and_after_there_is_a_card(self):
         def scenario():
@@ -311,7 +311,7 @@ class CrashPointTest(CrashCase):
         self.sweep(scenario, HANDED_OVER | PUBLISHED, refuse=((), self.texts))
 
     def test_card_deleted_during_a_write(self):
-        self.sweep(lambda: self.stopped_early('after', self.board.delete), {'Board.create_card', 'Outbox.handed_over', 'Ledger.release'})
+        self.sweep(lambda: self.stopped_early('after', self.board.delete), {'Board.create_card', 'Outbox.ask_again', 'Outbox.handed_over', 'Ledger.release'})
 
 
 if __name__ == '__main__':

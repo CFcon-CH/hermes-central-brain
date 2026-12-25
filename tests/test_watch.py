@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import sys
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -303,7 +304,7 @@ class WaitingTest(WatchCase):
             with self.assertRaises(PermissionError):
                 self.check()
             self.assertEqual(self.status()['state'], 'unknown')
-        for folder in ('profiles', 'kanban/boards', 'kanban/boards/_archived'):
+        for folder in ('profiles', 'kanban/boards'):
             with self.subTest(folder=folder):
                 (self.root / folder).mkdir(parents=True, exist_ok=True)
                 with patch.object(Path, 'iterdir', autospec=True, side_effect=lambda path: (_ for _ in ()).throw(PermissionError(path))
@@ -456,16 +457,107 @@ class SwitchedOffTest(WatchCase):
         self.assertEqual((self.status()['waiting'], self.check()), (0, ''))
 
     def test_no_command_makes_a_new_card_while_it_is_off(self):
+        for name, send in (('by itself', self.boundary), ('by hand', watch.resend)):
+            with self.subTest(name=name):
+                self.setUp()
+                card, since = self.card(), self.day()
+                self.board.delete(card)
+                self.off = {self.root}
+                self.assertEqual(([reason for _, reason in self.overdue()], self.held()), (['card_gone'], None), 'A person has to send it')
+                for _ in range(2):
+                    sent, (left,) = watch.resend()
+                    self.assertEqual((sent, left[:6], self.hand_off_cards()), ([], 'Paket ', []))
+                    self.assertEqual((self.overdue(), self.held()), ([], self.HELD.format(1, 'default', since)), 'Somebody has asked, so it is on hold')
+                self.boundary()
+                self.assertEqual(self.hand_off_cards(), [])
+                self.off = set()
+                send()
+                (again,) = self.hand_off_cards()
+                self.succeed(again['id'])
+                self.assertEqual((self.status()['waiting'], self.check()), (0, ''))
+
+    def test_two_commands_at_once_make_one_card(self):
+        self.board.delete(self.card())
+        look, old = watch._look, watch._look()
+        (first,), _ = watch.resend()
+        with patch.object(watch, '_look', side_effect=lambda views=iter((lambda: old, look)): next(views)()):
+            self.assertEqual(watch.resend(), ([first], []))
+        self.assertEqual([card['id'] for card in self.hand_off_cards()], [first])
+        self.assertEqual(self.outbox.queued('scope'), [])
+
+    def test_command_beside_a_session_on_another_board_makes_one_card(self):
+        side = self.side_board()
+        self.queue()
+        look, old = watch._look, watch._look()
+        self.boundary(side)
+        with patch.object(watch, '_look', side_effect=lambda views=iter((lambda: old, look)): next(views)()):
+            (card,), left = watch.resend()
+        self.assertEqual((left, self.hand_off_cards(), [row['id'] for row in self.on(side, self.hand_off_cards)]), ([], [], [card]))
+
+    def test_switching_off_in_the_middle_of_the_command_leaves_the_package_on_hold(self):
+        """From the review: after the command had freed the attempts, nobody asked again before the card was made."""
+        def switched_off_meanwhile(book, key, release=delivery.Ledger.release):
+            release(book, key)
+            self.off = {self.root}
+
+        with_card, since = self.card(FINDINGS[1], key='b'), self.day()
+        self.set(with_card, status='blocked')
+        self.queue()
+        with patch.object(delivery.Ledger, 'release', switched_off_meanwhile):
+            sent, (left,) = watch.resend()
+        self.assertEqual((sent, left[:6]), ([with_card], 'Paket '), 'A card that is there goes on')
+        self.assertEqual((len(self.hand_off_cards()), self.held(), self.status()['waiting']), (1, self.HELD.format(1, 'default', since), 2))
+        self.off = set()
+        self.boundary()
+        self.succeed(*(card['id'] for card in self.hand_off_cards()))
+        self.assertEqual((len(self.hand_off_cards()), self.status()['waiting'], self.check()), (2, 0, ''))
+
+    def test_nobody_switches_between_the_question_and_the_commit_of_a_card(self):
+        """The lock of the settings is held so long, for a session as well as for the command."""
+        for name, send in (('session', self.boundary), ('command', watch.resend)):
+            with self.subTest(name=name):
+                self.setUp()
+                self.queue()
+                lock, cards = threading.Lock(), []
+
+                def switch():
+                    with lock:
+                        self.off = {self.root}
+                        cards.extend(self.hand_off_cards())
+
+                def create(db, **kwargs):
+                    switcher.start()
+                    switcher.join(0.2)
+                    self.assertTrue(switcher.is_alive(), 'It has to wait')
+                    return self.board.create_task(db, **kwargs)
+
+                switcher = threading.Thread(target=switch)
+                self.settings_lock = lambda home: lock
+                with patch.object(sys.modules['hermes_cli.kanban_db'], 'create_task', create):
+                    send()
+                switcher.join()
+                self.assertEqual(len(cards), 1, 'Once it is off, the card is there')
+
+    def test_command_that_finds_the_settings_locked_leaves_the_package_alone(self):
+        self.queue()
+        with patch.object(watch, 'config_edit_lock', side_effect=TimeoutError('config_lock_busy')) as lock:
+            sent, (left,) = watch.resend()
+        lock.assert_called_once_with(self.root, timeout=1.0)
+        self.assertEqual((sent, left[:6], self.hand_off_cards(), self.status()['waiting']), ([], 'Paket ', [], 1))
+        self.boundary()
+        self.assertEqual(len(self.hand_off_cards()), 1)
+
+    def test_command_makes_no_card_for_what_was_saved_meanwhile(self):
         card = self.card()
         self.board.delete(card)
-        self.off = {self.root}
-        sent, (left,) = watch.resend()
-        self.assertEqual((sent, left[:6], self.hand_off_cards(), self.held()), ([], 'Paket ', [], None))
-        self.assertEqual([reason for _, reason in self.overdue()], ['card_gone'], 'A person has to send it, so it is not on hold')
-        self.off = set()
-        (again,), left = watch.resend()
+        old = watch._look()
+        (again,), _ = watch.resend()
         self.succeed(again)
-        self.assertEqual((left, self.status()['waiting'], self.check()), ([], 0, ''))
+        delivery.forget_saved()
+        self.board.delete(again)
+        with patch.object(watch, '_look', return_value=old):
+            self.assertEqual(watch.resend()[0], [])
+        self.assertEqual((self.hand_off_cards(), self.status()['waiting'], len(self.cloud.created())), ([], 0, 1))
 
     def test_saved_text_leaves_the_outbox_although_it_is_off(self):
         self.succeed(self.card())
@@ -829,6 +921,147 @@ class OldHandoffTest(WatchCase):
                     self.assertNotIn('NOT COMPLETE', self.record_old())
                     self.assertEqual(self.old(), '1 ohne Ergebnis')
 
+    def test_whatever_is_in_the_archive_was_a_board(self):
+        """From the review: of an archived board an empty folder was left, and nobody was told."""
+        gone, late = 'Board fehlt oder ist nicht lesbar: {}', '1 Karte(n) fehlen in der Liste'
+        for name, leave in (('an empty folder', Path.mkdir), ('a packed copy', Path.touch)):
+            with self.subTest(left=name):
+                self.setUp()
+                side = self.side_board()
+                auto.create_card(auto.KEY_PREFIX + 'a' * 64, 'unreadable', board=side)
+                folder, note = self.archive(side).parent, side.parent
+                (folder.parent / '.DS_Store').touch()
+                self.assertEqual(self.old(), late, 'What a file manager leaves there is no board')
+                kept, kept_note = folder.rename(self.root / 'kept'), note.rename(self.root / 'kept note')
+                leave(folder)
+                for _ in range(2):
+                    self.assertEqual((self.old(), self.status()['state']), (gone.format('second-1'), 'unknown'))
+                    self.recorded_with_a_gap('second-1')
+                    self.assertEqual(old_handoffs.load(self.path), [])
+                for command in (handoffs.check, handoffs.hold):
+                    self.assertIn('NOT COMPLETE: archived board missing or not readable: second-1.', self.go_back(command))
+                folder.rename(self.root / 'left')
+                kept.rename(folder)
+                kept_note.rename(note)
+                self.assertEqual(self.old(), late)
+                self.record_old()
+                self.assertEqual(self.old(), '1 ohne Ergebnis')
+
+    def test_archive_that_nobody_may_list_is_named_and_stops_nobody(self):
+        self.archive(self.side_board())
+        archive = self.root / 'kanban' / 'boards' / '_archived'
+        with patch.object(Path, 'iterdir', autospec=True, side_effect=lambda path: denied(path) if path == archive else ITERDIR(path)):
+            self.assertEqual((self.old(), self.status()['state']), ('Board fehlt oder ist nicht lesbar: _archived, second', 'unknown'))
+            self.recorded_with_a_gap('_archived, second')
+            for command in (handoffs.check, handoffs.hold):
+                self.assertIn('NOT COMPLETE: archived board missing or not readable: _archived, second.', self.go_back(command))
+        self.assertEqual(self.check(), '')
+
+    def test_way_back_keeps_the_full_text_of_everything_open_until_this_version_comes_back(self):
+        """From the review: a card had been shortened, and the older version dropped the only full text."""
+        for off in (True, False):
+            for name, change in (('as it was', None), ('shortened', lambda rows: rows.pop()), ('another text', lambda rows: rows.reverse()),
+                                 ('deleted later', None)):
+                with self.subTest(off=off, card=name):
+                    self.setUp()
+                    aside = self.path.with_name(old_handoffs.ASIDE)
+                    card, half, saved = self.card(*FINDINGS[:2]), self.card(FINDINGS[2], FINDINGS[1], key='b'), self.card(FINDINGS[2], key='c')
+                    key, original = self.board.task(card).idempotency_key, self.board.task(card).body
+                    self.succeed(saved)
+                    self.worker(half, self.publish)
+                    if change:
+                        self.set(card, body=self.edited(card, change))
+                    for _ in range(2):
+                        shown = self.go_back()
+                        self.assertIn(f'3 finding(s) without a result, their full text is in {aside}', shown)
+                        self.assertEqual(f'{card}: this card says something else' in shown, bool(change))
+                    self.assertEqual([self.board.task(name).status for name in (card, half, saved)], ['scheduled', 'scheduled', 'done'])
+                    self.older_version_runs(off=off)
+                    if name == 'deleted later':
+                        self.board.delete(card)
+                    self.go_back()  # Somebody repeats it, and the outbox has nothing any more.
+                    packages = old_handoffs.load_aside(aside)
+                    self.assertEqual((len(packages), packages[key]['paket']), (2, original))
+                    self.assertEqual(self.old(), '2 Karte(n) fehlen in der Liste')
+                    for _ in range(2):
+                        self.record_old()
+                        self.assertEqual((self.old(), self.status()['waiting']), ('3 ohne Ergebnis', 0), 'As many as before')
+                    listed = {entry['key']: entry for entry in old_handoffs.load(self.path)}
+                    known, still_open = listed[self.board.task(half).idempotency_key]['results']
+                    self.assertEqual((known['result'], known['page_id'].isdecimal(), still_open), ('already_published', True, None))
+                    self.assertEqual((len(listed), listed[key]['text'], listed[key]['results']), (2, original, [None, None]))
+                    self.assertIn('0 finding(s) without a result', self.go_back(), 'They belong to the list now')
+
+    def test_way_back_does_not_reopen_what_was_declined(self):
+        card = self.card(*FINDINGS[:2])
+        self.worker(card, self.decline)
+        self.assertIn('1 finding(s) without a result', self.go_back())
+        self.older_version_runs(off=True)
+        self.record_old()
+        (listed,) = old_handoffs.load(self.path)
+        self.assertEqual((self.old(), listed['results']), ('1 ohne Ergebnis', [{'result': 'left_out', 'note': 'declined: not_durable'}, None]))
+
+    def test_file_of_the_way_back_says_what_is_open_why_and_since_when(self):
+        """Somebody may have to read it without this module."""
+        failed, started = self.card(FINDINGS[0]), datetime.fromtimestamp(self.now)
+        self.cloud.faults.append(FAILED_READ)
+        self.run_card(failed)
+        self.card(FINDINGS[1], key='b')
+        with patch.object(auto, 'safe_candidate', return_value=True):
+            self.card('Too short', key='c')
+        self.now += 2 * 24 * 3600 + 3 * 3600
+        self.go_back()
+        aside = self.path.with_name(old_handoffs.ASIDE)
+        self.assertEqual(aside.stat().st_mode & 0o077 if sys.platform != 'win32' else 0, 0, 'It holds finding texts')
+        text = aside.read_text(encoding='utf-8')
+        found = {finding['befund'][-60:]: finding for package in json.loads(text)['pakete'] for finding in package['befunde']}
+        self.assertEqual({finding['alter'] for finding in found.values()}, {'2 Tage, 3 Stunden'})
+        self.assertEqual({datetime.fromisoformat(finding['seit']).timestamp() for finding in found.values()}, {started.timestamp()})
+        self.assertEqual(found[FINDINGS[0]]['grund'], 'Confluence antwortet nicht')
+        self.assertEqual(found[FINDINGS[1]]['grund'], 'die Karte wird nicht bearbeitet')
+        self.assertEqual(len(found), 3)
+        self.assertIn('Too short', text, 'What this version does not take is kept as a whole')
+        self.assertIn('Beobachtungen, die beim Zurücknehmen', text, 'Readable, not escaped')
+
+    def test_way_back_refuses_without_the_full_text(self):
+        card = self.card(*FINDINGS[:2])
+        self.set(card, status='scheduled')
+        aside = self.path.with_name(old_handoffs.ASIDE)
+        with self.assertRaisesRegex(handoffs.NotSafe, 'not in .* with their full text'):
+            self.go_back(handoffs.check)
+        self.go_back()
+        whole = json.loads(aside.read_text(encoding='utf-8'))
+        self.go_back(handoffs.check)
+        whole['pakete'][0]['paket'] = whole['pakete'][0]['paket'][:-20]
+        aside.write_text(json.dumps(whole), encoding='utf-8')
+        with self.assertRaisesRegex(handoffs.NotSafe, 'not in .* with their full text'):
+            self.go_back(handoffs.check)
+        for damaged in ('', '[]', '{}', '{"pakete": [{}]}', '{"pakete": [{"key": "a", "paket": null, "befunde": []}]}'):
+            aside.write_text(damaged, encoding='utf-8')
+            for command in (handoffs.hold, handoffs.check, handoffs.record):
+                with self.subTest(damaged=damaged, command=command.__name__), self.assertRaisesRegex(handoffs.NotSafe, 'is damaged, move it away'):
+                    self.go_back(command)
+            self.assertEqual((aside.read_text(encoding='utf-8'), self.old()), (damaged, 'Liste beschädigt oder nicht lesbar'))
+        aside.unlink()
+        self.assertIn('2 finding(s) without a result', self.go_back())
+        self.succeed(*watch.resend()[0], count=2)
+        aside.unlink()
+        self.assertIn('0 finding(s) without a result', self.go_back(handoffs.check), 'What is saved needs no second place')
+
+    def test_way_back_with_results_that_cannot_be_read_says_what_to_do(self):
+        self.card()
+        book = delivery.ledger().path
+        book.write_bytes(b'no database ' * 100)
+        with self.assertRaisesRegex(handoffs.NotSafe, 'cannot read .*central-brain-delivery.sqlite3.* Move it away and repeat'):
+            self.go_back()
+        book.unlink()
+        self.assertIn('1 finding(s) without a result', self.go_back())
+        with patch.object(self, 'profile', 'default'):
+            self.home.rename(self.root / 'kept')
+            for command in (handoffs.hold, handoffs.check):
+                with self.assertRaisesRegex(handoffs.NotSafe, 'profile that keeps the results is missing'):
+                    self.go_back(command)
+
     def test_card_that_may_be_in_a_missing_archive_is_not_listed_without_its_text(self):
         """Its outbox still knows it. Listed now, it would count as one finding without a text for good."""
         side = self.side_board()
@@ -845,14 +1078,11 @@ class OldHandoffTest(WatchCase):
         archived = self.archive(self.side_board())
         for command in (handoffs.check, handoffs.hold):
             for there in (True, False):
-                with self.subTest(command=command.__name__, there=there), patch.object(handoffs, 'require_stopped'), \
-                        patch.dict(sys.modules, {'hermes_cli.kanban_db_connect': SimpleNamespace(connect=None, _dispatch_tick_lock=None)}), \
-                        redirect_stdout(io.StringIO()) as shown:
+                with self.subTest(command=command.__name__, there=there):
                     kept = archived if there else archived.rename(self.root / 'kept.db')
-                    command(self.root)
+                    shown = self.go_back(command)
                     kept.rename(archived)
-                    self.assertIn('Safe: Hermes is stopped', shown.getvalue())
-                    self.assertEqual('NOT COMPLETE: archived board missing or not readable: second-1.' in shown.getvalue(), not there)
+                    self.assertEqual('NOT COMPLETE: archived board missing or not readable: second-1.' in shown, not there)
 
     def test_missing_brain_profile_is_unknown_and_not_an_empty_one(self):
         """It keeps all results. Without it nothing is forgotten, sent or listed as done."""

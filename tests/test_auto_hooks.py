@@ -4,6 +4,7 @@ import contextvars
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -65,16 +66,25 @@ class CollectionTest(unittest.TestCase):
         self.create.assert_called_once()
         self.assertEqual(self.create.call_args.args[1], body)
 
-    def rows(self, *said, start=SUBSTANTIAL):
+    def rows(self, *said, start=SUBSTANTIAL, **mark):
         """A turn as Hermes hands it over: what a person writes meanwhile is a row of its own, behind a tool result or a broken-off reply."""
-        yield {'role': 'user', 'content': start}
+        yield {'role': 'user', 'content': start} | mark
         for kind, text in said:
-            yield {'role': 'assistant', 'content': None, 'tool_calls': []}
-            yield {'role': 'tool', 'content': 'Done, but do not save.'}
+            yield {'role': 'assistant', 'content': None, 'tool_calls': []} | mark
+            yield {'role': 'tool', 'content': 'Done, but do not save.'} | mark
             yield {'role': 'user', 'content': text} | {
                 'steer': {'content': f'[OUT-OF-BAND USER MESSAGE - fixture]\n{text}\n[/OUT-OF-BAND USER MESSAGE]', 'display_kind': 'steer'},
-                'redirect': {'api_content': f'{auto._REDIRECT}\nbroken off\n\n{text}'}, 'notice': {}}[kind]
-        yield {'role': 'assistant', 'content': candidate()}
+                'redirect': {'api_content': f'{auto._REDIRECT}\nbroken off\n\n{text}'}, 'notice': {}}[kind] | mark
+        yield {'role': 'assistant', 'content': candidate()} | mark
+
+    def replied(self, hook, session, messages, *, user=SUBSTANTIAL):
+        """The end of a reply, through either hook. Returns the reasons that were recorded."""
+        self.record.reset_mock()
+        if hook == 'post_turn':
+            auto.post_turn(None, session_id=session, user_message=user, assistant_response=candidate(), conversation_history=messages)
+        else:
+            self.turn.sync(session, user, candidate(), messages)
+        return [call.args[2] for call in self.record.call_args_list]
 
     def test_opt_out_during_the_turn_keeps_the_finding_out_of_the_outbox(self):
         """Only the first message of a turn was looked at."""
@@ -82,21 +92,61 @@ class CollectionTest(unittest.TestCase):
         for name, said, before, expected in (
                 ('steer', [('steer', OPT_OUT), ('steer', calm)], [], 'user_opt_out'), ('redirect', [('redirect', OPT_OUT)], [], 'user_opt_out'),
                 ('nothing special', [('steer', calm), ('redirect', calm)], [], None),
-                ('said in an earlier turn', [('steer', calm)], [*self.rows(('steer', OPT_OUT), start='An earlier message.')], None),
+                ('said in an earlier turn', [('steer', calm)], [*self.rows(('steer', OPT_OUT), start='An earlier message.', timestamp=1.5)], None),
                 ('behind a notice that only contains the first message', [('steer', OPT_OUT), ('notice', f'Go on: {SUBSTANTIAL} Go on.')], [],
                  'user_opt_out')):
             for hook in ('post_turn', 'sync'):
                 with self.subTest(name=name, hook=hook):
-                    self.record.reset_mock()
                     self.turn.start(name + hook, False, user=SUBSTANTIAL)
-                    messages = before + list(self.rows(*said))
-                    if hook == 'post_turn':
-                        auto.post_turn(None, session_id=name + hook, user_message=SUBSTANTIAL, assistant_response=candidate(),
-                                       conversation_history=messages)
-                    else:
-                        self.turn.sync(name + hook, SUBSTANTIAL, candidate(), messages)
-                    self.assertEqual([call.args[2] for call in self.record.call_args_list], [expected] * bool(expected))
+                    self.assertEqual(self.replied(hook, name + hook, before + list(self.rows(*said))), [expected] * bool(expected))
         self.assertEqual(len(self.turn.outbox.unsaved()), 4)
+
+    def test_opt_out_belongs_to_the_one_reply_during_which_it_was_said(self):
+        """From the review: after a harmless interruption the one from an earlier turn blocked the reply, and nobody was told."""
+        calm, start = 'Please keep the response brief.', time.time()
+        # What tells the turns apart: for the rows of the earlier one, and for those of this one.
+        for version, before_marks, now_marks in (
+                ('1.1', ('_turn_token', 'timestamp'), ('_turn_token', 'timestamp')), ('1.1 without a store', ('_turn_token',), ('_turn_token',)),
+                ('1.1 resumed from the store', ('timestamp',), ('_turn_token', 'timestamp')), ('1.0', ('timestamp',), ('timestamp',))):
+            for name, before, now, expected in (
+                    ('steer before, interrupted now', [('steer', OPT_OUT)], [('redirect', calm)], None),
+                    ('interrupted before, steer now', [('redirect', OPT_OUT)], [('steer', calm)], None),
+                    ('said before the interruption of this reply', [], [('steer', OPT_OUT), ('redirect', calm)], 'user_opt_out'),
+                    ('said with the interruption of this reply', [('steer', calm)], [('redirect', OPT_OUT)], 'user_opt_out'),
+                    ('both', [('steer', OPT_OUT)], [('redirect', OPT_OUT)], 'user_opt_out')):
+                for hook in ('post_turn', 'sync'):
+                    with self.subTest(version=version, name=name, hook=hook):
+                        session = f'{version} {name} {hook}'
+                        host = {'agent': module('agent'), 'agent.message_metadata': module('agent.message_metadata', current_turn_token=lambda: 'this')}
+                        with patch.dict(sys.modules, {} if version == '1.0' else host):
+                            self.turn.start(session, False, user=SUBSTANTIAL)
+                        # The first message as the gateway stores it: with the time and a note around it, sent before the turn began.
+                        opening = f'[Fri 2026-12-25 15:00] {SUBSTANTIAL}\n\n[Note: a notice of the host.]'
+                        earlier = {'_turn_token': 'earlier', 'timestamp': start - 100}
+                        this = {'_turn_token': 'this', 'timestamp': time.time() + 1}
+                        first, *others = self.rows(*now, start=opening, **{name: this[name] for name in now_marks})
+                        messages = [*self.rows(*before, **{name: earlier[name] for name in before_marks}),
+                                    first | ({'timestamp': start - 1} if 'timestamp' in first else {}), *others]
+                        # Hermes adds each interruption to what the hooks get as the user's message.
+                        user = SUBSTANTIAL + ''.join(f'\n\nUser correction during the turn: {text}' for kind, text in now if kind == 'redirect')
+                        self.assertEqual(self.replied(hook, session, messages, user=user), [expected] * bool(expected))
+
+    def test_opt_out_survives_the_compression_that_gives_the_session_another_name(self):
+        self.turn.start('session', False, user=SUBSTANTIAL)
+        self.turn.overhear(list(self.rows(('steer', OPT_OUT))))
+        summary = [{'role': 'user', 'content': 'A summary of the turn so far.'}]
+        self.assertEqual(self.replied('post_turn', 'its next part', summary), [])
+        self.assertEqual(self.replied('sync', 'its next part', summary), ['user_opt_out'])
+        self.assertFalse(self.turn.outbox.path.exists())
+
+    def test_titles_of_the_pages_shown_in_this_turn_are_found_after_an_interruption(self):
+        """Else a finding that only repeats one of them would count as an observation."""
+        self.turn.source_titles = lambda _session, user: (FINDING,) if user == SUBSTANTIAL else ()
+        for hook in ('post_turn', 'sync'):
+            with self.subTest(hook=hook):
+                self.turn.start(hook, False, user=SUBSTANTIAL)
+                user = SUBSTANTIAL + '\n\nUser correction during the turn: Please keep it brief.'
+                self.assertEqual(self.replied(hook, hook, list(self.rows(('redirect', 'Please keep it brief.'))), user=user), ['echo_skip'])
 
     def test_opt_out_during_the_turn_survives_the_compression_of_the_transcript(self):
         ask = Mock(return_value=candidate())
@@ -155,7 +205,7 @@ class CollectionTest(unittest.TestCase):
         self.assertEqual([call.args for call in self.record.call_args_list], [
             ('auto_observe', 'failed', 'handoff_unavailable'), ('auto_observe', 'handed_over', 'kanban_created')])
 
-    def test_admission_holds_config_lock_only_for_enqueue_and_never_for_delivery(self):
+    def test_config_lock_is_held_for_each_enqueue_and_for_each_card_and_never_for_the_board_lookup(self):
         calls = []
 
         @contextmanager
@@ -172,9 +222,10 @@ class CollectionTest(unittest.TestCase):
         self.assertEqual(calls, [])
         self.turn.sync('pending', SUBSTANTIAL, candidate())
         self.assertEqual(calls, ['enter', 'exit'])
+        self.create.side_effect = lambda *_: self.assertEqual(calls, ['enter', 'exit', 'enter'])
         self.turn.flush(self.create)
         self.create.assert_called_once()
-        self.assertEqual(calls, ['enter', 'exit'])
+        self.assertEqual(calls, ['enter', 'exit'] * 2)
 
     def test_opt_out_during_enqueue_lock_acquisition_vetoes_queue_write(self):
         @contextmanager
@@ -390,7 +441,7 @@ class BoardGuardTest(unittest.TestCase):
             self.assertEqual(auto.create_card('key', 'approved body', board=path), 't_fixture')
             with self.assertRaisesRegex(auto.ObservationError, 'veto'):
                 auto.create_card('other', 'approved body', board=path,
-                                 before_create=Mock(side_effect=auto.ObservationError('veto')))
+                                 permit=Mock(side_effect=auto.ObservationError('veto')))
         self.assertEqual(creator.call_args.kwargs, {'title': auto.TITLE, 'body': 'approved body', 'assignee': 'brain',
                                                    'workspace_kind': 'scratch', 'idempotency_key': 'key'})
         creator.assert_called_once()

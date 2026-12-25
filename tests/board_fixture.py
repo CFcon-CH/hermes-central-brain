@@ -1,6 +1,7 @@
 """Kanban and profile substitute for the brain worker; tests/hermes_kanban_probe.py runs the native board."""
-from contextlib import closing, contextmanager, redirect_stdout
+from contextlib import closing, contextmanager, nullcontext, redirect_stdout
 from datetime import datetime
+from functools import partial
 import importlib.util
 import io
 import json
@@ -172,7 +173,8 @@ class BrainCase(unittest.TestCase):
         self.enterContext(patch.dict(sys.modules, {
             'hermes_constants': module('hermes_constants', get_hermes_home=lambda: self.home if self.profile == 'brain' else self.root),
             'hermes_cli': module('hermes_cli', kanban_db=kanban), 'hermes_cli.kanban_db': kanban,
-            'hermes_cli.kanban_db_connect': module('hermes_cli.kanban_db_connect', connect=self.board.connect),
+            'hermes_cli.kanban_db_connect': module('hermes_cli.kanban_db_connect', connect=self.board.connect,
+                                                   _dispatch_tick_lock=lambda board: nullcontext(True)),
             'hermes_cli.profiles': module('hermes_cli.profiles', current_profile_name=lambda: self.profile,
                                           get_profile_dir=lambda name: self.root if name == 'default' else self.root / 'profiles' / name),
         }))
@@ -181,16 +183,33 @@ class BrainCase(unittest.TestCase):
         self.memory, self.off, self.recorded = {}, set(), []  # ``off``: the profile folders with Auto-Observe switched off.
         self.enterContext(patch.object(watch, 'memory_config', side_effect=lambda: self.memory))
         self.enterContext(patch.object(watch, 'observing', side_effect=lambda home: home not in self.off))
+        self.enterContext(patch.object(watch, 'config_edit_lock', side_effect=lambda home, *, timeout: self.settings_lock(home)))
         self.enterContext(patch.object(brain, 'configured', side_effect=lambda: (self.cloud.config, self.generation)))
         self.enterContext(patch.object(brain, 'profile_client', side_effect=lambda binding, *, is_current, suspend:
                                        self.cloud.client(is_current=is_current, suspend=suspend)))
         self.record_old()
+
+    def settings_lock(self, home):
+        """The lock behind which Auto-Observe is switched. test_real_hermes_lock.py takes the one of a real Hermes."""
+        return nullcontext()
 
     def record_old(self):
         """The step of the installation that lists what an older version left. hermes_rollback_probe.py runs it with a real Hermes."""
         with patch.object(handoffs, 'require_stopped'), redirect_stdout(io.StringIO()) as shown:
             handoffs.record(self.root)
         return shown.getvalue()
+
+    def go_back(self, command=handoffs.hold):
+        """scripts/handoffs.py before an older version comes back. hermes_rollback_probe.py runs it with a real Hermes."""
+        with patch.object(handoffs, 'require_stopped'), redirect_stdout(io.StringIO()) as shown:
+            command(self.root)
+        self.assertIn('Safe: Hermes is stopped', shown.getvalue())
+        return shown.getvalue()
+
+    def older_version_runs(self, *, off):
+        """With Auto-Observe on it hands over what has a text, or finds the card, and forgets the text. Else it drops the row."""
+        with self.outbox.transaction() as db:
+            db.execute('DELETE FROM packages WHERE payload IS NOT NULL' if off else 'UPDATE packages SET payload=NULL')
 
     @property
     def outbox(self):
@@ -239,7 +258,7 @@ class BrainCase(unittest.TestCase):
         """The end of a session of the default profile, with the collection of the plugin: it lets go, hands over or holds."""
         board = board or self.board.path
         collection = auto.Collection(self.root, 'fixture', lambda: self.root not in self.off, lambda *entry: self.recorded.append(entry),
-                                     board=lambda: board)
+                                     board=lambda: board, guard=partial(self.settings_lock, self.root))
         with patch.object(collection, '_scope', return_value='scope'), patch.object(self, 'profile', 'default'):
             auto.Collection._flush.__wrapped__(collection, None)  # Without the guard that hides an unexpected error from Hermes.
 

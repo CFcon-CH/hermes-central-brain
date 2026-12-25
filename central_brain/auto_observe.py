@@ -7,7 +7,7 @@ import re
 import sqlite3
 import sys
 import time
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
@@ -107,8 +107,8 @@ def post_turn(ask, *, session_id, user_message, assistant_response, side_questio
         return
     # Capture before async memory sync so a subsequent compression cannot race it.
     turn.captured = True
-    titles = collector.source_titles(session_id, user_message)
-    said = turn.said + _interjections(user_message, conversation_history)
+    titles = collector.source_titles(session_id, turn.opening(user_message))
+    said = turn.said + _interjections(conversation_history, turn)
     reason, findings = admit(user_message, assistant_response, titles, said)
     if reason == 'brief_missing' and turn.nudge and side_question_token and ask is not None:
         try:
@@ -145,16 +145,25 @@ _STAMP = re.compile(r'\s*\[(?:[A-Z][a-z]{2} )?\d{4}-\d{2}-\d{2}[^\]\n]{0,40}\]\s
 _REDIRECT = '[Context from the interrupted assistant response]'
 
 
-def _interjections(user, messages):
-    """What a person wrote while the turn was running. If its first message is not there, those of earlier turns count as well."""
-    said, first = [], user.strip() if isinstance(user, str) else ''
+def _turn_token():
+    """The token Hermes 1.1 puts on every row of the running turn. Hermes 1.0 has none."""
+    try:
+        from agent.message_metadata import current_turn_token
+    except ImportError:
+        return None
+    return current_turn_token()
+
+
+def _interjections(messages, turn):
+    """What a person wrote while this turn was running, back to the first row from before it. Without a turn all of it counts."""
+    said = []
     for row in reversed(messages if isinstance(messages, list) else ()):
-        if isinstance(row, dict) and row.get('role') == 'user':
-            text = row.get('content')
-            if row.get('display_kind') == 'steer' or str(row.get('api_content')).startswith(_REDIRECT):
-                said.append(text)
-            elif first and (str(text).strip().startswith(first) or str(text).strip().endswith(first)):
-                break  # Hermes may put a time or a note around it.
+        if not isinstance(row, dict):
+            continue
+        if turn is not None and turn.is_older(row):
+            break
+        if row.get('role') == 'user' and (row.get('display_kind') == 'steer' or str(row.get('api_content')).startswith(_REDIRECT)):
+            said.append(row.get('content'))
     return tuple(said)
 
 
@@ -310,18 +319,19 @@ def board_path(board=None):
     return Path(board or kanban_db_path()).resolve()
 
 
-def create_card(key, body, *, board=None, before_create=lambda: None):
+def create_card(key, body, *, board=None, permit=nullcontext):
+    """``permit`` is asked only if there is no card yet, behind the lock of the board, and it is held until the commit."""
     from hermes_cli import kanban_db
     from hermes_cli.kanban_db_connect import connect
 
-    with closing(connect(board)) as db, kanban_db.write_txn(db):
+    with closing(connect(board)) as db, ExitStack() as held, kanban_db.write_txn(db):
         # The native idempotency check excludes archived rows. A retry after a
         # successful external commit must also reuse those, without redispatch.
         row = db.execute('SELECT id FROM tasks WHERE idempotency_key=? ORDER BY created_at, id LIMIT 1',
                          (key,)).fetchone()
         if row:
             return row[0]
-        before_create()
+        held.enter_context(permit())
         return kanban_db.create_task(db, title=TITLE, body=body, assignee='brain',
                                      workspace_kind='scratch', idempotency_key=key)
 
@@ -367,20 +377,45 @@ class Outbox(Journal):
                                      (key, session, now, payload, scope, MAX_PENDING)).rowcount
         return changed == 1
 
-    def flush(self, scope, create, board):
+    def flush(self, scope, create, board, key=None):
+        """``key``: the one package a person asked for, whatever its scope."""
         with self.transaction() as db:
             self._prepare(db)
-            pending = db.execute(f'SELECT key, payload FROM packages WHERE scope=? AND {_QUEUED} '
-                                 'ORDER BY created, key', (scope,)).fetchall()
+            pending = db.execute(f'SELECT key, payload FROM packages WHERE (scope=? OR key=?) AND {_QUEUED} '
+                                 'ORDER BY created, key', (scope, key)).fetchall()
         for key, payload in pending:
             create(key, _CARD_INSTRUCTION + payload)
             self.handed_over(key, board)
         return len(pending)
 
+    def place(self, key, body, board, *, guard, allowed, create=None):
+        """The one way onto a board, also after ``resend``, and the one place that decides whether Auto-Observe is on for it.
+
+        Switching it takes the lock behind ``guard`` too, in whichever process. So either it was off before, and there is
+        no card, or it waits until this one is committed.
+        """
+        @contextmanager
+        def permit():
+            with guard():
+                if allowed() is not True or not any(row[0] == key and row[3] is None for row in self.unsaved()):
+                    raise ObservationError('handoff_deferred')
+                yield
+
+        if create is None:
+            return create_card(key, body, board=board, permit=permit)
+        with permit():
+            return create(key, body)
+
     def handed_over(self, key, board):
         with self.transaction() as db:
             self._prepare(db)
             db.execute('INSERT OR REPLACE INTO handed_over VALUES (?, ?)', (key, str(board)))
+
+    def ask_again(self, key, board):
+        """The card on this board is gone, so the package waits for a hand-over like a new one. A newer note stays."""
+        with self.transaction() as db:
+            self._prepare(db)
+            db.execute('DELETE FROM handed_over WHERE key=? AND board=?', (key, board))
 
     def forget(self, key):
         """Every finding of this package has a result, so its text is not needed any more."""
@@ -411,10 +446,26 @@ class Outbox(Journal):
 class _Turn:
     owner: ref
     session: str
-    user: str = ''
+    user: str
+    nudge: bool
+    started: float
+    token: str | None
     captured: bool = False
-    nudge: bool = True
     said: tuple = ()  # By the user during this turn, as far as Hermes has compressed it already.
+
+    def opening(self, user):
+        """The first message alone. Hermes adds each interruption to what it hands over at the end, and nobody recalled for that."""
+        return self.user if self.user and isinstance(user, str) and user.startswith(self.user) else user
+
+    def is_older(self, row):
+        """Whether a row of the transcript is from before this turn. In doubt it is not, so what it says counts.
+
+        The token tells. Rows from the store have none, nor has Hermes 1.0: there the time tells.
+        """
+        token, moment = row.get('_turn_token'), row.get('timestamp')
+        if self.token and token:
+            return token != self.token
+        return isinstance(moment, (int, float)) and moment < self.started
 
 
 class Collection:
@@ -442,7 +493,7 @@ class Collection:
         turns = {key: turn for key, turn in (_turn_state.turn.get() or {}).items() if turn.owner() is not None}
         turns.pop(id(self), None)
         if not skip:
-            turns[id(self)] = _Turn(ref(self), session, user, nudge=nudge)
+            turns[id(self)] = _Turn(ref(self), session, user, nudge, time.time(), _turn_token())
         _turn_state.turn.set(turns)
 
     @best_effort('overhear_failed')
@@ -450,19 +501,21 @@ class Collection:
         """Before Hermes compresses the transcript: afterwards nobody can tell what the user wrote during this turn."""
         turn = (_turn_state.turn.get() or {}).get(id(self))
         if turn is not None:
-            turn.said += _interjections(turn.user, messages)
+            turn.said += _interjections(messages, turn)
 
     @best_effort('sync_failed')
     def sync(self, session, user, reply, messages=None):
         if not self.enabled():
             return
         turn = (_turn_state.turn.get() or {}).get(id(self))
-        said = _interjections(user, messages)
-        if turn is not None and turn.owner() is self and turn.session == session:
-            if turn.captured:
+        if turn is not None and turn.owner() is not self:
+            turn = None
+        said, opening = _interjections(messages, turn), user
+        if turn is not None:  # Also if Hermes gave the session another ID meanwhile: it is still the same reply.
+            if turn.captured and turn.session == session:
                 return
-            said += turn.said
-        self.record_admission(session, *admit(user, reply, self.source_titles(session, user), said))
+            said, opening = said + turn.said, turn.opening(user)
+        self.record_admission(session, *admit(user, reply, self.source_titles(session, opening), said))
 
     def record_admission(self, session, reason, findings):
         try:
@@ -519,23 +572,12 @@ class Collection:
                     self.record('auto_observe', 'failed', 'handoff_deferred')
                 return
 
-            def still_enabled(key, body):
+            def place(key, body):
                 if not self.enabled():
                     raise ObservationError('handoff_deferred')
+                self.outbox.place(key, body, board, guard=self.guard, allowed=self.state, create=create)
 
-                def check():
-                    # Redo the consent check after acquiring the native board's
-                    # write lock, without taking the config lock around SQLite.
-                    if key not in self.outbox.queued(scope) or self.state() is not True:
-                        raise ObservationError('handoff_deferred')
-
-                if create is None:
-                    create_card(key, body, board=board, before_create=check)
-                else:
-                    check()
-                    create(key, body)
-
-            if self.outbox.flush(scope, still_enabled, board):
+            if self.outbox.flush(scope, place, board):
                 self.record('auto_observe', 'handed_over', 'kanban_created')
         except (ObservationError, OSError, sqlite3.Error):
             self.record('auto_observe', 'failed', 'handoff_unavailable')

@@ -561,7 +561,8 @@ class HostTests(unittest.TestCase):
                     self.assertEqual(plugin.activity.snapshot(brain._activity_key)['writes'][0]['reason'], 'user_opt_out')
             self.assertFalse(brain._collection.outbox.path.exists())
             brain.on_turn_start(2, SUBSTANTIAL)
-            brain.sync_turn(SUBSTANTIAL, candidate(), session_id='session', messages=[*messages, messages[0]])
+            earlier = [row | {'timestamp': 1.5} for row in messages]  # As the store returns them.
+            brain.sync_turn(SUBSTANTIAL, candidate(), session_id='session', messages=[*earlier, messages[0]])
             self.assertEqual(len(brain._collection.outbox.unsaved()), 1, 'It was said about the turn before')
 
     def contended_enqueue(self, lock_name, *, release_early):
@@ -813,12 +814,12 @@ class HostTests(unittest.TestCase):
         brain.sync_turn(SUBSTANTIAL, candidate(), session_id='session')
         ready = Mock()
 
-        def after_board_lock(key, body, *, board, before_create):
+        def after_board_lock(key, body, *, board, permit):
             current = self.read_config()
             current['memory']['central-brain']['features']['auto_observe'] = False
             self.save_config(current)
-            before_create()
-            ready(key, body)
+            with permit():
+                ready(key, body)
 
         with patch.object(plugin.auto_observe, 'create_card', side_effect=after_board_lock) as adapter:
             brain.on_session_end([])
