@@ -428,6 +428,7 @@ def native_auto_observe(manager, provider):
 
 def native_interjection(provider):
     """What a person writes during a turn, in the rows Hermes itself makes of it, delivered by its own dispatcher."""
+    from agent import message_metadata
     from agent.conversation_loop import _apply_active_turn_redirect
     from agent.prompt_builder import steer_user_row
     from hermes_cli.lifecycle import invoke_hook
@@ -438,13 +439,15 @@ def native_interjection(provider):
     before = queued()
     for number, (kind, text, kept) in enumerate((('steer', 'Bitte nichts davon speichern.', 0), ('redirect', 'Bitte nichts davon speichern.', 0),
                                                  ('steer', 'Please keep the response brief.', 1), ('redirect', 'Please keep the response brief.', 1))):
+        agent = SimpleNamespace(_strip_think_blocks=lambda shown: shown, _current_streamed_assistant_text='Half a rep')
+        # The order of the host: first the token of the turn, if this version has one, then the hook, then the rows.
+        getattr(message_metadata, 'begin_turn_token', lambda _agent: None)(agent)
+        provider._collection.start(SESSION, False, user=QUERY)
         rows = [{'role': 'user', 'content': QUERY}, {'role': 'assistant', 'content': None, 'tool_calls': []}, {'role': 'tool', 'content': 'Done.'}]
         if kind == 'steer':
             rows.append(steer_user_row(text))
         else:
-            agent = SimpleNamespace(_strip_think_blocks=lambda shown: shown, _current_streamed_assistant_text='Half a rep')
             _apply_active_turn_redirect(cast(Any, agent), rows, text)
-        provider._collection.start(SESSION, False, user=QUERY)
         invoke_hook('post_llm_call', session_id=SESSION, user_message=QUERY, conversation_history=rows, side_question_token=None,
                     assistant_response=f'Done.\n\n[obs]\nmeasured: The fixture run number{number} finished without a warning.\n[/obs]')
         before += kept
