@@ -24,10 +24,12 @@ class RealHermesTurnTest(unittest.TestCase):
     def setUp(self):
         try:
             from agent import conversation_loop, message_metadata, prompt_builder, turn_context
+            from agent.memory_manager import _redact_for_provider
             from session_rules import turns
         except ImportError as error:
             self.skipTest(f'Hermes Agent is not importable here: {error}')
         self.loop, self.metadata, self.prompt, self.context, self.rules = conversation_loop, message_metadata, prompt_builder, turn_context, turns
+        self.handed_over = _redact_for_provider  # Copies without secrets, as a memory provider gets them.
         from central_brain import auto_observe
 
         self.auto = auto_observe
@@ -80,7 +82,7 @@ class RealHermesTurnTest(unittest.TestCase):
         reply = REPLY.format(self.number)
         self.metadata.append_message(self.rows, {'role': 'assistant', 'content': reply})
         if hook == 'sync':
-            self.chat.sync(session, user, reply, list(self.rows))
+            self.chat.sync(session, user, reply, self.handed_over(list(self.rows)))
         else:
             self.auto.post_turn(None, session_id=session, user_message=user, assistant_response=reply, conversation_history=list(self.rows))
         return self.told + ['accepted'] * (f'pending item {self.number} ' in str(self.chat.outbox.unsaved()))

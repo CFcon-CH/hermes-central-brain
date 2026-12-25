@@ -444,6 +444,7 @@ def native_interjection(provider):
         # chat goes on, so the opt-outs of the first two turns are still there in the last two.
         getattr(message_metadata, 'begin_turn_token', lambda _agent: None)(agent)
         message_metadata.append_message(rows, {'role': 'user', 'content': QUERY})
+        message_metadata.stamp_message_uid(rows[-1])  # As agent/turn_context.py does with the first message only.
         invoke_hook('pre_llm_call', session_id=SESSION, user_message=QUERY, conversation_history=list(rows), is_first_turn=not number,
                     model='fixture', platform='cli')
         provider._collection.start(SESSION, False, user=QUERY)
