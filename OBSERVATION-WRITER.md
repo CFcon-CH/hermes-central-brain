@@ -26,7 +26,9 @@ Apart from `agent_message` and `runtime_notice`, a source that is excluded on pu
 
 Auto-Observe accepts only a final assistant-authored `[obs]` block with one to four `measured:` or `relayed:` lines, or `[obs: none - <reason>]`. Prefixes report session provenance, not independent verification. The plugin screens candidates for recognizable private material, paths, markup and literal copies of a full finding from the user input. It also drops findings when at least three and at least 75% of their unique normalized word tokens occur in the user message or in one title recalled for that turn. It never copies the transcript, user or tool messages, ordinary reply text, recall titles, or the free-text opt-out reason to the outbox or card as separate fields. The filters cannot recognize every unmarked private fact or paraphrase. Keep Auto-Observe off for profiles that require stronger isolation. The Desktop switch changes collection only; it does not grant Confluence access or change the separate legacy Auto-Write or memory-mirror preferences.
 
-The user input decides first, and only locally. That is the message that started the turn and everything the user wrote while the turn was running, by steering or by breaking off a reply. An opt-out belongs to that one reply, also if the reply is broken off or the chat is compressed meanwhile. What was said in an earlier turn does not count. Hermes 1.1 puts a token on every row of a turn, and that decides; Hermes 1.0 has none, there the time of the row does. If neither tells, the row counts. On Hermes 1.0 a clock that is set back during a reply can therefore hide what was said before that. A message that Hermes queues starts a turn of its own, so an opt-out that arrives after the reply comes too late for that reply.
+The user input decides first, and only locally. That is the message that started the turn and everything the user wrote while the turn was running, by steering or by breaking off a reply. An opt-out belongs to that one reply, also if the reply is broken off or the chat is compressed meanwhile. What was said in an earlier turn does not count. Hermes 1.0.8 and later put a token on every row of a turn, and that decides. Earlier versions have none. There the plugin notes at `pre_llm_call` the ID of the message that starts the turn, and what stands behind that message was said during it. The clock decides nothing there. A message that Hermes queues starts a turn of its own, so an opt-out that arrives after the reply comes too late for that reply.
+
+**In doubt nothing is taken.** Without a token, and if that first message is not known or no longer in the chat, for example after a compression, nobody can tell to which reply an opt-out belongs. Then nothing is taken from this one, and the reason is `opt_out_unclear`. The status says how many of the last ten entries of the profile that was, without any text. The next turn whose first message is known counts again.
 
 - **Private material and opt-outs** always block, in short and in long messages. Opt-outs are recognized in English and German, for example `don't save`, `[no save]`, `nicht speichern`, `bitte nicht merken` or `nichts ins Brain`. When a phrase is ambiguous it counts as an opt-out, so a card that merely forbids writing to the Brain also contributes nothing.
 - **Short messages** (fewer than six words) and messages that start with `[`, such as board notices, no longer block a valid block. Without a block they stay `trivial_turn` and cause no nudge. Slash commands, runtime markup starting with `<` and plain small talk still block.
@@ -98,7 +100,7 @@ A finding is overdue when it waits **and** one of these is true:
 - the `brain` profile is missing, so nobody can tell what is saved
 - it has waited for more than six hours, whatever the cause. The time counts from the outbox, not from the card
 
-Anything else is ordinary waiting, also a failed attempt with a date for the next one. What is on hold because Auto-Observe is off is not overdue, however long it takes: it has a line of its own. This command prints a short list of what is overdue and that line, and nothing if there is nothing:
+If the clock was ahead when a finding was accepted and has been set back since, its age says nothing, and it is overdue as soon as that date is further away than the limit. Anything else is ordinary waiting, also a failed attempt with a date for the next one. What is on hold because Auto-Observe is off is not overdue, however long it takes: it has a line of its own. This command prints a short list of what is overdue and that line, and nothing if there is nothing:
 
 ```sh
 hermes central-brain check
@@ -124,7 +126,7 @@ hermes config set memory.central_brain_overdue_hours 6
 
 ### Status
 
-Desktop, `GET /setup/activity`, `GET /setup/overview` and `hermes memory status` show the last verified save, the last error with its reason, how many observations wait, which are overdue, which were declined, what is on hold, and the line about an older version. They ask the same question as `check`, not the connection check.
+Desktop, `GET /setup/activity`, `GET /setup/overview` and `hermes memory status` show the last verified save, the last error with its reason, how many observations wait, which are overdue, which were declined, what is on hold, what was left out in doubt, and the line about an older version. They ask the same question as `check`, not the connection check.
 
 - `failing`: something that waits has failed or is overdue
 - `waiting`: something waits, and nothing is wrong so far

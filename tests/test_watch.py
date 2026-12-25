@@ -22,7 +22,7 @@ FAILED_READ = ('search', 'before', WireError(500))
 UNAVAILABLE = ObservationError('publication_journal_unavailable')
 STAT, ITERDIR, CARDS = Path.stat, Path.iterdir, old_handoffs.cards
 NOTHING = {'state': 'unproven', 'waiting': 0, 'last_success': None, 'last_failure': None, 'overdue': [], 'declined': [], 'held': None,
-           'old': None}
+           'left_out': None, 'old': None}
 CARD_STATES = ('todo', 'ready', 'running', 'scheduled', 'blocked', 'triage', 'done', 'archived')
 
 
@@ -71,6 +71,16 @@ class WatchCase(BrainCase):
 
 
 class CheckTest(WatchCase):
+    def test_clock_that_was_set_back_hides_nothing_that_waits(self):
+        """Accepted while the clock was a year ahead: until then nobody would have been told."""
+        self.now += 365 * 24 * 3600
+        self.card(FINDINGS[0])
+        self.queue(FINDINGS[1], session='b')
+        self.assertEqual(self.check(), '')
+        self.now -= 365 * 24 * 3600
+        self.assertEqual([reason for _, reason in self.overdue()], ['not_processed', 'no_card'])
+        self.assertIn('2 Beobachtungen sind überfällig', self.check())
+
     def test_ordinary_waiting_is_silent_and_the_deadline_makes_it_overdue(self):
         for name, prepare, reason in (
                 ('not started', lambda card: None, 'not_processed'),

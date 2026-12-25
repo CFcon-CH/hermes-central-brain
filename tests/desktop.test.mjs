@@ -237,7 +237,8 @@ test('the status chip shows connection and activity, opens the setup page, and f
 const saved = { time: activityTime, page_id: '42', url: observation.url };
 const saveError = { time: activityTime, reason: 'incomplete_search' };
 const shown = localTime.format(new Date(activityTime));
-const nothing = { overdue: [], declined: [], held: null, old: null };
+const nothing = { overdue: [], declined: [], held: null, left_out: null, old: null };
+const leftOut = '1 der letzten 10 Einträge: unklar';
 const held = '2 angehalten, Auto-Observe ist aus (Profil default, seit 24.12.2026). Beim Wiedereinschalten werden sie gesendet.';
 const stuck = (count) => Array.from({ length: count }, (_, index) => ({ card: `t_${index}`, findings: 1, reason: 'card_closed', since: activityTime }));
 for (const [state, delivery, connection, color, lines] of [
@@ -245,10 +246,10 @@ for (const [state, delivery, connection, color, lines] of [
     declined: [{ card: 't_9', reason: 'declined_not_durable', time: activityTime }], old: '4 ohne Ergebnis' }, 'Connected', 'var(--ui-success)',
     [`Last saved: ${shown}`, 'Last save error: None recorded', 'Waiting to be saved: 0',
       'Declined: t_9 (the brain judged it not durable)', 'Altbestand: 4 ohne Ergebnis']],
-  ['waiting', { state: 'waiting', waiting: 2, last_success: saved, last_failure: saveError, ...nothing, held, old: '1 ohne Ergebnis' },
+  ['waiting', { state: 'waiting', waiting: 2, last_success: saved, last_failure: saveError, ...nothing, held, left_out: leftOut, old: '1 ohne Ergebnis' },
     'Connected', 'var(--ui-success)',
     [`Last saved: ${shown}`, `Last save error: ${shown} · Confluence returned an incomplete page list (incomplete_search)`,
-      'Waiting to be saved: 2', `On hold: ${held}`, 'Altbestand: 1 ohne Ergebnis']],
+      'Waiting to be saved: 2', `On hold: ${held}`, `Left out: ${leftOut}`, 'Altbestand: 1 ohne Ergebnis']],
   ['failing', { state: 'failing', waiting: 57, last_success: null, last_failure: saveError, ...nothing, overdue: stuck(12) },
     'Connected, but saving fails', 'var(--ui-red)',
     ['Last saved: Nothing recorded yet', `Last save error: ${shown} · Confluence returned an incomplete page list (incomplete_search)`,

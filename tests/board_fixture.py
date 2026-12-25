@@ -184,7 +184,8 @@ class BrainCase(unittest.TestCase):
         self.enterContext(patch.object(watch, 'memory_config', side_effect=lambda: self.memory))
         self.enterContext(patch.object(watch, 'observing', side_effect=lambda home: home not in self.off))
         self.enterContext(patch.object(watch, 'config_edit_lock', side_effect=lambda home, *, timeout: self.settings_lock(home)))
-        self.enterContext(patch.object(brain, 'configured', side_effect=lambda: (self.cloud.config, self.generation)))
+        for user in (brain, watch):
+            self.enterContext(patch.object(user, 'configured', side_effect=lambda: (self.cloud.config, self.generation)))
         self.enterContext(patch.object(brain, 'profile_client', side_effect=lambda binding, *, is_current, suspend:
                                        self.cloud.client(is_current=is_current, suspend=suspend)))
         self.record_old()

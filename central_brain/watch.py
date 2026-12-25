@@ -14,9 +14,11 @@ import time
 from typing import NamedTuple
 
 from . import activity, auto_observe, delivery, old_handoffs
+from .contracts import Scope
 from .onboarding import SetupError
-from .profile_setup import config_edit_lock, memory_config, observing
+from .profile_setup import config_edit_lock, configured, memory_config, observing
 
+LEFT_OUT_UNKNOWN = 'unbekannt, die letzten Einträge sind nicht lesbar'
 OVERDUE_HOURS = 'central_brain_overdue_hours'  # Below ``memory`` in the profile's config.yaml.
 LONGEST_WAIT = 6 * 3600  # Unless the owner sets another number of hours.
 DECLINED_SHOWN = 30 * 24 * 3600
@@ -135,7 +137,7 @@ def _overdue(view):
             reason = CARD_CLOSED
         elif card is not None and card.body != package.body:
             reason = CARD_CHANGED
-        elif parked or time.time() - package.since > limit:
+        elif parked or abs(time.time() - package.since) > limit:  # A date in the future: the clock was set back since.
             reason = max(states, key=lambda state: state['failed_at'] or 0)['failure'] or (NOT_PROCESSED if card else NO_CARD)
         else:
             continue
@@ -180,6 +182,21 @@ def _old(view):
         lines = [f'{count} ohne Ergebnis'] * (count > 0) + [f'{unlisted} Karte(n) fehlen in der Liste'] * (unlisted > 0)
     names = ', '.join(dict.fromkeys(view.unread.values()))
     return '; '.join([', '.join(lines)] * bool(lines) + [f'Board fehlt oder ist nicht lesbar: {names}'] * bool(names)) or None
+
+
+@auto_observe.best_effort('left_out_unavailable', LEFT_OUT_UNKNOWN)
+def _left_out(target):
+    """One line about the replies of this profile that were left out in doubt, as far back as its activity goes, None without any."""
+    from hermes_constants import get_hermes_home
+
+    home, (_, generation) = get_hermes_home().resolve(), configured()
+    history = activity.read_mirror(home, activity.binding_key(Scope.bind(home, target), target, generation))
+    if history.get('reason') == 'activity_mirror_unreadable':
+        return LEFT_OUT_UNKNOWN
+    writes = history.get('writes', ())  # None yet for another connection.
+    count = sum(row['reason'] == auto_observe.OPT_OUT_UNCLEAR for row in writes)
+    return (f'{count} der letzten {len(writes)} Einträge: unklar, zu welcher Antwort ein "nicht speichern" gehört. '
+            'Aus diesen Antworten wurde nichts übernommen.') if count else None
 
 
 def check():
@@ -256,7 +273,7 @@ def status(target):
     except Exception:
         _logger.warning('Central Brain watch: status_unavailable')
         return {'state': 'unknown', 'waiting': None, 'last_success': None, 'last_failure': None, 'overdue': [], 'declined': [], 'held': None,
-                'old': None}
+                'left_out': None, 'old': None}
 
 
 def _status(target):
@@ -275,4 +292,4 @@ def _status(target):
             'overdue': overdue,
             'declined': [{'card': _name(row['key'], view.cards), 'reason': 'declined_' + row['reason'], 'time': _iso(row['at'])}
                          for row in book.declined(time.time() - DECLINED_SHOWN)],
-            'held': _held(view), 'old': _old(view)}
+            'held': _held(view), 'left_out': _left_out(target), 'old': _old(view)}

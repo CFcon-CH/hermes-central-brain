@@ -30,6 +30,8 @@ MAX_LINES = 4
 # excluded until the owner decides otherwise.
 KANBAN_AUTHOR = 'kanban:dispatcher'
 KANBAN_PROFILE = 'default'
+OPT_OUT_UNCLEAR = 'opt_out_unclear'
+MAX_SESSIONS = 128  # Whose next turn is about to begin.
 MAX_PENDING = 128  # Without a card. Beyond that a new package is refused and recorded, none is dropped for it.
 INSTRUCTION = (
     'At the end of each substantial primary reply, add a final [obs] block, one line per durable finding '
@@ -75,8 +77,11 @@ _TOKEN = re.compile(r'[^\W_]+')
 
 # Native memory activation and general hook discovery can import the plugin
 # twice. Share only the turn-local rendezvous, never a profile-global session.
-_turn_state = ModuleType('_hermes_central_brain_auto_turn_v2')
+_turn_state = ModuleType('_hermes_central_brain_auto_turn_v3')
 _turn_state.turn = ContextVar('central_brain_auto_turns', default=None)
+# The ID of the message that starts the next turn, by session, from the hook before it until the turn takes it. A context
+# would not do: the host may run a hook in a copy of it.
+_turn_state.first = {}
 _turn_state = sys.modules.setdefault(_turn_state.__name__, _turn_state)
 _logger = logging.getLogger(__name__)
 
@@ -95,6 +100,15 @@ def best_effort(code, default=None):
     return decorate
 
 
+@best_effort('pre_turn_failed')
+def pre_turn(*, session_id, conversation_history=None):
+    """``pre_llm_call``: the last row is the message that starts the turn. Hermes before 1.0.8 says so nowhere else."""
+    first, row = _turn_state.first, conversation_history[-1]
+    first[session_id] = row.get('message_uid') if row.get('role') == 'user' else None
+    if len(first) > MAX_SESSIONS:  # A session without this provider never takes its own.
+        first.pop(next(iter(first)))
+
+
 @best_effort('post_turn_failed')
 def post_turn(ask, *, session_id, user_message, assistant_response, side_question_token=None, conversation_history=None):
     for turn in reversed((_turn_state.turn.get() or {}).values()):
@@ -108,15 +122,15 @@ def post_turn(ask, *, session_id, user_message, assistant_response, side_questio
     # Capture before async memory sync so a subsequent compression cannot race it.
     turn.captured = True
     titles = collector.source_titles(session_id, turn.opening(user_message))
-    said = turn.said + _interjections(conversation_history, turn)
-    reason, findings = admit(user_message, assistant_response, titles, said)
+    turn.hear(conversation_history)
+    reason, findings = admit(user_message, assistant_response, titles, turn.said, turn.doubtful)
     if reason == 'brief_missing' and turn.nudge and side_question_token and ask is not None:
         try:
             brief = ask(side_question_token, 'Return only a Central Brain brief or an explicit opt-out. ' + INSTRUCTION)
         except Exception:
             brief = None
         if isinstance(brief, str) and brief.startswith('[obs'):
-            reason, findings = admit(user_message, brief, titles, said)
+            reason, findings = admit(user_message, brief, titles, turn.said, turn.doubtful)
     collector.record_admission(session_id, reason, findings)
 
 
@@ -146,25 +160,12 @@ _REDIRECT = '[Context from the interrupted assistant response]'
 
 
 def _turn_token():
-    """The token Hermes 1.1 puts on every row of the running turn. Hermes 1.0 has none."""
+    """The token Hermes 1.0.8 and later put on every row of the running turn. Earlier ones have none."""
     try:
         from agent.message_metadata import current_turn_token
     except ImportError:
         return None
     return current_turn_token()
-
-
-def _interjections(messages, turn):
-    """What a person wrote while this turn was running, back to the first row from before it. Without a turn all of it counts."""
-    said = []
-    for row in reversed(messages if isinstance(messages, list) else ()):
-        if not isinstance(row, dict):
-            continue
-        if turn is not None and turn.is_older(row):
-            break
-        if row.get('role') == 'user' and (row.get('display_kind') == 'steer' or str(row.get('api_content')).startswith(_REDIRECT)):
-            said.append(row.get('content'))
-    return tuple(said)
 
 
 def _references(text):
@@ -174,18 +175,21 @@ def _references(text):
     return [_tokens(text[start:start + MAX_INPUT_CHARS]) for start in range(0, max(1, len(text) - step), step)]
 
 
-def admit(user, reply, source_titles=(), interjections=()):
-    """Inspect the original input and what the user added meanwhile, only locally; return safe reason codes or a final brief."""
+def admit(user, reply, source_titles=(), interjections=(), doubtful=()):
+    """Inspect the original input and what the user added meanwhile, only locally; return safe reason codes or a final brief.
+
+    ``doubtful``: what the user added during this turn or an earlier one, and nobody can tell which. It blocks as well.
+    """
     normalized, unchecked = write_input(user)
     if normalized is None:
         return unchecked, ()
     heard = [normalized]
-    for text in interjections:
+    for number, text in enumerate((*interjections, *doubtful)):
         text, unchecked = write_input(text)
         if text is None:
             return unchecked, ()
         if _OPT_OUT.search(text):
-            return 'user_opt_out', ()
+            return 'user_opt_out' if number < len(interjections) else OPT_OUT_UNCLEAR, ()
         if write_input_skip(text) == 'private_input':
             return 'privacy_skip', ()
         heard.append(text)
@@ -447,25 +451,45 @@ class _Turn:
     owner: ref
     session: str
     user: str
-    nudge: bool
-    started: float
-    token: str | None
+    nudge: bool = False
+    started: float = 0
+    token: str | None = None
+    first: str | None = None  # The ID of the message that started it.
     captured: bool = False
-    said: tuple = ()  # By the user during this turn, as far as Hermes has compressed it already.
+    said: tuple = ()  # By the user during this turn.
+    doubtful: tuple = ()  # During this one or an earlier one.
 
     def opening(self, user):
         """The first message alone. Hermes adds each interruption to what it hands over at the end, and nobody recalled for that."""
         return self.user if self.user and isinstance(user, str) and user.startswith(self.user) else user
 
-    def is_older(self, row):
-        """Whether a row of the transcript is from before this turn. In doubt it is not, so what it says counts.
+    def hear(self, messages):
+        """Note what a person wrote while this turn was running: everything behind the last row from before it."""
+        rows = [row for row in messages if isinstance(row, dict)] if isinstance(messages, list) else []
+        # Hermes can join the message with an unanswered one before it.
+        first = next((place for place, row in enumerate(rows) if self.first and self.first in (
+            row.get('message_uid'), *(row.get('_absorbed_message_uids') or ()))), None)
+        begin = next((place for place in range(len(rows), 0, -1) if self._is_older(rows[place - 1], place - 1, first)), 0)
+        texts = tuple(row.get('content') for row in rows[begin:] if row.get('role') == 'user' and (
+            row.get('display_kind') == 'steer' or str(row.get('api_content')).startswith(_REDIRECT)))
+        if self.token or first is not None:
+            self.said += texts
+        else:
+            self.doubtful += texts
 
-        The token tells. Rows from the store have none, nor has Hermes 1.0: there the time tells.
+    def _is_older(self, row, place, first):
+        """Whether a row is from before this turn. In doubt it is not, so what it says counts.
+
+        The token tells, or else the place of the first message. A row from the store has no token, and a compression may have
+        taken that message away. Only then the time is asked. What was said before the compression has been heard already, so a
+        clock that was set meanwhile cannot hide it.
         """
         token, moment = row.get('_turn_token'), row.get('timestamp')
         if self.token and token:
             return token != self.token
-        return isinstance(moment, (int, float)) and moment < self.started
+        if first is not None:
+            return place < first
+        return self.token is not None and isinstance(moment, (int, float)) and moment < self.started
 
 
 class Collection:
@@ -492,8 +516,9 @@ class Collection:
         # share the capture flag for the same turn. Don't keep old providers alive.
         turns = {key: turn for key, turn in (_turn_state.turn.get() or {}).items() if turn.owner() is not None}
         turns.pop(id(self), None)
+        first = _turn_state.first.pop(session, None)
         if not skip:
-            turns[id(self)] = _Turn(ref(self), session, user, nudge, time.time(), _turn_token())
+            turns[id(self)] = _Turn(ref(self), session, user, nudge, time.time(), _turn_token(), first)
         _turn_state.turn.set(turns)
 
     @best_effort('overhear_failed')
@@ -501,21 +526,19 @@ class Collection:
         """Before Hermes compresses the transcript: afterwards nobody can tell what the user wrote during this turn."""
         turn = (_turn_state.turn.get() or {}).get(id(self))
         if turn is not None:
-            turn.said += _interjections(messages, turn)
+            turn.hear(messages)
 
     @best_effort('sync_failed')
     def sync(self, session, user, reply, messages=None):
         if not self.enabled():
             return
         turn = (_turn_state.turn.get() or {}).get(id(self))
-        if turn is not None and turn.owner() is not self:
-            turn = None
-        said, opening = _interjections(messages, turn), user
-        if turn is not None:  # Also if Hermes gave the session another ID meanwhile: it is still the same reply.
-            if turn.captured and turn.session == session:
-                return
-            said, opening = said + turn.said, turn.opening(user)
-        self.record_admission(session, *admit(user, reply, self.source_titles(session, opening), said))
+        if turn is None or turn.owner() is not self:
+            turn = _Turn(ref(self), session, user)  # Nobody saw it begin, so all that was ever said counts.
+        if turn.captured and turn.session == session:  # After a compression the session may have another ID. It is the same reply.
+            return
+        turn.hear(messages)
+        self.record_admission(session, *admit(user, reply, self.source_titles(session, turn.opening(user)), turn.said, turn.doubtful))
 
     def record_admission(self, session, reason, findings):
         try:

@@ -156,7 +156,8 @@ class HostTests(unittest.TestCase):
                                              'no_activity_since_setup': True})
         self.assertEqual(result['managed_pages'], {'total': 0})
         self.assertEqual(result['delivery'], {'state': 'unknown', 'waiting': 0, 'last_success': None, 'last_failure': None, 'overdue': [],
-                                              'declined': [], 'held': None, 'old': 'Profil brain fehlt; Board fehlt oder ist nicht lesbar: default'})
+                                              'declined': [], 'held': None, 'left_out': None,
+                                              'old': 'Profil brain fehlt; Board fehlt oder ist nicht lesbar: default'})
         self.assertEqual(result['observations'], {'total': 0, 'newest': None, 'pages': []})
         self.save_config.assert_not_called()
         self.assertEqual(list(self.home.iterdir()), [self.path])
@@ -544,12 +545,13 @@ class HostTests(unittest.TestCase):
         self.seed()
         plugin = self.plugin()
         steer = {'role': 'user', 'display_kind': 'steer', 'content': 'Bitte nichts davon speichern.'}
-        messages = [{'role': 'user', 'content': SUBSTANTIAL}, steer]
+        messages = [{'role': 'user', 'content': SUBSTANTIAL, 'message_uid': 'first'}, steer]
         with patch.object(plugin.auto_observe, 'create_card'):
             brain = plugin.CentralBrain()
             brain.initialize('session', hermes_home=self.home, agent_context='primary')
             for name in ('post_llm_call', 'sync_turn', 'compressed'):
                 with self.subTest(name=name):
+                    plugin.auto_observe.pre_turn(session_id='session', conversation_history=messages[:1])
                     brain.on_turn_start(1, SUBSTANTIAL)
                     if name == 'compressed':
                         brain.on_pre_compress(messages)
@@ -559,11 +561,26 @@ class HostTests(unittest.TestCase):
                     else:
                         brain.sync_turn(SUBSTANTIAL, candidate(), session_id='session', messages=messages[:1] if name == 'compressed' else messages)
                     self.assertEqual(plugin.activity.snapshot(brain._activity_key)['writes'][0]['reason'], 'user_opt_out')
+            stored = self.read_config()['memory']['central-brain']
+
+            def left_out():
+                """In the Desktop and in the terminal."""
+                return (self.dashboard().router.routes['/setup/activity'](OWNER)['delivery']['left_out'], brain.get_status_config(stored)['left_out'])
+
+            self.assertEqual(left_out(), (None, 'nothing'), 'What the user said about this reply is no doubt')
+            again = {'role': 'user', 'content': SUBSTANTIAL, 'message_uid': 'second'}
+            for count in (1, 2):  # The hook did not run, so nobody can tell to which reply it belongs.
+                brain.on_turn_start(2, SUBSTANTIAL)
+                brain.sync_turn(SUBSTANTIAL, candidate(), session_id='session', messages=[*messages, again])
+                line = f'{count} der letzten {3 + count} Einträge: unklar, zu welcher Antwort ein "nicht speichern" gehört. '
+                self.assertEqual(left_out(), (line + 'Aus diesen Antworten wurde nichts übernommen.',) * 2)
             self.assertFalse(brain._collection.outbox.path.exists())
-            brain.on_turn_start(2, SUBSTANTIAL)
-            earlier = [row | {'timestamp': 1.5} for row in messages]  # As the store returns them.
-            brain.sync_turn(SUBSTANTIAL, candidate(), session_id='session', messages=[*earlier, messages[0]])
+            plugin.auto_observe.pre_turn(session_id='session', conversation_history=[*messages, again])
+            brain.on_turn_start(3, SUBSTANTIAL)
+            brain.sync_turn(SUBSTANTIAL, candidate(), session_id='session', messages=[*messages, again])
             self.assertEqual(len(brain._collection.outbox.unsaved()), 1, 'It was said about the turn before')
+            (self.home / 'central-brain' / 'activity.json').write_text('{', encoding='utf-8')
+            self.assertEqual(left_out(), ('unbekannt, die letzten Einträge sind nicht lesbar',) * 2, 'Unreadable is not zero')
 
     def contended_enqueue(self, lock_name, *, release_early):
         from test_auto_observe import SUBSTANTIAL, candidate
@@ -729,7 +746,7 @@ class HostTests(unittest.TestCase):
             refused = [{'card': 't_3', 'reason': 'declined_not_durable', 'time': failure['time']}] if state == 'failing' else []
             with self.subTest(state=state), patch.object(plugin.watch, 'status', return_value={
                     'state': state, 'waiting': 3, 'last_success': None, 'last_failure': failure, 'overdue': stuck, 'declined': refused,
-                    'held': '2 angehalten' if state == 'failing' else None,
+                    'held': '2 angehalten' if state == 'failing' else None, 'left_out': None,
                     'old': '4 ohne Ergebnis' if state == 'failing' else None}):
                 shown = plugin.CentralBrain().get_status_config(stored)
                 self.assertEqual((shown['overdue'], shown['declined']), ('t_1 (card_closed), t_2 (card_closed)', 't_3 (declined_not_durable)')
@@ -1473,6 +1490,8 @@ class HostTests(unittest.TestCase):
             self.assertEqual(provider._writer_complete(messages=[]), 'text')
             self.assertEqual(llm.complete.call_args.kwargs['task'], plugin.WRITER_TASK)
             self.assertEqual(ctx.register_auxiliary_task.call_count, 2)
+            declared, = [line for line in (ROOT / 'plugin.yaml').read_text(encoding='utf-8').splitlines() if line.startswith('provides_hooks:')]
+            self.assertEqual(declared, f'provides_hooks: [{", ".join(call.args[0] for call in ctx.register_hook.call_args_list)}]')
         self.context.assert_called_once()
 
     def test_entrypoint_writer_admission_releases_capacity_if_start_fails(self):

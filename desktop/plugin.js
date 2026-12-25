@@ -34,6 +34,7 @@ const reasons = new Map(Object.entries({
   no_finding: 'the agent saw nothing worth saving',
   trivial_turn: 'short message without findings',
   user_opt_out: 'you asked not to save it',
+  opt_out_unclear: 'unclear which reply you asked not to save, so nothing was taken from this one',
   agent_message: 'message from another agent',
   runtime_notice: 'notice from Hermes itself',
   privacy_skip: 'held back by the privacy filter',
@@ -667,7 +668,8 @@ function savingRows(delivery, link = (_url, text) => text) {
   return [['Last saved', success ? link(success.url, localActivityTime(success.time)) : 'Nothing recorded yet'],
     ['Last save error', saveError(delivery.last_failure)], ['Waiting to be saved', delivery.waiting],
     ...stuckRow('Overdue', delivery.overdue), ...stuckRow('Declined', delivery.declined),
-    ...(delivery.held ? [['On hold', delivery.held]] : []), ...(delivery.old ? [['Altbestand', delivery.old]] : [])];
+    ...(delivery.held ? [['On hold', delivery.held]] : []), ...(delivery.left_out ? [['Left out', delivery.left_out]] : []),
+    ...(delivery.old ? [['Altbestand', delivery.old]] : [])];
 }
 
 function localActivityTime(timestamp) {

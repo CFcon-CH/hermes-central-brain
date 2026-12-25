@@ -8,6 +8,7 @@ runs exactly that order again, ``CB_RANDOM_RUNS=<number>`` runs more of them.
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from functools import partial
+from itertools import count
 import json
 import os
 import random
@@ -36,8 +37,9 @@ FAULTS = [('search', 'before', 500), ('title', 'before', 500), ('create', 'befor
 USUAL = {'chat': 3, 'session': 4, 'look': 5, 'work': 9, 'clock': 6}
 # Each order has only some of these. With all of them at once, one trouble would hide the other.
 TROUBLES = {'person': 3, 'resend': 2, 'fault': 3, 'index': 1, 'other': 2, 'caught up': 0.2, 'late': 0.5, 'board': 3, 'brain': 1.5,
-            'recorded': 0.5, 'switched': 3, 'back': 0.7}
+            'recorded': 0.5, 'switched': 3, 'back': 0.7, 'set': 2}
 WAITS = (1, 60, 301, 1000, 3700, 6 * 3600 + 1, 25 * 3600, 40 * 24 * 3600)  # The last one is longer than anything was ever kept.
+JUMPS = (-400 * 24 * 3600, -3700, -30, 30, 3700, 400 * 24 * 3600)  # By how much somebody sets the clock.
 KANBAN = ('HERMES_KANBAN_TASK', 'HERMES_KANBAN_RUN_ID', 'HERMES_KANBAN_CLAIM_LOCK')
 CARD_STATES = ('todo', 'ready', 'scheduled', 'blocked', 'triage', 'done', 'archived')
 EDITS = {'remove': lambda rows: rows.pop(0), 'replace': lambda rows: rows[0].__setitem__(1, 'Somebody wrote another finding here.'),
@@ -88,6 +90,8 @@ class Participant(threading.Thread):
 
 
 class RandomOrderCase(BrainCase):
+    hook_runs = 0.8  # How often the plugin is told which message starts a turn.
+
     def setUp(self):
         case = self
 
@@ -139,7 +143,8 @@ class RandomOrderCase(BrainCase):
         self.expected, self.declined, self.attempts, self.sessions = {}, set(), {}, 0
         self.old, self.old_pages, self.late, self.listed = None, 0, [], 0
         self.taken = {}  # The findings of the packages an older version took over, by key. They belong to the list.
-        self.transcript, self.told, self.hermes = [], [], '1.1'
+        self.transcript, self.told, self.hermes, self.latest = [], [], '1.1', 0  # ``latest``: the furthest the clock ever was.
+        self.numbers = count()  # Of the messages.
         self.away, self.archived = None, None  # What is gone of the second board: ``(where it is, where it belongs, its name)``.
         self.note_away = None  # The note at the old place of the archived one.
         self.brain_away, self.brain_moves, self.refusals = None, 0, set()
@@ -357,16 +362,23 @@ class RandomOrderCase(BrainCase):
             row.pop('_turn_token', None)  # The chat is loaded from the store again.
 
         def add(role, content, **more):
-            rows.append({'role': role, 'content': content, 'timestamp': self.now} | more | (
+            rows.append({'role': role, 'content': content, 'timestamp': self.now, 'message_uid': f'message {next(self.numbers)}'} | more | (
                 {'_turn_token': session} if self.hermes == '1.1' else {}))
 
+        # What an earlier reply left behind counts only if nobody can tell any more where this one begins.
+        earlier = any(OPT_OUT in row['content'] for row in rows if self.is_interjection(row))
+        known = rng.random() < self.hook_runs or self.hermes == '1.1'
+        add('user', rng.choice(('{}', '[Fri 2026-12-25 15:00] {}', '[Fri 2026-12-25 15:00] {}\n\n[Note: a notice of the host.]')).format(ASK))
         host = {'agent': module('agent'), 'agent.message_metadata': module('agent.message_metadata', current_turn_token=lambda: session)}
         with patch.dict(sys.modules, host if self.hermes == '1.1' else {}):
+            if known:
+                self.before_turn(session, rows)
+            self.now += 1
             self.chat.start(session, bool(self.off), user=ASK)
-        add('user', rng.choice(('{}', '[Fri 2026-12-25 15:00] {}', '[Fri 2026-12-25 15:00] {}\n\n[Note: a notice of the host.]')).format(ASK),
-            timestamp=self.now - 1)
         for kind in rng.choices(('steer', 'redirect', 'compression'), (3, 3, 1), k=rng.choice((0, 0, 1, 2, 3))):
             self.now += 1
+            if 'set' in self.events and rng.random() < 0.3:
+                self.set_clock(rng)
             text = rng.choice((CALM, CALM, OPT_OUT))
             if kind == 'compression':
                 self.chat.overhear(list(rows))
@@ -391,10 +403,26 @@ class RandomOrderCase(BrainCase):
         self.chat.sync(session, user, reply, list(rows))
         key = auto.KEY_PREFIX + auto._hash((auto._hash(('scope', session)), findings))
         accepted = key in [row[0] for row in self.outbox.unsaved()]
-        self.assertEqual(accepted, not self.off and OPT_OUT not in said, 'What the user said about this reply, and only about this one')
-        self.assertEqual(self.told, ['user_opt_out'] * (OPT_OUT in said and not self.off))
+        doubtful = earlier and not known
+        self.assertEqual(accepted, not self.off and OPT_OUT not in said and not doubtful,
+                         'What the user said about this reply, and only about this one')
+        # On Hermes 1.0 nobody can tell either what was said after a compression.
+        reasons = {'user_opt_out'} if self.hermes == '1.1' else {auto.OPT_OUT_UNCLEAR} if not known else {'user_opt_out', auto.OPT_OUT_UNCLEAR}
+        self.assertEqual(len(self.told), (OPT_OUT in said or doubtful) and not self.off)
+        self.assertLessEqual(set(self.told), reasons)
         if accepted:
             self.expected[key] = tuple(texts)
+
+    @staticmethod
+    def is_interjection(row):
+        return 'display_kind' in row or 'api_content' in row
+
+    def before_turn(self, session, rows):
+        auto.pre_turn(session_id=session, conversation_history=list(rows))
+
+    def set_clock(self, rng):
+        self.latest = max(self.latest, self.now)
+        self.now += rng.choice(JUMPS)
 
     def leave_behind(self, rng):
         """A card of an older version, whose outbox forgot its text. Its page may be there, and known to the search or not."""
@@ -601,6 +629,8 @@ class RandomOrderCase(BrainCase):
             self.meddle(rng.choice(cards), rng.choice(('done', 'done', 'archived', 'blocked', 'ready', 'triage', 'delete', 'edit', 'edit', *EDITS)))
         elif event == 'clock':
             self.time_passes(rng.choice(WAITS))
+        elif event == 'set':
+            self.set_clock(rng)
         elif event == 'fault' and len(self.cloud.faults) < 2:
             kind, moment, status = rng.choice(FAULTS)
             self.cloud.faults.append((kind, moment, WireError(status)))
@@ -693,9 +723,12 @@ class RandomOrderCase(BrainCase):
         self.settle()
 
     def settle(self):
-        """Nobody disturbs any more. First only the clock runs, then ordinary days follow, and then a person sends what is left."""
+        """Nobody disturbs any more. First only the clock runs, then ordinary days follow, and then a person sends what is left.
+
+        If somebody set it back, it first has to come to where it was: what is due then stays due then.
+        """
         self.cloud.faults.clear()
-        self.time_passes(watch.LONGEST_WAIT + 1)
+        self.time_passes(max(0, self.latest - self.now) + watch.LONGEST_WAIT + 1)
         self.alone('look', self.look)
         self.everything_overdue_is_listed()
         self.lagging = False

@@ -359,6 +359,7 @@ class CentralBrain(MemoryProvider):
                 'last_saved': success['time'] if success else 'nothing recorded yet',
                 'last_save_error': f"{failure['time']} ({failure['reason']})" if failure else 'none recorded',
                 'on_hold': saving['held'] or 'nothing',
+                'left_out': saving['left_out'] or 'nothing',
                 'old_handoffs': saving['old'] or 'none open',
                 'overdue': ', '.join(f"{row['card']} ({row['reason']})" for row in saving['overdue']) or 'none known',
                 'declined': ', '.join(f"{row['card']} ({row['reason']})" for row in saving['declined']) or 'none known'}
@@ -461,6 +462,7 @@ def register(ctx):
         from hermes_cli.plugins import PluginContext, PluginManifest, get_plugin_manager
         native = PluginContext(PluginManifest(name=NAME, key=NAME), get_plugin_manager())
         llm, side_question = native.llm, native.side_question
+    ctx.register_hook('pre_llm_call', auto_observe.pre_turn)
     ctx.register_hook('post_llm_call', partial(auto_observe.post_turn, side_question))
     ctx.register_hook('pre_tool_call', delivery.gate)
     ctx.register_tool(brain_publication.TOOL, NAME, brain_publication.SCHEMA, brain_publication.handle,

@@ -436,14 +436,19 @@ def native_interjection(provider):
     def queued():
         return len(provider._collection.outbox.unsaved())
 
-    before = queued()
+    before, rows = queued(), []
     for number, (kind, text, kept) in enumerate((('steer', 'Bitte nichts davon speichern.', 0), ('redirect', 'Bitte nichts davon speichern.', 0),
                                                  ('steer', 'Please keep the response brief.', 1), ('redirect', 'Please keep the response brief.', 1))):
         agent = SimpleNamespace(_strip_think_blocks=lambda shown: shown, _current_streamed_assistant_text='Half a rep')
-        # The order of the host: first the token of the turn, if this version has one, then the hook, then the rows.
+        # The order of the host: the token of the turn, if this version has one, the first message, both hooks, then the rows. The
+        # chat goes on, so the opt-outs of the first two turns are still there in the last two.
         getattr(message_metadata, 'begin_turn_token', lambda _agent: None)(agent)
+        message_metadata.append_message(rows, {'role': 'user', 'content': QUERY})
+        invoke_hook('pre_llm_call', session_id=SESSION, user_message=QUERY, conversation_history=list(rows), is_first_turn=not number,
+                    model='fixture', platform='cli')
         provider._collection.start(SESSION, False, user=QUERY)
-        rows = [{'role': 'user', 'content': QUERY}, {'role': 'assistant', 'content': None, 'tool_calls': []}, {'role': 'tool', 'content': 'Done.'}]
+        for row in ({'role': 'assistant', 'content': None, 'tool_calls': []}, {'role': 'tool', 'content': 'Done.'}):
+            message_metadata.append_message(rows, row)
         if kind == 'steer':
             rows.append(steer_user_row(text))
         else:
@@ -452,6 +457,8 @@ def native_interjection(provider):
                     assistant_response=f'Done.\n\n[obs]\nmeasured: The fixture run number{number} finished without a warning.\n[/obs]')
         before += kept
         assert queued() == before, (kind, text, queued(), before)
+        if not kept:
+            assert provider._collection.record.call_args.args[-1] == 'user_opt_out', 'The host has shown where the turn begins'
     print('Native interjections: an opt-out by steer or redirect keeps the finding out of the outbox, an ordinary one does not')
 
 
