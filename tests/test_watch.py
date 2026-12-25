@@ -417,6 +417,16 @@ class SwitchedOffTest(WatchCase):
         self.succeed(card, count=2)
         self.assertEqual((self.status()['waiting'], self.check(), len(self.cloud.created()), len(self.hand_off_cards())), (0, '', 3, 2))
 
+    def test_profile_whose_settings_nobody_can_read_is_not_taken_for_switched_off(self):
+        self.queue()
+        self.now += watch.LONGEST_WAIT + 1
+        with patch.object(watch, 'observing', return_value=None):
+            self.assertEqual((self.held(), [reason for _, reason in self.overdue()]), (None, ['no_card']))
+            sent, (left,) = watch.resend()
+            self.assertEqual((sent, left[:6], self.hand_off_cards()), ([], 'Paket ', []), 'In doubt nothing is sent')
+        self.boundary()
+        self.assertEqual(len(self.hand_off_cards()), 1)
+
     def test_card_whose_note_is_missing_goes_on_and_gets_no_second_one(self):
         """From the review: switched off right after the card was created, its finding was declined for good."""
         for begun in (False, True):
@@ -1008,6 +1018,18 @@ class OldHandoffTest(WatchCase):
         self.older_version_runs(off=True)
         self.record_old()
         self.assertEqual((self.old(), len(old_handoffs.load(self.path))), ('2 ohne Ergebnis', 1))
+
+    def test_board_with_a_damaged_note_is_still_one_in_use(self):
+        """Else the way back would not hold its cards, and an older version could start them."""
+        side = self.side_board()
+        self.queue()
+        self.boundary(side)
+        for damaged in ('', '{', '[]', 'archived'):
+            (side.parent / 'board.json').write_text(damaged, encoding='utf-8')
+            self.assertEqual(old_handoffs.boards(self.root), ([self.board.path, side], []))
+        self.go_back()
+        (card,) = self.on(side, self.hand_off_cards)
+        self.assertEqual(self.on(side, self.board.task, card['id']).status, 'scheduled')
 
     def test_way_back_does_not_reopen_what_was_declined(self):
         card = self.card(*FINDINGS[:2])
