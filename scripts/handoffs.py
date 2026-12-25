@@ -186,6 +186,7 @@ def record(home):
             if card[2] in aside:  # Never the text of the card, if there is a better one.
                 text = aside[card[2]]['paket']
                 results = _results(book, card[2], text)
+                known.add(card[2])  # Once, also if its board was gone for a while and there is a second card on another one.
             listed.append(dict(zip(old_handoffs.RECORDED, (*card[:4], text))) | {'results': results})
     old_handoffs.save(path, listed)
     print(f'Recorded: {len(listed)} hand-off(s) of an older version, {sum(map(old_handoffs.without_result, listed))} finding(s) '

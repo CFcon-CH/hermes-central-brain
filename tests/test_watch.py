@@ -992,6 +992,23 @@ class OldHandoffTest(WatchCase):
                     self.assertEqual((len(listed), listed[key]['text'], listed[key]['results']), (2, original, [None, None]))
                     self.assertIn('0 finding(s) without a result', self.go_back(), 'They belong to the list now')
 
+    def test_way_back_counts_a_package_once_although_it_has_a_card_on_two_boards(self):
+        side = self.side_board()
+        self.queue(*FINDINGS[:2])
+        self.boundary(side)
+        kept = side.rename(self.root / 'kept.db')
+        side.parent.rename(self.root / 'kept folder')
+        (again,), _ = watch.resend()
+        (self.root / 'kept folder').rename(side.parent)
+        kept.rename(side)
+        first, = self.on(side, self.hand_off_cards)
+        self.assertEqual(self.on(side, self.board.task, first['id']).idempotency_key, self.board.task(again).idempotency_key)
+        self.assertEqual(self.status()['waiting'], 2)
+        self.assertIn('2 finding(s) without a result', self.go_back())
+        self.older_version_runs(off=True)
+        self.record_old()
+        self.assertEqual((self.old(), len(old_handoffs.load(self.path))), ('2 ohne Ergebnis', 1))
+
     def test_way_back_does_not_reopen_what_was_declined(self):
         card = self.card(*FINDINGS[:2])
         self.worker(card, self.decline)
