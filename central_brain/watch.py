@@ -14,7 +14,7 @@ from typing import NamedTuple
 
 from . import activity, auto_observe, delivery, old_handoffs
 from .onboarding import SetupError
-from .profile_setup import configured, memory_config
+from .profile_setup import memory_config, observing
 
 OVERDUE_HOURS = 'central_brain_overdue_hours'  # Below ``memory`` in the profile's config.yaml.
 LONGEST_WAIT = 6 * 3600  # Unless the owner sets another number of hours.
@@ -52,6 +52,7 @@ class _View(NamedTuple):
     keys: set  # Every hand-off there is a trace of: a key in any outbox or in the ledger, or a card on any board.
     unread: dict  # The boards that are gone or cannot be read, with their names.
     brain: bool  # Whether the profile that keeps the results is there. Without it nobody can tell what is saved.
+    held: set  # The packages that never got a card and get none now, because their profile has Auto-Observe switched off.
 
 
 def _look():
@@ -64,8 +65,10 @@ def _look():
     for card in found:
         if Path(card.board) not in archived:  # Nothing starts a card there, so for its package it is gone.
             cards.setdefault(card.key, card)
+    off = {home for home in {package.home for package in packages.values()} if observing(home) is False}
+    held = {key for key, package in packages.items() if package.home in off and not package.board and key not in cards}
     return _View(packages, cards, keys | {card.key for card in found}, {str(board): old_handoffs.name(board, home) for board in unread},
-                 old_handoffs.there(delivery.old_list().parent))
+                 old_handoffs.there(delivery.old_list().parent), held)
 
 
 def _waiting(packages):
@@ -94,6 +97,8 @@ def _overdue(view):
             card.status in ('blocked', 'triage') or (card.status == 'scheduled' and card.until is None))
         if not view.brain:
             reason = BRAIN_GONE
+        elif package.key in view.held:
+            continue  # On purpose, however long. It has a line of its own.
         elif card is None and package.board:
             reason = BOARD_UNREAD if package.board in view.unread else CARD_GONE
         elif card is not None and card.status in CLOSED:
@@ -106,6 +111,18 @@ def _overdue(view):
             continue
         rows.append({'card': _name(package.key, view.cards), 'findings': len(states), 'reason': reason, 'since': _iso(package.since)})
     return rows
+
+
+def _held(view):
+    """One line about what is on hold, None if nothing is."""
+    held = [package for package in _waiting(view.packages) if package.key in view.held and view.brain]
+    if not held:
+        return None
+    count = sum(len(package.waiting) for package in held)
+    profiles = {package.home.name if package.home.parent.name == 'profiles' else 'default' for package in held}
+    since = datetime.fromtimestamp(held[0].since).strftime('%d.%m.%Y')
+    return (f'{count} angehalten, Auto-Observe ist aus (Profil {", ".join(sorted(profiles))}, seit {since}). '
+            'Beim Wiedereinschalten werden sie gesendet.')
 
 
 def _old(view):
@@ -131,9 +148,9 @@ def _old(view):
 
 
 def check():
-    """The reminder for the owner's chat, empty if nothing is overdue. It comes back with every run until that is so."""
+    """The reminder for the owner's chat, empty if nothing is overdue or on hold. It comes back with every run until that is so."""
     view = _look()
-    rows, old, lines = _overdue(view), _old(view), []
+    rows, held, old, lines = _overdue(view), _held(view), _old(view), []
     if rows:
         reasons, count = defaultdict(list), sum(row['findings'] for row in rows)
         for row in rows:
@@ -142,17 +159,7 @@ def check():
                  *[f'- {reason}: {", ".join(names[:10])}' + (f' und {len(names) - 10} weitere' if names[10:] else '')
                    for reason, names in reasons.items()],
                  'Zuerst die Ursache beheben, dann alles erneut senden: hermes central-brain resend']
-    return '\n'.join(lines + (['Altbestand: ' + old] if old else []))
-
-
-def _may_hand_over(package):
-    """Without a card so far, a package still needs the opt-in of its own profile, as in a session."""
-    from hermes_constants import get_hermes_home
-
-    try:
-        return package.home.resolve() == get_hermes_home().resolve() and configured()[0].features.auto_observe is True
-    except (SetupError, OSError):
-        return False
+    return '\n'.join(lines + (['Central Brain: ' + held] if held else []) + (['Altbestand: ' + old] if old else []))
 
 
 def _send(package, card):
@@ -180,7 +187,8 @@ def resend():
     for package in _waiting(view.packages):
         # A board that is there but cannot be read may still have the card. Without the brain profile nobody could work on one.
         blocked = not view.brain or package.board in view.unread and old_handoffs.there(Path(package.board))
-        if not blocked and (package.key in view.cards or package.board or _may_hand_over(package)):
+        # A new card needs Auto-Observe to be on in the profile of the package, as in a session.
+        if not blocked and (package.key in view.cards or observing(package.home)):
             book.release(package.key)
             sent.append(_send(package, view.cards.get(package.key)))
         else:
@@ -198,7 +206,8 @@ def status(target):
         return _status(target)
     except Exception:
         _logger.warning('Central Brain watch: status_unavailable')
-        return {'state': 'unknown', 'waiting': None, 'last_success': None, 'last_failure': None, 'overdue': [], 'declined': [], 'old': None}
+        return {'state': 'unknown', 'waiting': None, 'last_success': None, 'last_failure': None, 'overdue': [], 'declined': [], 'held': None,
+                'old': None}
 
 
 def _status(target):
@@ -217,4 +226,4 @@ def _status(target):
             'overdue': overdue,
             'declined': [{'card': _name(row['key'], view.cards), 'reason': 'declined_' + row['reason'], 'time': _iso(row['at'])}
                          for row in book.declined(time.time() - DECLINED_SHOWN)],
-            'old': _old(view)}
+            'held': _held(view), 'old': _old(view)}

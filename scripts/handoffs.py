@@ -123,7 +123,8 @@ def record(home):
     cards = [card[:5] for card in found]
     present, book = {card[2] for card in cards}, delivery.Ledger(brain)
     if queued & present:
-        raise NotSafe('a card was created, but its outbox has not noted that yet. Start the installed version once more, stop it and repeat')
+        raise NotSafe('a card was created, but its outbox has not noted that yet. Start the installed version once more, with Auto-Observe '
+                      'switched on, stop it and repeat')
     gone |= {key: _gone(key) for key in book.known() - kept}
     if unread:  # The card of such a key may be there, and with it its text. Until then it is reported as not listed.
         gone = {}
@@ -146,7 +147,8 @@ def check(home):
     for outbox in outboxes(home):
         missing = set(rows(outbox, 'SELECT key FROM packages WHERE payload IS NOT NULL')) - cards
         if missing:
-            raise NotSafe(f'{len(missing)} package(s) in {outbox} have no card, an older version would create one')
+            raise NotSafe(f'{len(missing)} package(s) in {outbox} have no card, an older version would create one or, with Auto-Observe '
+                          'switched off, drop the text. Switch it on, run "hermes central-brain resend" and repeat')
     left = [f'{card} ({status}{", timed" if until else ""})' for board in boards(home) for card, status, until in loose(board)]
     if left:
         raise NotSafe('an older version could take over: ' + ', '.join(left))

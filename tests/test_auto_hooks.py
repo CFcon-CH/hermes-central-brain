@@ -8,12 +8,14 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from central_brain import auto_observe as auto, delivery
+from central_brain import auto_observe as auto
 from central_brain.contracts import ConfigV2
 from central_brain.onboarding import SetupError
 from test_auto_observe import SUBSTANTIAL, FINDING, candidate
 from test_host_integration import module
 from test_writer import CFG
+
+OPT_OUT = 'Bitte nichts davon speichern.'
 
 
 class CollectionTest(unittest.TestCase):
@@ -48,33 +50,72 @@ class CollectionTest(unittest.TestCase):
         self.assertNotIn(b'Velvet Umbrella', auto.Outbox(self.home).path.read_bytes())
         self.record.assert_called_once_with('auto_observe', 'handed_over', 'kanban_created')
 
-    def test_opt_out_discards_pending_candidate_even_without_a_brain_profile(self):
+    def test_switched_off_keeps_the_pending_candidate_and_hands_it_over_once_it_is_on_again(self):
         self.turn.sync('session', SUBSTANTIAL, candidate())
         self.enabled = False
-        self.turn.flush(self.create)
-        self.assertEqual(self.turn.outbox.unsaved(), [])
+        for _ in range(2):
+            self.turn.flush(self.create)
+        self.turn.sync('while off', SUBSTANTIAL, candidate())
+        self.create.assert_not_called()
+        self.record.assert_not_called()
+        (_, _, body, _, _), = self.turn.outbox.unsaved()
         self.enabled = True
-        self.turn.flush(self.create)
-        self.create.assert_not_called()
+        for _ in range(2):
+            self.turn.flush(self.create)
+        self.create.assert_called_once()
+        self.assertEqual(self.create.call_args.args[1], body)
 
-    def test_package_withdrawn_right_before_a_crash_gets_no_card_after_opting_in_again(self):
-        (self.home / 'profiles' / 'brain').mkdir(parents=True)
-        self.turn.sync('opted-out', SUBSTANTIAL, candidate())
-        with patch.object(auto.Outbox, 'forget', side_effect=OSError('crash')), self.assertRaises(OSError):
-            delivery.withdraw(self.turn.outbox)
-        self.assertEqual(len(self.turn.outbox.unsaved()), 1, 'The result is stored, the text is still there')
-        self.turn.flush(self.create)
-        self.create.assert_not_called()
-        self.assertEqual(self.turn.outbox.unsaved(), [])
+    def rows(self, *said, start=SUBSTANTIAL):
+        """A turn as Hermes hands it over: what a person writes meanwhile is a row of its own, behind a tool result or a broken-off reply."""
+        yield {'role': 'user', 'content': start}
+        for kind, text in said:
+            yield {'role': 'assistant', 'content': None, 'tool_calls': []}
+            yield {'role': 'tool', 'content': 'Done, but do not save.'}
+            yield {'role': 'user', 'content': text} | {
+                'steer': {'content': f'[OUT-OF-BAND USER MESSAGE - fixture]\n{text}\n[/OUT-OF-BAND USER MESSAGE]', 'display_kind': 'steer'},
+                'redirect': {'api_content': f'{auto._REDIRECT}\nbroken off\n\n{text}'}, 'notice': {}}[kind]
+        yield {'role': 'assistant', 'content': candidate()}
+
+    def test_opt_out_during_the_turn_keeps_the_finding_out_of_the_outbox(self):
+        """Only the first message of a turn was looked at."""
+        calm = 'Please keep it brief.'
+        for name, said, before, expected in (
+                ('steer', [('steer', OPT_OUT), ('steer', calm)], [], 'user_opt_out'), ('redirect', [('redirect', OPT_OUT)], [], 'user_opt_out'),
+                ('nothing special', [('steer', calm), ('redirect', calm)], [], None),
+                ('said in an earlier turn', [('steer', calm)], [*self.rows(('steer', OPT_OUT), start='An earlier message.')], None),
+                ('behind a notice that only contains the first message', [('steer', OPT_OUT), ('notice', f'Go on: {SUBSTANTIAL} Go on.')], [],
+                 'user_opt_out')):
+            for hook in ('post_turn', 'sync'):
+                with self.subTest(name=name, hook=hook):
+                    self.record.reset_mock()
+                    self.turn.start(name + hook, False, user=SUBSTANTIAL)
+                    messages = before + list(self.rows(*said))
+                    if hook == 'post_turn':
+                        auto.post_turn(None, session_id=name + hook, user_message=SUBSTANTIAL, assistant_response=candidate(),
+                                       conversation_history=messages)
+                    else:
+                        self.turn.sync(name + hook, SUBSTANTIAL, candidate(), messages)
+                    self.assertEqual([call.args[2] for call in self.record.call_args_list], [expected] * bool(expected))
+        self.assertEqual(len(self.turn.outbox.unsaved()), 4)
+
+    def test_opt_out_during_the_turn_survives_the_compression_of_the_transcript(self):
+        ask = Mock(return_value=candidate())
+        self.turn.start('session', False, user=SUBSTANTIAL)
+        self.turn.overhear(list(self.rows(('steer', OPT_OUT))))
+        self.turn.overhear([{'role': 'user', 'content': 'A summary of the turn so far.'}])
+        auto.post_turn(ask, session_id='session', user_message=SUBSTANTIAL, assistant_response='No marker', side_question_token='lease',
+                       conversation_history=[{'role': 'user', 'content': 'A summary of the turn so far.'}])
+        self.record.assert_called_once_with('auto_observe', 'skipped', 'user_opt_out')
+        ask.assert_not_called()
+        self.assertFalse(self.turn.outbox.path.exists())
+        self.turn.start('session', False, user=SUBSTANTIAL)
+        self.post(None, candidate())
+        self.assertEqual(len(self.turn.outbox.unsaved()), 1, 'It was said about that turn, not about the next one')
 
     def test_opt_out_with_no_queue_does_not_create_a_file(self):
         self.enabled = False
         self.turn.flush(self.create)
         self.assertFalse(self.turn.outbox.path.exists())
-
-    def test_explicit_opt_out_without_outbox_does_not_create_one(self):
-        delivery.withdraw(auto.Outbox(self.home))
-        self.assertFalse(auto.Outbox(self.home).path.exists())
 
     def test_unreadable_state_defers_without_discarding_pending_candidate(self):
         self.turn.sync('session', SUBSTANTIAL, candidate())
@@ -165,10 +206,10 @@ class CollectionTest(unittest.TestCase):
         self.create.assert_called_once()
         self.assertTrue(self.turn.outbox.queued(self.turn._scope(self.board)))
 
-    def test_purged_snapshot_is_not_delivered_after_reenable(self):
+    def test_package_that_somebody_else_handed_over_meanwhile_is_not_delivered_again(self):
         self.turn.sync('first', SUBSTANTIAL, candidate())
         self.turn.sync('second', SUBSTANTIAL, candidate())
-        self.create.side_effect = lambda *_: delivery.withdraw(self.turn.outbox)
+        self.create.side_effect = lambda *_: [self.turn.outbox.handed_over(key, self.board) for key, *_ in self.turn.outbox.unsaved()]
         self.turn.flush(self.create)
         self.create.assert_called_once()
 

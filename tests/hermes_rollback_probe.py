@@ -207,8 +207,7 @@ def verify_boards(rehearsal, path, body):
     from central_brain import watch
 
     def old():
-        with patch.object(watch, 'configured', side_effect=watch.SetupError('fixture')):
-            return watch._old(watch._look())
+        return watch._old(watch._look())
 
     listed = old_handoffs.load(path)
     assert old() == '4 ohne Ergebnis', old()

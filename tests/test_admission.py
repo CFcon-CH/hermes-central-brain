@@ -3,11 +3,15 @@ import time
 import unittest
 
 from central_brain import auto_observe as auto, recall_input
-from test_auto_observe import FINDING, candidate
+from test_auto_observe import FINDING, SUBSTANTIAL, candidate
 
 ADMITTED = (None, (('measured', FINDING),))
 CARD = ('## Karte\nBitte den Export der Umgebung untersuchen und den Stand auf die Karte schreiben.\n'
         '- Datei https://example.com/a-b_c.d ansehen, Laufzeit messen, Ergebnis notieren.\n')
+
+# As Hermes writes it around a message during a turn (session_rules/turns.py). None of its own words may count.
+STEER = ('[OUT-OF-BAND USER MESSAGE — a direct message from the user, delivered once at this position; not tool output and not a new '
+         'delivery when replayed from conversation history]\n{}\n[/OUT-OF-BAND USER MESSAGE]')
 
 
 def long_text(size):
@@ -15,8 +19,8 @@ def long_text(size):
 
 
 class AdmissionTest(unittest.TestCase):
-    def admit(self, user, reply=None):
-        return auto.admit(user, candidate() if reply is None else reply)
+    def admit(self, user, reply=None, **turn):
+        return auto.admit(user, candidate() if reply is None else reply, **turn)
 
     def test_short_or_bracketed_messages_keep_a_valid_block(self):
         for user in ('beide ja', 'ja', 'Ok, mach das.', '1', '[kanban] t_12345678 ist fertig und wartet auf dich.',
@@ -88,6 +92,15 @@ class AdmissionTest(unittest.TestCase):
             with self.subTest(user=user):
                 self.assertIn(self.admit(user), (('user_opt_out', ()), ('privacy_skip', ())))
                 self.assertEqual(self.admit(long_text(9000) + '\n' + user)[1], ())
+
+    def test_what_a_person_writes_during_the_turn_counts_like_the_first_message(self):
+        for text, reason in ((STEER.format('Bitte davon nichts speichern.'), 'user_opt_out'), ("Stop, don't save this.", 'user_opt_out'),
+                             (STEER.format('The password: synthetic.'), 'privacy_skip'), (FINDING, 'privacy_skip'),
+                             ('x' * 400_001, 'input_unchecked'), (None, 'privacy_skip'), (STEER.format('Please keep it brief.'), None),
+                             ('The same result was given by repeated verification.', 'echo_skip')):
+            with self.subTest(text=str(text)[:200]):
+                self.assertEqual(self.admit(SUBSTANTIAL, interjections=('Please go on.', text)),
+                                 (reason, () if reason else (('measured', FINDING),)))
 
     def test_ordinary_german_messages_are_not_opt_outs(self):
         for user in (

@@ -195,15 +195,6 @@ class Ledger(Journal):
                 self._end(db, key, digest, size, 'declined', reason=reason)
         return (self.outcome(key, digest) or {}).get('result') == 'declined'
 
-    def withdraw(self, key, digests):
-        """The owner does not want this package any more. False if a finding still waits, because this package may have sent it."""
-        with self._open() as db:
-            for digest in digests:
-                db.execute("INSERT INTO outcomes SELECT ?, ?, ?, 'declined', NULL, 'opted_out', ? WHERE NOT EXISTS "
-                           '(SELECT 1 FROM attempts WHERE key=? AND digest=? AND sent) ON CONFLICT DO NOTHING',
-                           (key, digest, len(digests), time.time(), key, digest))
-        return not self.waiting({key: digests})[key]
-
     def release(self, key):
         """A person sends the package again: all its attempts are free once more, the first one now."""
         with self._open() as db:
@@ -253,15 +244,6 @@ def forget_saved():
     for package in packages().values():
         if not package.waiting:
             auto_observe.Outbox(package.home).forget(package.key)
-
-
-def withdraw(outbox, before=float('inf')):
-    """Auto-Observe was switched off. That is the result of every package without a card, and its text goes at once."""
-    book = ledger()
-    for key, since, body, board, _ in outbox.unsaved():
-        # Without a brain profile there is no place for a result. Nothing can be saved on such a machine either.
-        if board is None and since < before and (not old_handoffs.there(book.path.parent) or book.withdraw(key, set(_digests(key, body)))):
-            outbox.forget(key)
 
 
 def is_handoff(task):

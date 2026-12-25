@@ -103,7 +103,7 @@ class CentralBrain(MemoryProvider):
         if self._collection is not None and isinstance(session_id, str) and 0 < len(session_id) <= 512:
             if turn_author is None or (isinstance(turn_author, dict) and (
                     not turn_author.get('is_bot') or self._board_run(turn_author.get('id')))):
-                self._collection.sync(session_id, user_content, assistant_content)
+                self._collection.sync(session_id, user_content, assistant_content, messages)
         config, scope = self.config, self.scope
         if (config is None or scope is None or not self._active() or not config.write_enabled or self._writer_complete is None
                 or not isinstance(session_id, str) or not 0 < len(session_id) <= 512):
@@ -194,7 +194,7 @@ class CentralBrain(MemoryProvider):
             board_run = author_is_bot and self._board_run(author_id)
             skip = (author_is_bot and not board_run) or not self._collect_enabled()
             # A worker's own turn is collected, but never costs an extra model call.
-            self._collection.start(self._mirror_session, skip, nudge=not board_run)
+            self._collection.start(self._mirror_session, skip, nudge=not board_run, user=message)
             if not skip:
                 self._flush_observations(spawn=spawn_context_thread)
         if self._recall is not None:
@@ -288,6 +288,8 @@ class CentralBrain(MemoryProvider):
             self._recall.switch(new_session_id)
 
     def on_pre_compress(self, messages):
+        if self._collection is not None:
+            self._collection.overhear(messages)
         self._flush_observations()
         return ''
 
@@ -317,7 +319,7 @@ class CentralBrain(MemoryProvider):
         return auto_observe.collect_here()
 
     def _collection_state(self):
-        """False is an explicit opt-out; None defers without dropping any briefs."""
+        """False: switched off by the owner. None: nobody can tell just now. Neither drops a brief."""
         bound = self.config
         assert bound is not None
         try:
@@ -356,6 +358,7 @@ class CentralBrain(MemoryProvider):
                 'saving': SAVING[saving['state']], 'observations_waiting': 'unknown' if saving['waiting'] is None else saving['waiting'],
                 'last_saved': success['time'] if success else 'nothing recorded yet',
                 'last_save_error': f"{failure['time']} ({failure['reason']})" if failure else 'none recorded',
+                'on_hold': saving['held'] or 'nothing',
                 'old_handoffs': saving['old'] or 'none open',
                 'overdue': ', '.join(f"{row['card']} ({row['reason']})" for row in saving['overdue']) or 'none known',
                 'declined': ', '.join(f"{row['card']} ({row['reason']})" for row in saving['declined']) or 'none known'}

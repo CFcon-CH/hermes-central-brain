@@ -178,10 +178,10 @@ class BrainCase(unittest.TestCase):
         }))
         self.enterContext(patch.dict(os.environ, {name: '' for name in (
             'HERMES_KANBAN_TASK', 'HERMES_KANBAN_RUN_ID', 'HERMES_KANBAN_CLAIM_LOCK')}))
-        self.memory = {}
+        self.memory, self.off, self.recorded = {}, set(), []  # ``off``: the profile folders with Auto-Observe switched off.
         self.enterContext(patch.object(watch, 'memory_config', side_effect=lambda: self.memory))
-        for user in (brain, watch):
-            self.enterContext(patch.object(user, 'configured', side_effect=lambda: (self.cloud.config, self.generation)))
+        self.enterContext(patch.object(watch, 'observing', side_effect=lambda home: home not in self.off))
+        self.enterContext(patch.object(brain, 'configured', side_effect=lambda: (self.cloud.config, self.generation)))
         self.enterContext(patch.object(brain, 'profile_client', side_effect=lambda binding, *, is_current, suspend:
                                        self.cloud.client(is_current=is_current, suspend=suspend)))
         self.record_old()
@@ -234,6 +234,14 @@ class BrainCase(unittest.TestCase):
         cards = []
         self.outbox.flush('scope', lambda key, body: cards.append(auto.create_card(key, body)), self.board.path)
         return cards
+
+    def boundary(self, board=None):
+        """The end of a session of the default profile, with the collection of the plugin: it lets go, hands over or holds."""
+        board = board or self.board.path
+        collection = auto.Collection(self.root, 'fixture', lambda: self.root not in self.off, lambda *entry: self.recorded.append(entry),
+                                     board=lambda: board)
+        with patch.object(collection, '_scope', return_value='scope'), patch.object(self, 'profile', 'default'):
+            auto.Collection._flush.__wrapped__(collection, None)  # Without the guard that hides an unexpected error from Hermes.
 
     def card(self, *texts, key='a'):
         """A package that has just reached the board."""

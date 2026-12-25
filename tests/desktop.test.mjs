@@ -237,16 +237,18 @@ test('the status chip shows connection and activity, opens the setup page, and f
 const saved = { time: activityTime, page_id: '42', url: observation.url };
 const saveError = { time: activityTime, reason: 'incomplete_search' };
 const shown = localTime.format(new Date(activityTime));
-const nothing = { overdue: [], declined: [], old: null };
+const nothing = { overdue: [], declined: [], held: null, old: null };
+const held = '2 angehalten, Auto-Observe ist aus (Profil default, seit 24.12.2026). Beim Wiedereinschalten werden sie gesendet.';
 const stuck = (count) => Array.from({ length: count }, (_, index) => ({ card: `t_${index}`, findings: 1, reason: 'card_closed', since: activityTime }));
 for (const [state, delivery, connection, color, lines] of [
   ['ok', { state: 'ok', waiting: 0, last_success: saved, last_failure: null, ...nothing,
     declined: [{ card: 't_9', reason: 'declined_not_durable', time: activityTime }], old: '4 ohne Ergebnis' }, 'Connected', 'var(--ui-success)',
     [`Last saved: ${shown}`, 'Last save error: None recorded', 'Waiting to be saved: 0',
       'Declined: t_9 (the brain judged it not durable)', 'Altbestand: 4 ohne Ergebnis']],
-  ['waiting', { state: 'waiting', waiting: 2, last_success: saved, last_failure: saveError, ...nothing }, 'Connected', 'var(--ui-success)',
+  ['waiting', { state: 'waiting', waiting: 2, last_success: saved, last_failure: saveError, ...nothing, held, old: '1 ohne Ergebnis' },
+    'Connected', 'var(--ui-success)',
     [`Last saved: ${shown}`, `Last save error: ${shown} · Confluence returned an incomplete page list (incomplete_search)`,
-      'Waiting to be saved: 2']],
+      'Waiting to be saved: 2', `On hold: ${held}`, 'Altbestand: 1 ohne Ergebnis']],
   ['failing', { state: 'failing', waiting: 57, last_success: null, last_failure: saveError, ...nothing, overdue: stuck(12) },
     'Connected, but saving fails', 'var(--ui-red)',
     ['Last saved: Nothing recorded yet', `Last save error: ${shown} · Confluence returned an incomplete page list (incomplete_search)`,
@@ -308,7 +310,7 @@ test('every reason a turn can end with is shown in words', () => {
   for (const code of ['brief_missing', 'no_finding', 'trivial_turn', 'user_opt_out', 'privacy_skip', 'echo_skip', 'brief_invalid',
     'input_unchecked', 'outbox_unavailable', 'duplicate_or_queue_full', 'expired', 'handoff_deferred', 'handoff_unavailable',
     'kanban_created', 'incomplete_search', 'inventory_limit_reached', 'token_unavailable', 'brain_publication_paused', 'read_unavailable',
-    'timeout', 'not_attempted', 'declined_not_durable', 'declined_out_of_scope', 'declined_opted_out', 'board_unread', 'brain_gone', 'agent_message']) {
+    'timeout', 'not_attempted', 'declined_not_durable', 'declined_out_of_scope', 'board_unread', 'brain_gone', 'agent_message']) {
     assert.match(reasonText(code), /^[A-Za-z].* .*[a-z]$/, code);
     assert.ok(!reasonText(code).includes('_'), code);
   }

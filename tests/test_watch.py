@@ -1,7 +1,7 @@
 """Whatever waits is counted, listed once it is overdue and can be sent again, and the status claims no more than was verified."""
 import argparse
 from contextlib import closing, redirect_stderr, redirect_stdout
-from dataclasses import replace
+from datetime import datetime
 import importlib.util
 import io
 import json
@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from board_fixture import FINDINGS, BrainCase, handoffs
+from board_fixture import FINDINGS, BrainCase, Killed, handoffs
 from central_brain import auto_observe as auto, delivery, old_handoffs, watch
 from central_brain.observation_writer import ObservationError
 from central_brain.service_account import WireError
@@ -20,7 +20,8 @@ from test_host_integration import module
 FAILED_READ = ('search', 'before', WireError(500))
 UNAVAILABLE = ObservationError('publication_journal_unavailable')
 STAT, ITERDIR, CARDS = Path.stat, Path.iterdir, old_handoffs.cards
-NOTHING = {'state': 'unproven', 'waiting': 0, 'last_success': None, 'last_failure': None, 'overdue': [], 'declined': [], 'old': None}
+NOTHING = {'state': 'unproven', 'waiting': 0, 'last_success': None, 'last_failure': None, 'overdue': [], 'declined': [], 'held': None,
+           'old': None}
 CARD_STATES = ('todo', 'ready', 'running', 'scheduled', 'blocked', 'triage', 'done', 'archived')
 
 
@@ -311,31 +312,6 @@ class WaitingTest(WatchCase):
                         self.check()
                     self.assertEqual(self.status()['state'], 'unknown')
 
-    def test_collection_switched_off_is_the_result_of_what_has_no_card(self):
-        sent = self.card(FINDINGS[2], key='b')
-        self.queue(*FINDINGS[:2])
-        with patch.object(delivery.Ledger, '_open', side_effect=UNAVAILABLE), self.assertRaises(ObservationError):
-            delivery.withdraw(self.outbox)
-        self.assertEqual((self.status()['waiting'], len(self.outbox.unsaved())), (3, 2), 'Without a stored result the text stays')
-        delivery.withdraw(self.outbox, before=self.now)
-        self.assertEqual(self.status()['waiting'], 3, 'Not what was accepted afterwards')
-        delivery.withdraw(self.outbox)
-        status = self.status()
-        self.assertEqual((status['waiting'], [row['reason'] for row in status['declined']], status['old']), (1, ['declined_opted_out'] * 2, None))
-        self.assertEqual((len(self.outbox.unsaved()), self.hand_over()), (1, []))
-        self.succeed(sent)
-
-    def test_collection_switched_off_changes_nothing_about_a_write_that_has_begun(self):
-        card = self.card()
-        with self.outbox.transaction() as db:
-            db.execute('DELETE FROM handed_over')  # The session died between the card and its note.
-        self.kill(card, self.publish, 'create', 'after')
-        delivery.withdraw(self.outbox)
-        self.assertEqual((self.status()['waiting'], self.status()['declined'], len(self.outbox.unsaved())), (1, [], 1))
-        self.reclaim(card)
-        self.succeed(card)
-        self.assertEqual((len(self.cloud.created()), self.check()), (1, ''))
-
     def test_changed_card_waits_and_is_sent_with_the_original_text(self):
         card = self.card()
         body = self.board.task(card).body
@@ -403,6 +379,111 @@ class WaitingTest(WatchCase):
                 self.assertEqual(watch.resend(), ([card], []))
                 self.succeed(card)
                 self.assertEqual((len(self.cloud.created()), self.status()['waiting'], self.check()), (1, 0, ''))
+
+
+class SwitchedOffTest(WatchCase):
+    """Auto-Observe is off. What has no card yet stays here and is not sent, it is on hold and in nobody's way."""
+    HELD = '{} angehalten, Auto-Observe ist aus (Profil {}, seit {}). Beim Wiedereinschalten werden sie gesendet.'
+
+    def day(self):
+        return datetime.fromtimestamp(self.now).strftime('%d.%m.%Y')
+
+    def held(self):
+        """What the status and the reminder say, which must be the same."""
+        shown = self.status()['held']
+        self.assertEqual([line for line in self.check().splitlines() if 'angehalten' in line], ['Central Brain: ' + shown] if shown else [])
+        return shown
+
+    def test_what_has_no_card_is_held_however_long_and_sent_once_it_is_on_again(self):
+        sent, since = self.card(FINDINGS[2], key='b'), self.day()
+        self.queue(*FINDINGS[:2])
+        self.off = {self.root}
+        for days in (0, 1, 400):
+            self.now += days * 24 * 3600
+            self.boundary()
+            self.assertEqual((self.held(), self.status()['waiting']), (self.HELD.format(2, 'default', since), 3 - (days > 0)))
+            self.assertEqual((self.overdue(), self.status()['declined'], len(self.hand_off_cards())), ([], [], 1))
+            sent_again, (left,) = watch.resend()
+            self.assertEqual((sent_again, left[:6]), ([sent] if days == 0 else [], 'Paket '))
+            if days == 0:
+                self.succeed(sent)  # What has a card goes on as usual.
+                self.assertEqual(self.status()['state'], 'waiting')
+        self.assertEqual(self.check(), 'Central Brain: ' + self.HELD.format(2, 'default', since), 'Nothing else is wrong')
+        self.off = set()
+        self.assertEqual((self.held(), [reason for _, reason in self.overdue()]), (None, ['no_card']))
+        self.boundary()
+        card = self.hand_off_cards()[-1]['id']
+        self.succeed(card, count=2)
+        self.assertEqual((self.status()['waiting'], self.check(), len(self.cloud.created()), len(self.hand_off_cards())), (0, '', 3, 2))
+
+    def test_card_whose_note_is_missing_goes_on_and_gets_no_second_one(self):
+        """From the review: switched off right after the card was created, its finding was declined for good."""
+        for begun in (False, True):
+            with self.subTest(begun=begun):
+                self.setUp()
+                self.queue()
+                with patch.object(auto.Outbox, 'handed_over', side_effect=Killed), self.assertRaises(Killed):
+                    self.boundary()
+                card, = [row['id'] for row in self.hand_off_cards()]
+                self.off = {self.root}
+                self.boundary()
+                self.assertEqual((self.held(), self.status()['waiting'], self.status()['declined'], len(self.outbox.unsaved())), (None, 1, [], 1))
+                if begun:
+                    self.kill(card, self.publish, 'create', 'after')
+                    self.reclaim(card)
+                    self.boundary()
+                    self.assertEqual((self.status()['waiting'], len(self.outbox.unsaved())), (1, 1))
+                self.off = set()
+                self.boundary()
+                self.assertEqual([row['id'] for row in self.hand_off_cards()], [card])
+                self.assertEqual(self.outbox.queued('scope'), [], 'The note is there now')
+                self.succeed(card)
+                self.assertEqual((len(self.cloud.created()), self.status()['waiting'], self.check()), (1, 0, ''))
+
+    def test_text_stays_while_the_brain_profile_is_gone(self):
+        """From the review: without a place for a result the only text was dropped."""
+        self.queue()
+        kept = self.home.rename(self.root / 'kept')
+        self.off = {self.root}
+        self.boundary()
+        self.assertEqual(([reason for _, reason in self.overdue()], self.held(), len(self.outbox.unsaved())), (['brain_gone'], None, 1))
+        self.assertFalse(self.home.exists())
+        kept.rename(self.home)
+        self.assertEqual((self.held(), self.status()['waiting'], self.status()['old']), (self.HELD.format(1, 'default', self.day()), 1, None))
+        self.off = set()
+        self.boundary()
+        self.succeed(self.hand_off_cards()[0]['id'])
+        self.assertEqual((self.status()['waiting'], self.check()), (0, ''))
+
+    def test_no_command_makes_a_new_card_while_it_is_off(self):
+        card = self.card()
+        self.board.delete(card)
+        self.off = {self.root}
+        sent, (left,) = watch.resend()
+        self.assertEqual((sent, left[:6], self.hand_off_cards(), self.held()), ([], 'Paket ', [], None))
+        self.assertEqual([reason for _, reason in self.overdue()], ['card_gone'], 'A person has to send it, so it is not on hold')
+        self.off = set()
+        (again,), left = watch.resend()
+        self.succeed(again)
+        self.assertEqual((left, self.status()['waiting'], self.check()), ([], 0, ''))
+
+    def test_saved_text_leaves_the_outbox_although_it_is_off(self):
+        self.succeed(self.card())
+        self.off = {self.root}
+        self.boundary()
+        self.assertEqual((self.outbox.unsaved(), self.status()['old'], self.check()), ([], None, ''))
+
+    def test_setting_of_each_profile_counts_for_its_own_packages(self):
+        other = auto.Outbox(self.root / 'profiles' / 'other')
+        other.path.parent.mkdir()
+        other.enqueue('scope', 'session', [('measured', text) for text in FINDINGS[:2]], auto.destination_key(self.cloud.target))
+        self.queue(FINDINGS[2])
+        for off, shown in ((set(), None), ({other.path.parent}, (2, 'other')), ({self.root}, (1, 'default')),
+                           ({self.root, other.path.parent}, (3, 'default, other'))):
+            with self.subTest(shown=shown):
+                self.off = off
+                self.assertEqual(self.held(), shown and self.HELD.format(*shown, self.day()))
+                self.assertEqual((self.status()['waiting'], self.status()['state']), (3, 'waiting'))
 
 
 class ResendTest(WatchCase):
@@ -473,12 +554,8 @@ class ResendTest(WatchCase):
 
     def test_package_without_a_card_needs_the_opt_in_of_its_own_profile(self):
         self.queue()
-        self.profile = 'default'
-        opted_out = replace(self.cloud.config, features=replace(self.cloud.config.features, auto_observe=False))
-        for name, change in (('switched off', patch.object(self.cloud, 'config', opted_out)),
-                             ('not configured', patch.object(watch, 'configured', side_effect=watch.SetupError('missing'))),
-                             ('other profile', patch.object(self, 'profile', 'brain'))):
-            with self.subTest(name=name), change:
+        for name, setting in (('switched off', False), ('not configured', None)):
+            with self.subTest(name=name), patch.object(watch, 'observing', side_effect={self.root: setting}.get):
                 sent, (left,) = watch.resend()
                 self.assertEqual((sent, left[:6], self.hand_off_cards()), ([], 'Paket ', []))
         self.assertEqual(self.status()['waiting'], 1)
@@ -497,6 +574,7 @@ class ResendTest(WatchCase):
             spec.loader.exec_module(cli)
             loaded = importlib.import_module('cb_cli_fixture.central_brain.watch')
             self.enterContext(patch.object(loaded, 'memory_config', return_value={}))
+            self.enterContext(patch.object(loaded, 'observing', return_value=True))
             parser = argparse.ArgumentParser()
             cli.register_cli(parser)
 
@@ -520,7 +598,7 @@ class ResendTest(WatchCase):
             self.assertIn('Prüfung gescheitert (PermissionError bei boards)', failed.exception.code)
             self.assertNotIn('private', failed.exception.code)
             with patch.object(loaded, 'resend', return_value=([], ['Paket 1'])):
-                self.assertRegex(run('resend'), 'Left alone, because Auto-Observe is off, .* or the brain profile is missing: Paket 1')
+                self.assertRegex(run('resend'), 'Left alone, because Auto-Observe is off .* or the brain profile is missing: Paket 1')
             with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
                 parser.parse_args([])
 

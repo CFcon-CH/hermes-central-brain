@@ -255,8 +255,6 @@ def persist(checked_revision, settings, _operation):
 
 def set_auto_observe(enabled):
     from hermes_cli.config import load_config, save_config
-    from .auto_observe import Outbox
-    from .delivery import withdraw
 
     with config_edit_lock():
         settings, _ = configured()
@@ -267,6 +265,16 @@ def set_auto_observe(enabled):
         actual, _ = configured()
         if actual != updated:
             raise SetupError('auto_observe_save_unconfirmed')
-        if not enabled:
-            withdraw(Outbox(_home()))
     return actual.features.auto_observe
+
+
+def observing(home):
+    """Whether a profile of this machine has Auto-Observe on, None if it does not use Central Brain or nobody can tell."""
+    from hermes_cli.config import read_user_config_raw
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+
+    try:  # Not load_config(): that one is for the active profile and prepares its folder.
+        memory = read_user_config_raw(home / 'config.yaml')['memory']
+        return stored_config(memory[NAME]).features.auto_observe if memory['provider'] == NAME else None
+    except (Exception, ConfigBackendUnavailable):
+        return None

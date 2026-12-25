@@ -96,7 +96,8 @@ class HostTests(unittest.TestCase):
             'hermes_cli.auth_store_paths': module('hermes_cli.auth_store_paths', store_lock_path=lambda path, **_: path.with_suffix('.lock'),
                                                   _resolved_key=lambda path: str(path.resolve())),
             'hermes_cli.config': module('hermes_cli.config', _CONFIG_LOCK=RLock(), _path_write_lock=lambda *_: nullcontext(),
-                                        load_config=self.load_config, save_config=self.save_config, get_config_path=lambda: self.path),
+                                        load_config=self.load_config, save_config=self.save_config, get_config_path=lambda: self.path,
+                                        read_user_config_raw=lambda path: json.loads(path.read_text(encoding='utf-8'))),
             'hermes_cli.web_server': module('hermes_cli.web_server', _require_token=self.require_token),
             'hermes_cli.plugins': module('hermes_cli.plugins', PluginManifest=Mock(), PluginContext=self.context,
                                          get_plugin_manager=Mock()),
@@ -155,7 +156,7 @@ class HostTests(unittest.TestCase):
                                              'no_activity_since_setup': True})
         self.assertEqual(result['managed_pages'], {'total': 0})
         self.assertEqual(result['delivery'], {'state': 'unknown', 'waiting': 0, 'last_success': None, 'last_failure': None, 'overdue': [],
-                                              'declined': [], 'old': 'Profil brain fehlt; Board fehlt oder ist nicht lesbar: default'})
+                                              'declined': [], 'held': None, 'old': 'Profil brain fehlt; Board fehlt oder ist nicht lesbar: default'})
         self.assertEqual(result['observations'], {'total': 0, 'newest': None, 'pages': []})
         self.save_config.assert_not_called()
         self.assertEqual(list(self.home.iterdir()), [self.path])
@@ -492,7 +493,7 @@ class HostTests(unittest.TestCase):
                          + [('mirror', 'skipped', 'writer_busy')] * 8)
         self.assertNotIn(BRIEF, str(history))
 
-    def test_auto_observe_toggle_preserves_setup_confirmation_and_purges_queued_briefs(self):
+    def test_auto_observe_toggle_preserves_setup_confirmation_and_queued_briefs(self):
         from test_auto_observe import FINDING
         self.seed()
         previous = self.read_config()['memory']
@@ -506,10 +507,62 @@ class HostTests(unittest.TestCase):
         after = self.read_config()['memory']
         for key in ('central_brain_verified_settings', 'central_brain_setup_generation', 'service_accounts'):
             self.assertEqual(previous[key], after[key])
-        self.assertEqual(outbox.flush('binding', {}.setdefault, 'board'), 0)
-        self.assertEqual(setting({'enabled': True}, OWNER), {'result': 'saved', 'enabled': True})
+        with patch.object(sys.modules['hermes_cli.profiles'], 'get_profile_dir',
+                          lambda name: self.home if name == 'default' else self.home / 'profiles' / name):
+            (self.home / 'profiles' / 'brain').mkdir(parents=True)
+            shown = api.router.routes['/setup/activity'](OWNER)['delivery']
+            self.assertRegex(shown['held'], r'^1 angehalten, Auto-Observe ist aus \(Profil default, seit ')
+            self.assertEqual((shown['waiting'], shown['declined'], len(outbox.unsaved())), (1, [], 1))
+            self.assertEqual(setting({'enabled': True}, OWNER), {'result': 'saved', 'enabled': True})
+            self.assertIsNone(api.router.routes['/setup/activity'](OWNER)['delivery']['held'])
+        self.assertEqual(outbox.flush('binding', {}.setdefault, 'board'), 1, 'It is still there')
         with patch.object(self.save_config, 'side_effect', lambda _: None):
             self.assertEqual(setting({'enabled': False}, OWNER)['result'], 'unknown')
+
+    def test_setting_of_any_profile_is_only_read_and_nothing_is_guessed(self):
+        self.seed()
+        observing = self.dashboard().profile.observing
+        other = self.home / 'profiles' / 'other'
+        other.mkdir(parents=True)
+        config = other / 'config.yaml'
+        settings = self.read_config()
+        self.assertEqual((observing(self.home), observing(other), list(other.iterdir())), (True, None, []))
+        for value, expected in ((True, True), (False, False), ('false', None)):
+            settings['memory']['central-brain']['features']['auto_observe'] = value
+            config.write_text(json.dumps(settings), encoding='utf-8')
+            self.assertIs(observing(other), expected)
+        settings['memory']['central-brain']['features']['auto_observe'] = False
+        settings['memory']['provider'] = 'another'
+        for text in (json.dumps(settings), '{}', '[]', '{damaged'):
+            config.write_text(text, encoding='utf-8')
+            self.assertIsNone(observing(other))
+        with patch.object(sys.modules['hermes_cli.config'], 'read_user_config_raw', side_effect=ConfigBackendUnavailable('fixture')):
+            self.assertIsNone(observing(self.home))
+
+    def test_opt_out_during_a_turn_reaches_the_filter_through_every_hook(self):
+        from test_auto_observe import SUBSTANTIAL, candidate
+        self.seed()
+        plugin = self.plugin()
+        steer = {'role': 'user', 'display_kind': 'steer', 'content': 'Bitte nichts davon speichern.'}
+        messages = [{'role': 'user', 'content': SUBSTANTIAL}, steer]
+        with patch.object(plugin.auto_observe, 'create_card'):
+            brain = plugin.CentralBrain()
+            brain.initialize('session', hermes_home=self.home, agent_context='primary')
+            for name in ('post_llm_call', 'sync_turn', 'compressed'):
+                with self.subTest(name=name):
+                    brain.on_turn_start(1, SUBSTANTIAL)
+                    if name == 'compressed':
+                        brain.on_pre_compress(messages)
+                    if name == 'post_llm_call':
+                        plugin.auto_observe.post_turn(None, session_id='session', user_message=SUBSTANTIAL, assistant_response=candidate(),
+                                                      conversation_history=messages)
+                    else:
+                        brain.sync_turn(SUBSTANTIAL, candidate(), session_id='session', messages=messages[:1] if name == 'compressed' else messages)
+                    self.assertEqual(plugin.activity.snapshot(brain._activity_key)['writes'][0]['reason'], 'user_opt_out')
+            self.assertFalse(brain._collection.outbox.path.exists())
+            brain.on_turn_start(2, SUBSTANTIAL)
+            brain.sync_turn(SUBSTANTIAL, candidate(), session_id='session', messages=[*messages, messages[0]])
+            self.assertEqual(len(brain._collection.outbox.unsaved()), 1, 'It was said about the turn before')
 
     def contended_enqueue(self, lock_name, *, release_early):
         from test_auto_observe import SUBSTANTIAL, candidate
@@ -675,11 +728,13 @@ class HostTests(unittest.TestCase):
             refused = [{'card': 't_3', 'reason': 'declined_not_durable', 'time': failure['time']}] if state == 'failing' else []
             with self.subTest(state=state), patch.object(plugin.watch, 'status', return_value={
                     'state': state, 'waiting': 3, 'last_success': None, 'last_failure': failure, 'overdue': stuck, 'declined': refused,
+                    'held': '2 angehalten' if state == 'failing' else None,
                     'old': '4 ohne Ergebnis' if state == 'failing' else None}):
                 shown = plugin.CentralBrain().get_status_config(stored)
                 self.assertEqual((shown['overdue'], shown['declined']), ('t_1 (card_closed), t_2 (card_closed)', 't_3 (declined_not_durable)')
                                  if state == 'failing' else ('none known', 'none known'))
-                self.assertEqual(shown['old_handoffs'], '4 ohne Ergebnis' if state == 'failing' else 'none open')
+                self.assertEqual((shown['old_handoffs'], shown['on_hold']),
+                                 ('4 ohne Ergebnis', '2 angehalten') if state == 'failing' else ('none open', 'nothing'))
                 self.assertEqual((shown['saving'], shown['observations_waiting'], shown['last_saved'], shown['last_save_error']),
                                  (text, 3, 'nothing recorded yet', '2026-12-22T00:00:00Z (incomplete_search)'))
 
@@ -856,7 +911,7 @@ class HostTests(unittest.TestCase):
             create.assert_called_once()
             self.assertEqual(plugin.activity.snapshot(fresh._activity_key)['writes'][0]['reason'], 'kanban_created')
 
-    def test_unreadable_config_preserves_pending_until_explicit_opt_out(self):
+    def test_neither_an_unreadable_config_nor_switching_off_drops_a_pending_brief(self):
         from test_auto_observe import SUBSTANTIAL, candidate
         self.seed()
         plugin = self.plugin()
@@ -876,8 +931,12 @@ class HostTests(unittest.TestCase):
             self.save_config(config)
             brain.on_session_end([])
             with closing(sqlite3.connect(brain._collection.outbox.path)) as db:
-                self.assertEqual(db.execute('SELECT count(payload) FROM packages').fetchone(), (0,))
+                self.assertEqual(db.execute('SELECT count(payload) FROM packages').fetchone(), (1,))
             create.assert_not_called()
+            config['memory']['central-brain']['features']['auto_observe'] = True
+            self.save_config(config)
+            brain.on_session_end([])
+            create.assert_called_once()
 
     def test_overview_is_read_only_and_counts_labeled_pages_and_the_whole_space(self):
         self.seed()

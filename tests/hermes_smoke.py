@@ -19,7 +19,7 @@ from io import StringIO
 from threading import Event, Thread
 from time import monotonic
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import patch
 from uuid import uuid4
 from urllib.request import OpenerDirector, Request
@@ -372,6 +372,8 @@ def native_hooks(fixture, binding):
     assert not ({'CREATE_PAGE', 'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & set(fixture.tools))
     native_auto_observe(manager, provider)
     asyncio.run(authority_history(fixture, binding))
+    with patch.object(provider._collection, 'record'):  # The dashboard counts the entries of this profile later.
+        native_interjection(provider)
     manager.shutdown_all()
 
 
@@ -422,6 +424,32 @@ def native_auto_observe(manager, provider):
         with closing(connect(db)) as board:
             assert kanban_db.get_task(board, claim.id).status == 'scheduled', 'An unconfirmed card must stay open'
         native_board_run(manager, db)
+
+
+def native_interjection(provider):
+    """What a person writes during a turn, in the rows Hermes itself makes of it, delivered by its own dispatcher."""
+    from agent.conversation_loop import _apply_active_turn_redirect
+    from agent.prompt_builder import steer_user_row
+    from hermes_cli.lifecycle import invoke_hook
+
+    def queued():
+        return len(provider._collection.outbox.unsaved())
+
+    before = queued()
+    for number, (kind, text, kept) in enumerate((('steer', 'Bitte nichts davon speichern.', 0), ('redirect', 'Bitte nichts davon speichern.', 0),
+                                                 ('steer', 'Please keep the response brief.', 1), ('redirect', 'Please keep the response brief.', 1))):
+        rows = [{'role': 'user', 'content': QUERY}, {'role': 'assistant', 'content': None, 'tool_calls': []}, {'role': 'tool', 'content': 'Done.'}]
+        if kind == 'steer':
+            rows.append(steer_user_row(text))
+        else:
+            agent = SimpleNamespace(_strip_think_blocks=lambda shown: shown, _current_streamed_assistant_text='Half a rep')
+            _apply_active_turn_redirect(cast(Any, agent), rows, text)
+        provider._collection.start(SESSION, False, user=QUERY)
+        invoke_hook('post_llm_call', session_id=SESSION, user_message=QUERY, conversation_history=rows, side_question_token=None,
+                    assistant_response=f'Done.\n\n[obs]\nmeasured: The fixture run number{number} finished without a warning.\n[/obs]')
+        before += kept
+        assert queued() == before, (kind, text, queued(), before)
+    print('Native interjections: an opt-out by steer or redirect keeps the finding out of the outbox, an ordinary one does not')
 
 
 def native_board_run(manager, db):

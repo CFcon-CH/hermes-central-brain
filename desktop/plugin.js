@@ -69,7 +69,6 @@ const reasons = new Map(Object.entries({
   already_settled: 'every finding on the card already has a result',
   declined_not_durable: 'the brain judged it not durable',
   declined_out_of_scope: 'the brain judged it out of scope',
-  declined_opted_out: 'Auto-Observe was switched off before it was sent',
   brain_gone: 'the brain profile is missing, so nobody can tell what is saved',
 }));
 export const reasonText = (code) => reasons.get(code) ?? code;
@@ -668,7 +667,7 @@ function savingRows(delivery, link = (_url, text) => text) {
   return [['Last saved', success ? link(success.url, localActivityTime(success.time)) : 'Nothing recorded yet'],
     ['Last save error', saveError(delivery.last_failure)], ['Waiting to be saved', delivery.waiting],
     ...stuckRow('Overdue', delivery.overdue), ...stuckRow('Declined', delivery.declined),
-    ...(delivery.old ? [['Altbestand', delivery.old]] : [])];
+    ...(delivery.held ? [['On hold', delivery.held]] : []), ...(delivery.old ? [['Altbestand', delivery.old]] : [])];
 }
 
 function localActivityTime(timestamp) {
@@ -780,7 +779,8 @@ export function AutoObserveSetting({ ctx, enabled, refresh }) {
     }
   }
   return jsxs('section', { className: card, children: [
-    toggle('Auto-Observe', 'Send only sanitized findings from this profile to Brain.', enabled, save, status === 'saving'),
+    toggle('Auto-Observe', 'Send only sanitized findings from this profile to Brain. Switched off, findings that have no card yet '
+      + 'stay on this computer. They are sent as soon as it is switched on again.', enabled, save, status === 'saving'),
     status === 'failed' && alert('Auto-Observe change could not be confirmed. Refresh or try again.'),
   ] });
 }

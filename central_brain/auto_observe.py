@@ -96,7 +96,7 @@ def best_effort(code, default=None):
 
 
 @best_effort('post_turn_failed')
-def post_turn(ask, *, session_id, user_message, assistant_response, side_question_token=None):
+def post_turn(ask, *, session_id, user_message, assistant_response, side_question_token=None, conversation_history=None):
     for turn in reversed((_turn_state.turn.get() or {}).values()):
         collector = turn.owner()
         if collector is not None and turn.session == session_id:
@@ -108,14 +108,15 @@ def post_turn(ask, *, session_id, user_message, assistant_response, side_questio
     # Capture before async memory sync so a subsequent compression cannot race it.
     turn.captured = True
     titles = collector.source_titles(session_id, user_message)
-    reason, findings = admit(user_message, assistant_response, titles)
+    said = turn.said + _interjections(user_message, conversation_history)
+    reason, findings = admit(user_message, assistant_response, titles, said)
     if reason == 'brief_missing' and turn.nudge and side_question_token and ask is not None:
         try:
             brief = ask(side_question_token, 'Return only a Central Brain brief or an explicit opt-out. ' + INSTRUCTION)
         except Exception:
             brief = None
         if isinstance(brief, str) and brief.startswith('[obs'):
-            reason, findings = admit(user_message, brief, titles)
+            reason, findings = admit(user_message, brief, titles, said)
     collector.record_admission(session_id, reason, findings)
 
 
@@ -140,6 +141,23 @@ _NOTICE = re.compile(r'\s*\[(?:important|async|(?:prior )?context|note|your acti
 _STAMP = re.compile(r'\s*\[(?:[A-Z][a-z]{2} )?\d{4}-\d{2}-\d{2}[^\]\n]{0,40}\]\s*')
 
 
+# Hermes puts this in front of a message that broke off a reply, in the copy for the model (agent/conversation_loop.py).
+_REDIRECT = '[Context from the interrupted assistant response]'
+
+
+def _interjections(user, messages):
+    """What a person wrote while the turn was running. If its first message is not there, those of earlier turns count as well."""
+    said, first = [], user.strip() if isinstance(user, str) else ''
+    for row in reversed(messages if isinstance(messages, list) else ()):
+        if isinstance(row, dict) and row.get('role') == 'user':
+            text = row.get('content')
+            if row.get('display_kind') == 'steer' or str(row.get('api_content')).startswith(_REDIRECT):
+                said.append(text)
+            elif first and (str(text).strip().startswith(first) or str(text).strip().endswith(first)):
+                break  # Hermes may put a time or a note around it.
+    return tuple(said)
+
+
 def _references(text):
     """Word sets of the user text. A long text is compared in overlapping passages: over a whole card nearly
     every finding would share its common words."""
@@ -147,11 +165,21 @@ def _references(text):
     return [_tokens(text[start:start + MAX_INPUT_CHARS]) for start in range(0, max(1, len(text) - step), step)]
 
 
-def admit(user, reply, source_titles=()):
-    """Inspect the original input only locally; return safe reason codes or a final brief."""
+def admit(user, reply, source_titles=(), interjections=()):
+    """Inspect the original input and what the user added meanwhile, only locally; return safe reason codes or a final brief."""
     normalized, unchecked = write_input(user)
     if normalized is None:
         return unchecked, ()
+    heard = [normalized]
+    for text in interjections:
+        text, unchecked = write_input(text)
+        if text is None:
+            return unchecked, ()
+        if _OPT_OUT.search(text):
+            return 'user_opt_out', ()
+        if write_input_skip(text) == 'private_input':
+            return 'privacy_skip', ()
+        heard.append(text)
     if stamp := _STAMP.match(normalized):
         normalized = normalized[stamp.end():]
     blocked = write_input_skip(normalized)
@@ -181,14 +209,14 @@ def admit(user, reply, source_titles=()):
     start, end = markers[0], len(lines) - 1
     if markers != [start, end] or lines[start] != '[obs]' or lines[end] != '[/obs]' or not 1 <= end - start - 1 <= MAX_LINES:
         return 'brief_invalid', ()
-    references = [*_references(normalized), *(_tokens(title) for title in source_titles)]
+    references = [*(words for text in heard for words in _references(text)), *(_tokens(title) for title in source_titles)]
     findings = []
     for line in lines[start + 1:end]:
         match = _LINE.fullmatch(line)
         if match is None:
             return 'brief_invalid', ()
         disposition, text = match.groups()
-        if not safe_candidate(text) or text.casefold() in normalized.casefold():
+        if not safe_candidate(text) or any(text.casefold() in said.casefold() for said in heard):
             return 'privacy_skip', ()
         if not _echo(text, references):
             findings.append((disposition, text))
@@ -383,8 +411,10 @@ class Outbox(Journal):
 class _Turn:
     owner: ref
     session: str
+    user: str = ''
     captured: bool = False
     nudge: bool = True
+    said: tuple = ()  # By the user during this turn, as far as Hermes has compressed it already.
 
 
 class Collection:
@@ -406,23 +436,33 @@ class Collection:
         return _hash((self.scope, os.path.normcase(str(board))))
 
     @best_effort('start_failed')
-    def start(self, session, skip, nudge=True):
+    def start(self, session, skip, nudge=True, user=''):
         # Copy the mapping for nested contexts; copied host callback contexts still
         # share the capture flag for the same turn. Don't keep old providers alive.
         turns = {key: turn for key, turn in (_turn_state.turn.get() or {}).items() if turn.owner() is not None}
         turns.pop(id(self), None)
         if not skip:
-            turns[id(self)] = _Turn(ref(self), session, nudge=nudge)
+            turns[id(self)] = _Turn(ref(self), session, user, nudge=nudge)
         _turn_state.turn.set(turns)
 
+    @best_effort('overhear_failed')
+    def overhear(self, messages):
+        """Before Hermes compresses the transcript: afterwards nobody can tell what the user wrote during this turn."""
+        turn = (_turn_state.turn.get() or {}).get(id(self))
+        if turn is not None:
+            turn.said += _interjections(turn.user, messages)
+
     @best_effort('sync_failed')
-    def sync(self, session, user, reply):
+    def sync(self, session, user, reply, messages=None):
         if not self.enabled():
             return
         turn = (_turn_state.turn.get() or {}).get(id(self))
-        if turn is not None and turn.owner() is self and turn.session == session and turn.captured:
-            return
-        self.record_admission(session, *admit(user, reply, self.source_titles(session, user)))
+        said = _interjections(user, messages)
+        if turn is not None and turn.owner() is self and turn.session == session:
+            if turn.captured:
+                return
+            said += turn.said
+        self.record_admission(session, *admit(user, reply, self.source_titles(session, user), said))
 
     def record_admission(self, session, reason, findings):
         try:
@@ -468,12 +508,10 @@ class Collection:
             eligible = self.eligible()
             if eligible is False:
                 return
-            checked_at = time.time()
+            delivery.forget_saved()  # First: what has all its results needs no card.
             state = self.state() if eligible is True else None
             if state is False:
-                # Do not touch rows enqueued after a concurrent re-enable.
-                delivery.withdraw(self.outbox, before=checked_at)
-                return
+                return  # Switched off: whatever has no card yet stays here, until it is switched on again.
             board = self.board()
             scope = self._scope(board)
             if state is not True:
@@ -497,7 +535,6 @@ class Collection:
                     check()
                     create(key, body)
 
-            delivery.forget_saved()  # First: what has all its results needs no card.
             if self.outbox.flush(scope, still_enabled, board):
                 self.record('auto_observe', 'handed_over', 'kanban_created')
         except (ObservationError, OSError, sqlite3.Error):
