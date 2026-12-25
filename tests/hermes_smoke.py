@@ -19,7 +19,7 @@ from io import StringIO
 from threading import Event, Thread
 from time import monotonic
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import patch
 from uuid import uuid4
 from urllib.request import OpenerDirector, Request
@@ -372,6 +372,8 @@ def native_hooks(fixture, binding):
     assert not ({'CREATE_PAGE', 'UPDATE_PAGE', 'ADD_CONTENT_LABEL'} & set(fixture.tools))
     native_auto_observe(manager, provider)
     asyncio.run(authority_history(fixture, binding))
+    with patch.object(provider._collection, 'record'):  # The dashboard counts the entries of this profile later.
+        native_interjection(provider)
     manager.shutdown_all()
 
 
@@ -380,9 +382,12 @@ def native_auto_observe(manager, provider):
     from hermes_cli import kanban_db
     from hermes_cli.kanban_db_connect import connect
     from hermes_cli.lifecycle import invoke_hook
+    from hermes_cli.plugins import resolve_pre_tool_block
+    from hermes_cli.profiles import get_profile_dir
     from hermes_constants import get_hermes_home
     from tools.registry import registry
 
+    get_profile_dir('brain').mkdir(parents=True)  # Hand-offs are noted in its ledger.
     db = get_hermes_home() / 'auto-observe-fixture.db'
     finding = 'Verification gave the same result in both runs.'
     with patch.dict(os.environ, {'HERMES_KANBAN_DB': str(db)}), patch(
@@ -411,8 +416,78 @@ def native_auto_observe(manager, provider):
                                      'HERMES_KANBAN_CLAIM_LOCK': claim.claim_lock}):
             result = registry.dispatch('central_brain_publish', {'index': 0, 'node': 'Operations'})
             assert isinstance(result, str), result
-            assert json.loads(result) == {'result': 'failed', 'reason': 'publication_unconfirmed'}, result
+            assert json.loads(result) == {'result': 'failed', 'reason': 'brain_binding_required'}, result
             assert not provider._collect_enabled(), 'The native brain claim must not be collected again'
+            # The hook as Hermes registered it for the selected memory provider, not a direct call.
+            refusal = resolve_pre_tool_block('kanban_complete', {'summary': 'done'}) or ''
+            assert 'geparkt' in refusal and 'brain_binding_required' in refusal, refusal
+        with closing(connect(db)) as board:
+            assert kanban_db.get_task(board, claim.id).status == 'scheduled', 'An unconfirmed card must stay open'
+        native_board_run(manager, db)
+
+
+def native_interjection(provider):
+    """What a person writes during a turn, in the rows Hermes itself makes of it, delivered by its own dispatcher."""
+    from agent import message_metadata
+    from agent.conversation_loop import _apply_active_turn_redirect
+    from agent.prompt_builder import steer_user_row
+    from hermes_cli.lifecycle import invoke_hook
+
+    def queued():
+        return len(provider._collection.outbox.unsaved())
+
+    before, rows = queued(), []
+    for number, (kind, text, kept) in enumerate((('steer', 'Bitte nichts davon speichern.', 0), ('redirect', 'Bitte nichts davon speichern.', 0),
+                                                 ('steer', 'Please keep the response brief.', 1), ('redirect', 'Please keep the response brief.', 1))):
+        agent = SimpleNamespace(_strip_think_blocks=lambda shown: shown, _current_streamed_assistant_text='Half a rep')
+        # The order of the host: the token of the turn, if this version has one, the first message, both hooks, then the rows. The
+        # chat goes on, so the opt-outs of the first two turns are still there in the last two.
+        getattr(message_metadata, 'begin_turn_token', lambda _agent: None)(agent)
+        message_metadata.append_message(rows, {'role': 'user', 'content': QUERY})
+        message_metadata.stamp_message_uid(rows[-1])  # As agent/turn_context.py does with the first message only.
+        invoke_hook('pre_llm_call', session_id=SESSION, user_message=QUERY, conversation_history=list(rows), is_first_turn=not number,
+                    model='fixture', platform='cli')
+        provider._collection.start(SESSION, False, user=QUERY)
+        for row in ({'role': 'assistant', 'content': None, 'tool_calls': []}, {'role': 'tool', 'content': 'Done.'}):
+            message_metadata.append_message(rows, row)
+        if kind == 'steer':
+            rows.append(steer_user_row(text))
+        else:
+            _apply_active_turn_redirect(cast(Any, agent), rows, text)
+        invoke_hook('post_llm_call', session_id=SESSION, user_message=QUERY, conversation_history=rows, side_question_token=None,
+                    assistant_response=f'Done.\n\n[obs]\nmeasured: The fixture run number{number} finished without a warning.\n[/obs]')
+        before += kept
+        assert queued() == before, (kind, text, queued(), before)
+        if not kept:
+            assert provider._collection.record.call_args.args[-1] == 'user_opt_out', 'The host has shown where the turn begins'
+    print('Native interjections: an opt-out by steer or redirect keeps the finding out of the outbox, an ordinary one does not')
+
+
+def native_board_run(manager, db):
+    """A default-profile worker turn with the dispatcher author exactly as Hermes writes it."""
+    from contextlib import closing
+    from agent.turn_context import _memory_turn_start_and_prefetch
+    from gateway.session_kanban import KANBAN_TURN_AUTHOR
+    from hermes_cli import kanban_db
+    from hermes_cli.kanban_db_connect import connect
+    from hermes_cli.lifecycle import invoke_hook
+
+    with closing(connect(db)) as board:
+        card = kanban_db.create_task(board, title='Fixture', body='Check the fixture.', assignee='default')
+    finding = 'The fixture run finished without a warning.'
+    session = 'fixture-board-run'
+    agent = SimpleNamespace(_memory_manager=manager, _user_turn_count=1, model='fixture', session_id=session,
+                            _emit_status=lambda _text: None)
+    with patch.dict(os.environ, {'HERMES_PROFILE_NAME': 'default', 'HERMES_KANBAN_TASK': card}):
+        manager.on_session_switch(session)
+        _memory_turn_start_and_prefetch(agent, f'work kanban task {card}', KANBAN_TURN_AUTHOR, '')
+        invoke_hook('post_llm_call', session_id=session, user_message=f'work kanban task {card}',
+                    assistant_response=f'Done.\n\n[obs]\nmeasured: {finding}\n[/obs]', side_question_token=None)
+        manager.on_session_end([])
+    with closing(connect(db)) as board:
+        cards = [row for row in board.execute("SELECT id, body FROM tasks WHERE assignee='brain'") if finding in row['body']]
+    assert len(cards) == 1, 'A default-profile board run must reach the brain'
+    print(f'Native board run of the default profile: {cards[0]["id"]} handed to brain')
 
 
 async def read_authority_history(binding):
@@ -440,7 +515,9 @@ def assert_recorded_history(fixture, history):
     assert recall['status'] == 'hits' and recall['count'] == 1
     assert recall['hits'] == [{'id': '43', 'title': 'Gateway migration',
                                'url': fixture.site + '/wiki/pages/viewpage.action?pageId=43'}]
-    assert len(history['writes']) == 10 and history['writes'][0]['result'] == 'handed_over'
+    board_run, failed, handed_over = history['writes'][:3]
+    assert len(history['writes']) == 10 and handed_over['result'] == board_run['result'] == 'handed_over'
+    assert (failed['result'], failed['reason']) == ('failed', 'brain_binding_required'), failed
     assert not any(value in json.dumps(history) for value in (QUERY, BRIEF, SESSION))
 
 
@@ -539,6 +616,10 @@ def main():
             future.result()
         # Reuse profile 1's saved setup, not its process or its time budget.
         run_child(1, dashboard_env, temp, dashboard_only=True)
+        # The same step, so the helper for the way back and the reminder are covered on every system this runs on.
+        for probe in ('hermes_rollback_probe.py', 'hermes_reminder_probe.py'):
+            subprocess.run([sys.executable, '-B', str(PACKAGE / 'tests' / probe)], check=True,
+                           env=dashboard_env, cwd=temp, timeout=3 * PROFILE_TIMEOUT)
 
 
 if __name__ == '__main__':

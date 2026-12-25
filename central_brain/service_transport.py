@@ -18,7 +18,8 @@ SPACE = 'read:space:confluence'
 PAGE = 'read:page:confluence'
 LABEL = 'read:label:confluence'
 SCOPES = {'GET_CURRENT_USER': (DETAILS,), 'CQL_SEARCH': (DETAILS,), 'GET_SPACES': (SPACE,),
-          'GET_SPACE_BY_ID': (SPACE,), 'GET_PAGE_BY_ID': (PAGE,), 'GET_LABELS_FOR_PAGE': (PAGE,),
+          'GET_SPACE_BY_ID': (SPACE,), 'GET_PAGE_BY_ID': (PAGE,), 'GET_PAGES_BY_TITLE': (PAGE,),
+          'GET_LABELS_FOR_PAGE': (PAGE,),
           'CREATE_PAGE': ('write:page:confluence',), 'UPDATE_PAGE': ('write:page:confluence',),
           'ADD_CONTENT_LABEL': (LABEL, 'write:label:confluence')}
 RECALL_SCOPES = (DETAILS, SPACE, PAGE)
@@ -47,6 +48,9 @@ def _read_route(operation, args):
         if args.get('start', 0) != 0:
             raise ConnectorError('read_unavailable')
         return _V1 + '/search', {k: args[k] for k in ('cql', 'expand', 'limit', 'cursor') if k in args}
+    if operation == 'GET_PAGES_BY_TITLE':
+        return _V2 + '/pages', {'space-id': numeric_id(args.get('space_id')), 'title': args['title'],
+                                'status': 'current', 'limit': 2}
     page_id = numeric_id(args.get('id'))
     if operation == 'GET_SPACE_BY_ID':
         return _V2 + '/spaces/' + page_id, {}
@@ -54,6 +58,8 @@ def _read_route(operation, args):
     if operation == 'GET_LABELS_FOR_PAGE':
         return path + '/labels', {k: args[k] for k in ('limit', 'cursor') if k in args}
     query = {'body-format': 'storage', 'include-version': 'true', 'status': 'current'}
+    if args.get('labels'):
+        query['include-labels'] = 'true'
     if 'version' in args:
         query.update(status='historical', version=args['version'])
     return path, query
@@ -118,8 +124,10 @@ class ServiceConfluence:
         self._session, self._request = session, request
         self.credential_revision = credential_revision
         self._deadline = ContextVar('service_account_deadline', default=None)
+        self._batch = ContextVar('service_account_read_batch', default=None)
         self._is_provisioned, self._is_current, self._suspend = is_provisioned, is_current, suspend
         self._hold = False
+        self.hold_reason = None  # Set before ``suspend`` runs, so its owner can record why.
         self._mutations = Lock()
 
     @contextmanager
@@ -129,6 +137,23 @@ class ServiceConfluence:
             yield
         finally:
             self._deadline.reset(marker)
+
+    @contextmanager
+    def verified_reads(self):
+        """Prove tenant and account once per token for a batch of reads, and again before it may be used.
+
+        A token always belongs to one account, and every read names the pinned cloud in its URL. So a
+        check between two reads with the same token adds nothing to the opening and the closing check.
+        Mutations never use this: ``_guard`` proves both immediately before each write.
+        """
+        marker = self._batch.set({})
+        try:
+            binding = self.identity()
+            yield
+        finally:
+            self._batch.reset(marker)
+        if self.identity() != binding:
+            raise ConnectionNeedsAttention(_BINDING_MISMATCH)
 
     def _until(self):
         deadline = self._deadline.get()
@@ -188,14 +213,22 @@ class ServiceConfluence:
     def _read_authenticated(self, deadline, operation, *, retry=True):
         if not self._is_provisioned():
             raise ConnectionNeedsAttention('service_account_unprovisioned')
-        cloud = self._tenant(deadline)
-        token = self._session.token(deadline)
+        batch = self._batch.get()
+        token = None if batch is None else self._session.token(deadline)
+        proof = None if batch is None else batch.get(token)
+        if proof is None:
+            cloud = self._tenant(deadline)
+            token = self._session.token(deadline)
         try:
-            binding, name = self._account_at(cloud, token, deadline)
+            if proof is None:
+                proof = self._account_at(cloud, token, deadline)
+                if batch is not None:
+                    batch[token] = proof
+            binding, name = proof
             response = operation(binding, token, name)
             if not self._is_provisioned():
                 raise ConnectionNeedsAttention(_BINDING_MISMATCH)
-            self._cloud = cloud
+            self._cloud = binding.cloud_id
             return response
         except WireError as error:
             if error.status == 401:
@@ -260,9 +293,9 @@ class ServiceConfluence:
             yield mark_dispatched
         except BaseException as error:
             if pending:
-                self._latch()
+                reason = str(error) if isinstance(error, ConnectionNeedsAttention) else 'publication_reconciliation_required'
+                self._latch(reason)
                 if isinstance(error, Exception):
-                    reason = str(error) if isinstance(error, ConnectionNeedsAttention) else 'publication_reconciliation_required'
                     raise ConnectionNeedsAttention(reason) from None
             raise
 
@@ -338,9 +371,10 @@ class ServiceConfluence:
             raise ConnectionNeedsAttention('publication_label_conflict') from None
         raise ConnectionNeedsAttention('publication_reconciliation_required') from None
 
-    def _latch(self):
+    def _latch(self, reason):
         if not self._hold:
             self._hold = True
+            self.hold_reason = reason
             # The callback is bound to the originating profile and generation, even
             # if the provider shut down or the operator has since applied another setup.
             if self._suspend is not None:
@@ -348,9 +382,13 @@ class ServiceConfluence:
 
     def pause(self, reason) -> NoReturn:
         if self._is_current is not None and self._is_current():
-            self._latch()
+            self._latch(reason)
         raise ConnectionNeedsAttention(reason) from None
 
 
 def client_budget(client, deadline):
     return client.budget(deadline) if isinstance(client, ServiceConfluence) else nullcontext()
+
+
+def verified_reads(client):
+    return client.verified_reads() if isinstance(client, ServiceConfluence) else nullcontext()

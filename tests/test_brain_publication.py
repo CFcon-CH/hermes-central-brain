@@ -3,12 +3,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 from types import SimpleNamespace
+from uuid import NAMESPACE_URL, uuid5
 import json
 import sys
 import unittest
 from unittest.mock import patch
 
-from central_brain import auto_observe as auto, brain_publication as brain
+from central_brain import auto_observe as auto, brain_publication as brain, delivery
 from central_brain.contracts import FeatureFlags
 from central_brain.observation_writer import ObservationError
 from central_brain.publisher_v2 import Publisher, managed_content
@@ -26,6 +27,8 @@ class BrainPublicationTest(unittest.TestCase):
                                    fixtures.FakePublisherClient(fixture.dispatch, alias='example'), reserve=lambda *_: True)
 
     def publish(self, finding, topic):
+        # Like the publication tool: the marker belongs to the finding.
+        finding = replace(finding, turn_id=str(uuid5(NAMESPACE_URL, finding.observation)))
         return self.publisher.publish_brain(self.fixture.scope, finding, 'a' * 64, monotonic() + 10, topic=topic)
 
     def test_immutable_observation_deduplicates(self):
@@ -99,6 +102,7 @@ class BrainPublicationTest(unittest.TestCase):
             return dispatch(name, args, request)
 
         self.publish(self.fixture.finding, None)
+        self.fixture.known['title'] = 'Renamed by a person'  # Only the search still finds it, and names a second page.
         self.publisher.client.dispatch = ambiguous
         with self.assertRaisesRegex(ObservationError, 'ambiguous_fact'):
             self.publish(self.fixture.finding, None)
@@ -119,7 +123,8 @@ class BrainCardTest(unittest.TestCase):
         self.profile = 'brain'
         self.enterContext(patch.dict(sys.modules, {
             'hermes_constants': module('hermes_constants', get_hermes_home=lambda: self.home),
-            'hermes_cli.profiles': module('hermes_cli.profiles', current_profile_name=lambda: self.profile),
+            'hermes_cli.profiles': module('hermes_cli.profiles', current_profile_name=lambda: self.profile, get_profile_dir=lambda name: self.home),
+            'hermes_cli.kanban_db': module('hermes_cli.kanban_db', kanban_db_path=lambda: self.home / 'kanban.db'),
         }))
         self.enterContext(patch.dict('os.environ', {'HERMES_KANBAN_TASK': 't_fixture', 'HERMES_KANBAN_RUN_ID': '2',
                                                     'HERMES_KANBAN_CLAIM_LOCK': 'test-claim'}))
@@ -127,16 +132,21 @@ class BrainCardTest(unittest.TestCase):
         self.open = self.enterContext(patch.object(brain, 'profile_client', return_value=self.client))
         self.current_task = self.enterContext(patch.object(auto, 'current_task', side_effect=lambda: self.task))
         self.args = {'index': 0, 'node': fixture.finding.node}
-        outbox = auto.Outbox(self.home)
+        self.outbox = outbox = auto.Outbox(self.home)
         reply = 'Unmarked private codename Velvet Umbrella.\n' + candidate()
         reason, findings = auto.admit(SUBSTANTIAL, reply)
         self.assertIsNone(reason)
         self.assertTrue(outbox.enqueue('binding', 'session', findings, auto.destination_key(self.target)))
         cards = {}
-        outbox.flush('binding', cards.setdefault)
+        outbox.flush('binding', cards.setdefault, 'board')
         key, body = next(iter(cards.items()))
-        self.task = SimpleNamespace(idempotency_key=key, body=body, assignee='brain', title=auto.TITLE, status='running',
+        self.task = SimpleNamespace(id='t_fixture', idempotency_key=key, body=body, assignee='brain', title=auto.TITLE, status='running', created_at=1,
                                     model_override=None, provider_override=None, current_run_id=2, claim_lock='test-claim')
+
+    def when_due(self, args):
+        """One call of a later run, when the date of the attempt before has passed."""
+        delivery.Ledger(self.home).release(self.task.idempotency_key if self.task else 'none')
+        return json.loads(brain.handle(args))
 
     def test_card_to_observation_to_verified_receipt_never_writes_raw_text(self):
         result = json.loads(brain.handle(self.args))
@@ -162,25 +172,25 @@ class BrainCardTest(unittest.TestCase):
 
     def test_rejects_wrong_role_provider_binding_selection_and_package(self):
         self.profile = 'default'
-        self.assertEqual(json.loads(brain.handle(self.args))['result'], 'rejected')
+        self.assertEqual(self.when_due(self.args)['result'], 'rejected')
         self.profile = 'brain'
         for args in (self.args | {'id': '12'}, self.args | {'index': False}, self.args | {'index': 1},
                      self.args | {'node': []}, self.args | {'node': 'Unknown'}, self.args | {'topic': []},
                      self.args | {'topic': 'private-value'}, self.args | {'topic': 'a' * 65}):
-            self.assertEqual(json.loads(brain.handle(args))['result'], 'failed')
+            self.assertEqual(self.when_due(args)['result'], 'failed')
         with patch.object(self, 'config', replace(self.config, target=self.fixture.config.target)):
-            self.assertEqual(json.loads(brain.handle(self.args))['result'], 'failed')
+            self.assertEqual(self.when_due(self.args)['result'], 'failed')
         off = replace(self.config, target=replace(self.target, nodes={}), features=FeatureFlags(), ranker=None, writer=None)
         with patch.object(self, 'config', off):
-            self.assertEqual(json.loads(brain.handle(self.args))['result'], 'failed')
+            self.assertEqual(self.when_due(self.args)['result'], 'failed')
         for attr, value in (('assignee', 'another'), ('title', 'other'), ('status', 'ready'),
                             ('model_override', 'fixture'), ('provider_override', 'fixture'), ('current_run_id', 3),
                             ('claim_lock', 'lost'), ('idempotency_key', None), ('body', 'ordinary text'),
                             ('body', 'x' * 15001), ('body', None)):
             with patch.object(self.task, attr, value):
-                self.assertEqual(json.loads(brain.handle(self.args))['result'], 'failed')
+                self.assertEqual(self.when_due(self.args)['result'], 'failed')
         with patch.object(self, 'task', None):
-            self.assertEqual(json.loads(brain.handle(self.args))['result'], 'failed')
+            self.assertEqual(self.when_due(self.args)['result'], 'failed')
         self.open.assert_not_called()
 
     def test_invalid_card_data_stops_before_opening_connection(self):
@@ -190,14 +200,19 @@ class BrainCardTest(unittest.TestCase):
                         json.dumps(payload | {'destination': 'wrong'}), json.dumps(payload | {'findings': False}),
                         json.dumps(payload | {'findings': ['text']}), json.dumps(payload | {'findings': [[1]]}),
                         json.dumps(payload | {'findings': [['measured', 'My password is not for sharing.']]})):
-            with patch.object(self.task, 'body', prefix + invalid):
-                self.assertEqual(json.loads(brain.handle(self.args))['result'], 'failed')
+            with self.subTest(invalid=invalid[:40]), patch.object(self.task, 'body', prefix + invalid):
+                self.assertEqual(json.loads(brain.handle(self.args))['reason'], 'card_changed')
+                with self.outbox.transaction() as db:  # The same text in the outbox: a filter that has changed, or a damaged file.
+                    db.execute('UPDATE packages SET payload=?', (invalid,))
+                self.assertEqual(self.when_due(self.args), {'result': 'failed', 'reason': 'invalid_brain_package'})
+                with self.outbox.transaction() as db:
+                    db.execute('UPDATE packages SET payload=?', (json.dumps(payload, separators=(',', ':')),))
         self.open.assert_not_called()
 
     def test_identity_mismatch_holds_later_publication(self):
         self.client.identity = lambda: self.fixture.binding
         for _ in range(2):
-            self.assertEqual(json.loads(brain.handle(self.args))['result'], 'failed')
+            self.assertEqual(self.when_due(self.args)['result'], 'failed')
         self.open.assert_called_once()
 
     def test_changed_task_cannot_open_a_publication(self):
@@ -211,10 +226,12 @@ class BrainCardTest(unittest.TestCase):
             with self.subTest(truncated=truncated, skipped=skipped), patch.object(
                 brain.ConnectorSearch, '_pool', return_value=([], truncated, skipped)
             ):
-                # The handler hides all exceptions behind the same public receipt.
+                # The model and the status get the reason code, never the exception.
                 with self.assertRaises(SearchFailure) as failure:
-                    brain._publish(self.home, self.config, 'fixture-generation', self.task, self.args, lambda: True)
+                    _, text = auto.package(self.task)[1][0]
+                    brain._publish(self.home, delivery.Ledger(self.home), self.config, 'fixture-generation', self.task, 'd' * 64, text,
+                                   self.args['node'], None, lambda: True)
                 self.assertEqual(failure.exception.args, ('incomplete_search',))
-                self.assertEqual(json.loads(brain.handle(self.args)),
-                                 {'result': 'failed', 'reason': 'publication_unconfirmed'})
+                self.assertEqual(self.when_due(self.args),
+                                 {'result': 'failed', 'reason': 'incomplete_search'})
                 self.assertIsNone(self.fixture.known)

@@ -56,6 +56,17 @@ def label_pairs(rows):
     return {(_text(row.get('prefix')), _text(row.get('name'))) for row in rows}
 
 
+def page_labels(page):
+    """Labels delivered by the page read itself, or None unless Confluence says the list is complete."""
+    data = page.get('labels')
+    if not isinstance(data, dict):
+        return None
+    meta, links = data.get('meta'), data.get('_links', {})
+    if not isinstance(meta, dict) or meta.get('hasMore') is not False or not isinstance(links, dict) or 'next' in links:
+        return None
+    return label_pairs(records(data))
+
+
 def cursor(link, site, path):
     if link is None:
         return None
@@ -109,8 +120,8 @@ class Destination:
         if self.space_info['id'] != target.space_id or self.space_info['key'] != target.space_key:
             raise SetupError('Confluence space binding mismatch')
 
-    def page(self, page_id, *, version=None):
-        selector = {} if version is None else {'version': version}
+    def page(self, page_id, *, version=None, labels=False):
+        selector = ({} if version is None else {'version': version}) | ({'labels': True} if labels else {})
         page = self.read('GET_PAGE_BY_ID', id=numeric_id(page_id), **selector)
         status = 'current' if version is None else 'historical'
         if (numeric_id(page.get('id')) != page_id or numeric_id(page.get('spaceId')) != self.target.space_id
@@ -121,6 +132,15 @@ class Destination:
             if type(number) is not int or number != version:
                 raise SetupError('Unexpected historical page version')
         return page
+
+    def titled(self, title):
+        """Current page IDs with this title, read directly: a page that was just created is already visible here."""
+        rows = records(self.read('GET_PAGES_BY_TITLE', space_id=self.target.space_id, title=title))
+        for row in rows:
+            if (numeric_id(row.get('spaceId')) != self.target.space_id or row.get('status') != 'current'
+                    or _text(row.get('title')).casefold() != title.casefold()):
+                raise SetupError('Title lookup returned a page outside the request')
+        return [numeric_id(row.get('id')) for row in rows]
 
     def node(self, name, page_id, *, verify_author=False):
         seen = {numeric_id(self.space.get('homepageId'))}
@@ -148,16 +168,16 @@ class Destination:
 
     def search_page(self, condition, *, limit, start, expand='content.space', after=None):
         cql = f'type = page AND space = {cql_string(self.target.space_key)}' + condition
-        # On a cursor request, start is a logical offset used only for validation.
+        # On a cursor request, start is only the local count of rows already read. Confluence
+        # reports start=0 on every cursor page, so the reply can confirm it on the first page only.
         selector = {'start': start} if after is None else {'cursor': after}
         data = self.read('CQL_SEARCH', cql=cql, limit=limit, expand=expand, **selector)
         rows = records(data)
         total = data.get('totalSize')
         next_link = obj(data.get('_links', {})).get('next')
         more = next_link is not None
-        reported_start = data.get('start') if after is None else data.get('start', start)
         if (type(total) is not int or total < start + len(rows) or data.get('size') != len(rows)
-                or reported_start != start or len(rows) > limit
+                or (after is None and data.get('start') != start) or len(rows) > limit
                 or more != (total > start + len(rows)) or (more and (not rows or not isinstance(next_link, str)))):
             raise SetupError('Incomplete or inconsistent CQL results')
         for row in rows:

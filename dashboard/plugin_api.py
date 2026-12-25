@@ -33,6 +33,7 @@ transport = import_module('.transport', _package)
 runtime = import_module('.observation_runtime', _package)
 search = import_module('.search', _package)
 activity_store = import_module('.activity', _package)
+watch = import_module('.watch', _package)
 search_v2 = import_module('.search_v2', _package)
 ServiceConfluence = import_module('.service_transport', _package).ServiceConfluence
 
@@ -256,6 +257,8 @@ def activity(owner: Owner):
             raise
         target = config.target
         scope = models.Scope.bind(get_hermes_home(), target)
+        # Local and first: the user must see waiting findings even while Confluence is unreachable.
+        result['delivery'] = watch.status(target)
         probe, destination = _overview_destination(target, deadline)
         key = activity_store.binding_key(scope, target, generation)
         managed = _cached_overview((key, owner, 'activity_managed'),
@@ -263,7 +266,7 @@ def activity(owner: Owner):
                                    _activity_reason)
         observations = _cached_overview((key, owner, 'activity_observations'),
                                         partial(probe, partial(_observation_pages, destination)), _activity_reason)
-        return {'connection': 'connected', 'managed_pages': managed, 'observations': observations,
+        return {'connection': 'connected', 'delivery': result['delivery'], 'managed_pages': managed, 'observations': observations,
                 'history_binding': key, 'history': activity_store.read_mirror(scope.profile_home, key)}
     except Exception as error:
         return result | {'connection': 'error', 'reason': _activity_reason(error)}
@@ -295,6 +298,7 @@ def _read_overview(owner, deadline, result):
     result.update(_overview_summary(config))
     result['writing_paused'] = _journal_paused(config, generation)
     target = config.target
+    result['delivery'] = watch.status(target)
     expected = target.binding
     probe, destination = _overview_destination(target, deadline, result)
     result['space']['name'] = destination.space_info['name']

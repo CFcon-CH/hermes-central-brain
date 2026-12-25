@@ -25,6 +25,54 @@ const historyUnavailable = 'Gateway activity is unavailable';
 const missingPluginLabel = 'Plugin not available for this agent';
 const historyEmpty = 'No activity recorded';
 const historyNotStarted = 'No agent turn since the gateway started';
+const savingFails = 'Some observations are not saved yet. Retries follow the dates on the board. '
+  + 'To send everything that waits again now, run: hermes central-brain resend';
+const savingLabels = { failing: 'Connected, but saving fails', unproven: 'Connected, saving not proven yet',
+  unknown: 'Connected, saving status unavailable' };
+const reasons = new Map(Object.entries({
+  brief_missing: 'no findings in reply',
+  no_finding: 'the agent saw nothing worth saving',
+  trivial_turn: 'short message without findings',
+  user_opt_out: 'you asked not to save it',
+  opt_out_unclear: 'unclear which reply you asked not to save, so nothing was taken from this one',
+  agent_message: 'message from another agent',
+  runtime_notice: 'notice from Hermes itself',
+  privacy_skip: 'held back by the privacy filter',
+  echo_skip: 'repeats the question or a known page',
+  brief_invalid: 'findings were not in the expected form',
+  input_unchecked: 'the message was too long to check completely',
+  outbox_unavailable: 'the local queue was not available',
+  duplicate_or_queue_full: 'already queued or the queue is full',
+  expired: 'waited too long for the board and was dropped',
+  handoff_deferred: 'kept, waiting for the board or a changed setup',
+  handoff_unavailable: 'kept, the board was not available',
+  kanban_created: 'waiting to be saved',
+  already_published: 'already saved',
+  incomplete_search: 'Confluence returned an incomplete page list',
+  inventory_limit_reached: 'the limit of 500 managed pages is reached',
+  token_unavailable: 'signing in to Confluence failed',
+  connection_needs_attention: 'signing in to Confluence failed',
+  connection_binding_mismatch: 'the account or site does not match the setup',
+  brain_publication_paused: 'writing is paused until Check and Apply on the brain profile',
+  brain_binding_required: 'the brain profile has no writing account',
+  read_unavailable: 'Confluence did not answer',
+  timeout: 'Confluence answered too slowly',
+  publication_reconciliation_required: 'Confluence did not confirm the write',
+  publication_readback_mismatch: 'Confluence did not confirm the write',
+  not_attempted: 'the brain run did not send the finding',
+  card_closed: 'the card was closed without a saved result',
+  card_gone: 'the card was deleted',
+  no_card: 'no card yet, check the setup of the profile',
+  board_unread: 'the board is missing or cannot be read',
+  not_processed: 'nobody works on the card',
+  card_changed: 'the text of the card was changed after the hand-over',
+  old_handoff: 'a card of an older version, handled by the catch-up',
+  already_settled: 'every finding on the card already has a result',
+  declined_not_durable: 'the brain judged it not durable',
+  declined_out_of_scope: 'the brain judged it out of scope',
+  brain_gone: 'the brain profile is missing, so nobody can tell what is saved',
+}));
+export const reasonText = (code) => reasons.get(code) ?? code;
 const blankModel = () => ({ provider: '', model: '' });
 export const emptyDraft = () => ({ space_id: '', space_key: '', recall: false, auto_write: false,
   ranker: blankModel(), writer: blankModel(), nodes: {} });
@@ -596,11 +644,32 @@ function recallSummary(recall) {
 }
 
 function writeSummary(write) {
-  if (write.source === 'auto_observe' && write.reason === 'brief_missing') {
-    return 'auto_observe: nothing saved (no findings in reply)';
-  }
-  const result = write.result === 'handed_over' ? 'handed over' : write.result;
-  return `${write.source}: ${result} (${write.reason})`;
+  const unsaved = write.source === 'auto_observe' && write.reason === 'brief_missing';
+  const result = unsaved ? 'nothing saved' : write.result === 'handed_over' ? 'handed over' : write.result;
+  return `${write.source}: ${result} (${reasonText(write.reason)})`;
+}
+
+function saveError(failure) {
+  if (!failure) return 'None recorded';
+  const text = reasonText(failure.reason);
+  return `${localActivityTime(failure.time)} · ${text === failure.reason ? text : `${text} (${failure.reason})`}`;
+}
+
+function stuckRow(label, rows = []) {
+  const shown = rows.slice(0, 10).map(({ card, reason }) => `${card} (${reasonText(reason)})`);
+  if (rows.length > shown.length) shown.push(`${rows.length - shown.length} more`);
+  return shown.length ? [[label, shown.join(', ')]] : [];
+}
+
+function savingRows(delivery, link = (_url, text) => text) {
+  if (!delivery) return [];  // An older agent does not report it.
+  if (delivery.waiting === null) return [['Saving status', 'Unavailable']];
+  const success = delivery.last_success;
+  return [['Last saved', success ? link(success.url, localActivityTime(success.time)) : 'Nothing recorded yet'],
+    ['Last save error', saveError(delivery.last_failure)], ['Waiting to be saved', delivery.waiting],
+    ...stuckRow('Overdue', delivery.overdue), ...stuckRow('Declined', delivery.declined),
+    ...(delivery.held ? [['On hold', delivery.held]] : []), ...(delivery.left_out ? [['Left out', delivery.left_out]] : []),
+    ...(delivery.old ? [['Altbestand', delivery.old]] : [])];
 }
 
 function localActivityTime(timestamp) {
@@ -608,7 +677,7 @@ function localActivityTime(timestamp) {
 }
 
 function connectionLabel(data) {
-  const labels = { connected: 'Connected', unconfigured: 'Setup required', error: 'Unavailable' };
+  const labels = { connected: savingLabels[data?.delivery?.state] ?? 'Connected', unconfigured: 'Setup required', error: 'Unavailable' };
   return data === null ? 'Checking connection' : labels[data.connection];
 }
 
@@ -640,12 +709,16 @@ function BrainChip({ ctx, scope }) {
   const connection = connectionLabel(data);
   const counts = [`Pages written: ${written ?? 'Not loaded'}`, `Observation pages: ${observationCount ?? 'Not loaded'}`];
   const details = missing ? ['Central Brain is not enabled for this agent profile']
-    : [`Connection: ${connection}`, ...counts, `Newest observation: ${newest}`,
+    : [`Connection: ${connection}`, ...savingRows(data?.delivery).map((row) => row.join(': ')), ...counts,
+    `Newest observation: ${newest}`,
     `Last recall: ${recall ? `${localActivityTime(recall.time)} · ${recallSummary(recall)}` : available ? 'No recalls since setup' : noHistory}`,
-    ...(write ? [`Last write: ${localActivityTime(write.time)}`, writeSummary(write)]
-      : [`Last write: ${available ? 'No writes since setup' : noHistory}`])];
+    // Skips and hand-offs count here too, so this line is no proof that anything was saved.
+    ...(write ? [`Last activity: ${localActivityTime(write.time)}`, writeSummary(write)]
+      : [`Last activity: ${available ? 'No writes since setup' : noHistory}`])];
+  const saving = data?.delivery?.state;
   const dotColor = missing ? 'var(--ui-text-quaternary)'
-    : !connected ? 'var(--ui-red)' : countsAvailable ? 'var(--ui-success)' : 'var(--ui-status-warning, #d97706)';
+    : !connected || saving === 'failing' ? 'var(--ui-red)'
+    : countsAvailable && !['unproven', 'unknown'].includes(saving) ? 'var(--ui-success)' : 'var(--ui-status-warning, #d97706)';
   // Tip portals outside the bar and supplies the tooltip role, ARIA linkage, focus and Escape handling.
   return jsx(Tip, { side: 'top', boundary: 'viewport', delayDuration: 0, open, onOpenChange: setOpen,
     'aria-label': details.join('; '), label: details.map((line) => jsx('div', { children: line }, line)),
@@ -708,7 +781,8 @@ export function AutoObserveSetting({ ctx, enabled, refresh }) {
     }
   }
   return jsxs('section', { className: card, children: [
-    toggle('Auto-Observe', 'Send only sanitized findings from this profile to Brain.', enabled, save, status === 'saving'),
+    toggle('Auto-Observe', 'Send only sanitized findings from this profile to Brain. Switched off, findings that have no card yet '
+      + 'stay on this computer. They are sent as soon as it is switched on again.', enabled, save, status === 'saving'),
     status === 'failed' && alert('Auto-Observe change could not be confirmed. Refresh or try again.'),
   ] });
 }
@@ -752,8 +826,10 @@ export function Settings({ ctx, scope = '' }) {
     className: 'h-auto w-full rounded-lg' });
   if (editing) return jsx(Wizard, { ctx, onClose: closeWizard, overview: data, banner });
   if (data?.configured === false) return jsx(Wizard, { ctx, banner });
+  const delivery = activity?.delivery ?? data?.delivery;
   const [status, variant] = data === null ? ['Checking connection…', 'muted']
-    : data.connection === 'connected' ? ['Connected', 'success']
+    : data.connection === 'connected' ? [savingLabels[delivery?.state] ?? 'Connected',
+      delivery?.state === 'failing' ? 'destructive' : savingLabels[delivery?.state] ? 'muted' : 'success']
     : data.pluginMissing ? [missingPluginLabel, 'muted'] : ['Connection failed', 'destructive'];
   return jsx('section', { className: scrollPage, children: jsxs('div', { className: page, children: [
     jsxs('header', { className: compactGrid, children: [
@@ -775,7 +851,8 @@ export function Settings({ ctx, scope = '' }) {
       data?.reason && jsx('p', { className: muted, children: `Reason: ${data.reason}` }),
       data?.auto_write_block_reason && alert(`Automatic writing is blocked (${data.auto_write_block_reason}).`),
       data?.writing_paused && alert(writingPaused),
-      data?.configured && details(overviewRows(data, ctx)),
+      delivery?.state === 'failing' && alert(savingFails),
+      data?.configured && details([...savingRows(delivery, (url, text) => externalLink(ctx, url, text)), ...overviewRows(data, ctx)]),
       jsxs('footer', { className: footer, children: [
         data?.configured && button('Change setup', () => setEditing(true), false, 'default'),
         button('Refresh', refresh, data === null),

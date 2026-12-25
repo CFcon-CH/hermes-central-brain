@@ -70,7 +70,8 @@ class AutoObserveTest(unittest.TestCase):
             later = (('relayed', 'The later verification had independent results.'),)
             self.assertTrue(outbox.enqueue('scope', 'session', first))
             self.assertFalse(outbox.enqueue('scope', 'session', later))
-            self.assertEqual(outbox.flush('scope', {}.setdefault), 1)
+            self.assertEqual(len(outbox.unsaved()), 1, 'The new one is refused, the accepted one stays')
+            self.assertEqual(outbox.flush('scope', {}.setdefault, 'board'), 1)
             self.assertTrue(outbox.enqueue('scope', 'session', later))
 
     def test_retry_after_external_commit_does_not_recreate_package(self):
@@ -86,10 +87,10 @@ class AutoObserveTest(unittest.TestCase):
                 raise OSError('synthetic failure after commit')
 
             with self.assertRaises(OSError):
-                outbox.flush('scope-a', create_then_disconnect)
-            self.assertEqual(outbox.flush('scope-b', cards.setdefault), 0)
-            self.assertEqual(auto_observe.Outbox(Path(root)).flush('scope-a', cards.setdefault), 1)
-            self.assertEqual(outbox.flush('scope-a', cards.setdefault), 0)
+                outbox.flush('scope-a', create_then_disconnect, 'board')
+            self.assertEqual(outbox.flush('scope-b', cards.setdefault, 'board'), 0)
+            self.assertEqual(auto_observe.Outbox(Path(root)).flush('scope-a', cards.setdefault, 'board'), 1)
+            self.assertEqual(outbox.flush('scope-a', cards.setdefault, 'board'), 0)
             self.assertFalse(outbox.enqueue('scope-a', 'session-a', findings))
             self.assertEqual(len(cards), 1)
             body = next(iter(cards.values()))
@@ -97,7 +98,7 @@ class AutoObserveTest(unittest.TestCase):
             self.assertNotIn('Velvet Umbrella', body)
             self.assertNotIn(b'Velvet Umbrella', outbox.path.read_bytes())
 
-    def test_unscoped_preview_rows_are_not_delivered(self):
+    def test_unscoped_preview_rows_are_not_routed_by_a_session_and_nothing_goes_with_age(self):
         with TemporaryDirectory() as root:
             outbox = auto_observe.Outbox(Path(root))
             with closing(sqlite3.connect(outbox.path)) as db, db:
@@ -105,10 +106,10 @@ class AutoObserveTest(unittest.TestCase):
                 db.execute('INSERT INTO packages VALUES (?, ?, ?, ?)', ('old', 'session-digest', 100, '{}'))
             with patch.object(auto_observe.time, 'time', return_value=101):
                 self.assertTrue(outbox.enqueue('scope', 'session', (('measured', FINDING),)))
-                self.assertEqual(outbox.flush('scope', {}.setdefault), 1)
+                self.assertEqual(outbox.flush('scope', {}.setdefault, 'board'), 1)
             with closing(sqlite3.connect(outbox.path)) as db:
                 self.assertEqual(db.execute('SELECT payload FROM packages WHERE key=?', ('old',)).fetchone(), ('{}',))
-            with patch.object(auto_observe.time, 'time', return_value=102 + auto_observe.TTL):
-                self.assertEqual(outbox.flush('scope', {}.setdefault), 0)
-            with closing(sqlite3.connect(outbox.path)) as db:
-                self.assertEqual(db.execute('SELECT count(*) FROM packages').fetchone(), (0,))
+            with patch.object(auto_observe.time, 'time', return_value=10**9):
+                self.assertEqual(outbox.flush('scope', {}.setdefault, 'board'), 0)
+                self.assertTrue(outbox.enqueue('scope', 'session', (('measured', 'Another finding, many years later.'),)))
+            self.assertEqual([(key == 'old', board) for key, _, _, board, _ in outbox.unsaved()], [(True, None), (False, 'board'), (False, None)])

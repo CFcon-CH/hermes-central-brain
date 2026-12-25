@@ -88,7 +88,7 @@ class SearchV2Tests(unittest.TestCase):
                                      'space': {'id': '1', 'key': 'KB'}}}
                         for i in range(100 + start, 100 + min(start + 25, 501))]
                 links = {'next': f'/rest/api/search?cursor={start + 25}'} if start + 25 < 501 else {}
-                return reply({'results': rows, 'size': len(rows), 'start': start, 'totalSize': 501,
+                return reply({'results': rows, 'size': len(rows), 'start': 0, 'totalSize': 501,
                               '_links': destination.origin | links})
             return destination.dispatch(name, args, request_id)
 
@@ -220,7 +220,7 @@ class SearchV2Tests(unittest.TestCase):
             if inventory:
                 cursor = args.get('cursor')
                 cursors.append(cursor)
-                self.assertEqual(args['limit'], 25)
+                self.assertEqual(args['limit'], 100)
                 self.assertEqual(args.get('start', 0), 0)
                 if cursor is None:
                     rows = [{'content': indexed.known | {'id': str(i), 'type': 'page',
@@ -230,7 +230,7 @@ class SearchV2Tests(unittest.TestCase):
                 self.assertEqual(cursor, 'page-two')
                 row = {'content': indexed.known | {'id': second_id, 'type': 'page',
                                                    'space': {'id': '1', 'key': 'KB'}}}
-                return reply({'results': [row], 'size': 1, 'totalSize': total,
+                return reply({'results': [row], 'size': 1, 'start': 0, 'totalSize': total,
                               '_links': indexed.origin} | continuation)
             if name.endswith('GET_PAGE_BY_ID') and 41 <= int(args['id']) <= 66:
                 return reply(indexed.known | {'id': args['id']})
@@ -269,7 +269,7 @@ class SearchV2Tests(unittest.TestCase):
 
     def test_writer_refuses_unverifiable_continuation_without_mutation(self):
         next_link = {'_links': {'base': SITE + '/wiki', 'next': '/wiki/rest/api/search?cursor=page-three'}}
-        for overrides in ({'totalSize': 27}, {'start': 24}, {'results': [], 'size': 0},
+        for overrides in ({'totalSize': 27}, {'size': 2}, {'results': [], 'size': 0},
                           {'totalSize': 25, 'results': [], 'size': 0},
                           {'totalSize': 27} | next_link,
                           {'totalSize': 27, '_links': next_link['_links'] | {'next': '/wrong?cursor=page-three'}}):
@@ -283,15 +283,15 @@ class SearchV2Tests(unittest.TestCase):
                 self.assertTrue(all(op.startswith(('GET_', 'CQL_')) for op, _ in destination.calls))
 
     def test_writer_refuses_repeated_cursor_or_exhausted_page_budget(self):
-        for token, budget in (('page-two', 20), ('page-three', 2)):
-            with self.subTest(token=token):
+        for limit, reason, requests in ((500, 'incomplete_search', [None, 'page-two']), (26, 'inventory_limit_reached', [None])):
+            with self.subTest(reason=reason):
                 run, destination, _, cursors, rank, complete = self.paginated_writer({
-                    '_links': {'base': SITE + '/wiki', 'next': '/wiki/rest/api/search?cursor=' + token},
+                    '_links': {'base': SITE + '/wiki', 'next': '/wiki/rest/api/search?cursor=page-two'},
                 }, total=27)
-                with (patch('central_brain.search_v2.WRITE_PAGE_LIMIT', budget),
-                      self.assertRaisesRegex(ObservationError, 'related_search_unavailable: incomplete_search')):
+                with (patch('central_brain.search_v2.WRITE_INVENTORY_LIMIT', limit),
+                      self.assertRaisesRegex(ObservationError, 'related_search_unavailable: ' + reason)):
                     run()
-                self.assertEqual(cursors, [None, 'page-two'])
+                self.assertEqual(cursors, requests)
                 rank.assert_not_called()
                 complete.assert_not_called()
                 self.assertTrue(all(op.startswith(('GET_', 'CQL_')) for op, _ in destination.calls))

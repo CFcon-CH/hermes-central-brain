@@ -194,12 +194,14 @@ def revision():
 
 
 @contextmanager
-def config_edit_lock(*, timeout=None):
+def config_edit_lock(home=None, *, timeout=None):
+    """The lock everybody takes who changes the settings of a profile, the active one unless ``home`` names another."""
     from hermes_cli.config import _CONFIG_LOCK, _path_write_lock, get_config_path
 
+    config = get_config_path() if home is None else home / 'config.yaml'
     # Use the same lock order and atomic config replacement as Hermes itself.
     if timeout is None:
-        with _CONFIG_LOCK, _path_write_lock(get_config_path(), 'config'):
+        with _CONFIG_LOCK, _path_write_lock(config, 'config'):
             yield
         return
 
@@ -211,7 +213,7 @@ def config_edit_lock(*, timeout=None):
     if not _CONFIG_LOCK.acquire(timeout=timeout):
         raise TimeoutError('config_lock_busy')
     try:
-        path = store_lock_path(get_config_path(), append_suffix=True)
+        path = store_lock_path(config, append_suffix=True)
         with _file_lock(path, _write_lock_holder(path), timeout, 'config_lock_busy'):
             yield
     finally:
@@ -255,7 +257,6 @@ def persist(checked_revision, settings, _operation):
 
 def set_auto_observe(enabled):
     from hermes_cli.config import load_config, save_config
-    from .auto_observe import Outbox
 
     with config_edit_lock():
         settings, _ = configured()
@@ -266,6 +267,16 @@ def set_auto_observe(enabled):
         actual, _ = configured()
         if actual != updated:
             raise SetupError('auto_observe_save_unconfirmed')
-        if not enabled:
-            Outbox(_home()).discard_pending()
     return actual.features.auto_observe
+
+
+def observing(home):
+    """Whether a profile of this machine has Auto-Observe on, None if it does not use Central Brain or nobody can tell."""
+    from hermes_cli.config import read_user_config_raw
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+
+    try:  # Not load_config(): that one is for the active profile and prepares its folder.
+        memory = read_user_config_raw(home / 'config.yaml')['memory']
+        return stored_config(memory[NAME]).features.auto_observe if memory['provider'] == NAME else None
+    except (Exception, ConfigBackendUnavailable):
+        return None

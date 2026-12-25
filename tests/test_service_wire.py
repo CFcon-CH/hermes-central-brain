@@ -441,7 +441,7 @@ class TransportTests(TestCase):
         space = {'id': '7', 'key': 'FIXTURE', 'status': 'current', 'name': 'Fixture'}
         row = {'type': 'page', 'status': 'current', 'space': space}
         query = {'cql': ['type = page AND space = "FIXTURE" AND label = "cb-managed"'],
-                 'limit': ['25'], 'expand': ['content.space']}
+                 'limit': ['100'], 'expand': ['content.space']}
         searches = []
 
         def wire(method, url, **kwargs):

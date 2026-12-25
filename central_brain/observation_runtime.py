@@ -21,6 +21,13 @@ from .publisher_v2 import publication_errors
 from .recall_input import normalize_input, write_input_skip
 
 POST_CREATE_RESERVE = 20.0
+# A brain retry may lift these holds itself, after it proved tenant and account again: every retry reads the
+# actual page state before it writes. Any other hold keeps waiting for a fresh Check and Apply.
+RECOVERABLE_HOLDS = frozenset({
+    'publication_reconciliation_required', 'publication_author_unverified', 'publication_readback_mismatch',
+    'publication_labels_unconfirmed', 'publication_label_conflict', 'connection_needs_attention', 'token_unavailable'})
+# Longer than one publication may run, so an expired reservation has no live writer behind it.
+RESERVATION_SECONDS = 120
 
 
 def automatic_capture(context, session_id, user, assistant, turn_author, *, messages=None, on_privacy_skip=None):
@@ -152,14 +159,51 @@ class Journal:
         return self._apply('CREATE TABLE IF NOT EXISTS create_intent (key TEXT PRIMARY KEY NOT NULL)',
                            'INSERT OR IGNORE INTO create_intent VALUES (?)', (key,), None, deadline)
 
-    def suspend(self, generation):
+    def reserve_again(self, key, deadline):
+        """Reserve one create for its longest possible duration, for callers that proved the page absent."""
+        now = time.time()
+        return self._apply('CREATE TABLE IF NOT EXISTS create_lease (key TEXT PRIMARY KEY NOT NULL, at REAL NOT NULL)',
+                           'INSERT INTO create_lease VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET at=excluded.at '
+                           'WHERE at < ?', (key, now, now - RESERVATION_SECONDS), None, deadline)
+
+    def suspend(self, generation, reason=None):
         key = (self._path, generation)
         with self._hold_lock:
             self._pending_holds.add(key)
-        self._apply('CREATE TABLE IF NOT EXISTS connection_hold (generation TEXT PRIMARY KEY NOT NULL)',
-                    'INSERT OR IGNORE INTO connection_hold VALUES (?)', (generation,), None, time.monotonic() + 3)
+        with self.transaction(time.monotonic() + 3) as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('CREATE TABLE IF NOT EXISTS connection_hold (generation TEXT PRIMARY KEY NOT NULL)')
+            # A separate table: an older plugin version can still read and extend connection_hold.
+            db.execute('CREATE TABLE IF NOT EXISTS hold_reason (generation TEXT PRIMARY KEY NOT NULL, reason TEXT)')
+            added = db.execute('INSERT OR IGNORE INTO connection_hold (generation) VALUES (?)', (generation,)).rowcount
+            if added or reason not in RECOVERABLE_HOLDS:
+                db.execute('INSERT OR REPLACE INTO hold_reason VALUES (?, ?)', (generation, reason))
         with self._hold_lock:
             self._pending_holds.discard(key)
+
+    def release(self, generation):
+        """Lift a recoverable hold. True when nothing holds this generation any more."""
+        if self.suspended(generation):
+            marks = ','.join('?' * len(RECOVERABLE_HOLDS))
+            with self.transaction() as db:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('CREATE TABLE IF NOT EXISTS hold_reason (generation TEXT PRIMARY KEY NOT NULL, reason TEXT)')
+                db.execute('DELETE FROM connection_hold WHERE generation IN (SELECT generation FROM hold_reason '
+                           f'WHERE generation=? AND reason IN ({marks}))', (generation, *sorted(RECOVERABLE_HOLDS)))
+                db.execute('DELETE FROM hold_reason WHERE generation NOT IN (SELECT generation FROM connection_hold)')
+        return not self.suspended(generation)
+
+    def recoverable(self, generation):
+        """Whether a brain retry may continue past the current hold, if any."""
+        if not self.suspended(generation):
+            return True
+        with self._hold_lock:
+            if (self._path, generation) in self._pending_holds:
+                return False
+        with self.transaction() as db:
+            db.execute('CREATE TABLE IF NOT EXISTS hold_reason (generation TEXT PRIMARY KEY NOT NULL, reason TEXT)')
+            row = db.execute('SELECT reason FROM hold_reason WHERE generation=?', (generation,)).fetchone()
+            return row is not None and row[0] in RECOVERABLE_HOLDS
 
     def suspended(self, generation):
         with self._hold_lock:

@@ -23,6 +23,6 @@ known_issues:
   - "One-shot or other non-interactive CLI runs can exit before the background memory mirror finishes."
 capabilities:
   provides_tools: [central_brain_publish]
-  provides_hooks: [post_llm_call]
+  provides_hooks: [post_llm_call, pre_tool_call]
   provides_middleware: []
   requires_env: []
