@@ -108,11 +108,13 @@ class CollectionTest(unittest.TestCase):
     def test_opt_out_belongs_to_the_one_reply_during_which_it_was_said(self):
         """From the review: after a harmless interruption the one from an earlier turn blocked the reply, and nobody was told."""
         calm, start = 'Please keep the response brief.', 1900000000
-        # Whether the rows of the earlier turn and those of this one have a token, and by how much the clock is set meanwhile.
-        for version, before_token, now_token, jump in (
-                ('1.1', True, True, 0), ('1.1 resumed from the store', False, True, 0), ('1.0', False, False, 0),
-                *((f'{version} {jump}', resumed, version == '1.1', jump) for version, resumed in (('1.1', True), ('1.1', False), ('1.0', False))
-                  for jump in (-30, -10**8, 30, 10**8))):
+        stored, ahead = {'timestamp': start - 100}, {'_turn_token': 'earlier', 'timestamp': start + 100}  # The clock was ahead then.
+        # The rows of the earlier turn, whether those of this one have a token, whether the hook ran, and by how much the clock is set meanwhile.
+        for version, earlier, token, hooked, jump in ((*version, jump) for version in (
+                ('1.1', ahead, True, True), ('1.1 without the hook', ahead, True, False), ('1.1 resumed from the store', stored, True, True),
+                ('1.1 resumed without the hook', stored, True, False), ('1.0', stored, False, True),
+                ('1.0, the clock was ahead', {'timestamp': start + 100}, False, True))
+                                                      for jump in (0, -30, -10**8, 30, 10**8)):
             for name, before, now, expected in (
                     ('steer before, interrupted now', [('steer', OPT_OUT)], [('redirect', calm)], None),
                     ('interrupted before, steer now', [('redirect', OPT_OUT)], [('steer', calm)], None),
@@ -120,15 +122,14 @@ class CollectionTest(unittest.TestCase):
                     ('said with the interruption of this reply', [('steer', calm)], [('redirect', OPT_OUT)], 'user_opt_out'),
                     ('both', [('steer', OPT_OUT)], [('redirect', OPT_OUT)], 'user_opt_out')):
                 for hook in ('post_turn', 'sync'):
-                    with self.subTest(version=version, name=name, hook=hook):
-                        session = f'{version} {before_token} {name} {hook}'
+                    with self.subTest(version=version, jump=jump, name=name, hook=hook):
+                        session = f'{version} {jump} {name} {hook}'
                         host = {'agent': module('agent'), 'agent.message_metadata': module('agent.message_metadata', current_turn_token=lambda: 'this')}
-                        with patch.dict(sys.modules, host if now_token else {}), patch.object(auto.time, 'time', return_value=start):
-                            self.begin(session)
+                        with patch.dict(sys.modules, host if token else {}), patch.object(auto.time, 'time', return_value=start):
+                            self.begin(session, 'this' if hooked else None)
                         # The first message as the gateway stores it: with the time and a note around it, sent before the turn began.
                         opening = f'[Fri 2026-12-25 15:00] {SUBSTANTIAL}\n\n[Note: a notice of the host.]'
-                        earlier = {'timestamp': start - 100} | ({'_turn_token': 'earlier'} if before_token else {})
-                        this = {'timestamp': start + jump + 1} | ({'_turn_token': 'this'} if now_token else {})
+                        this = {'timestamp': start + jump + 1} | ({'_turn_token': 'this'} if token else {})
                         first, *others = self.rows(*now, start=opening, **this)
                         messages = [*self.rows(*before, uid='earlier', **earlier), first | {'timestamp': start - 1}, *others]
                         # Hermes adds each interruption to what the hooks get as the user's message.
@@ -154,6 +155,22 @@ class CollectionTest(unittest.TestCase):
         self.begin('next')
         self.assertEqual(self.replied('sync', 'next', before + list(self.rows(*calm))), [])
         self.assertEqual(len(self.turn.outbox.unsaved()), 1)
+
+    def test_row_that_says_nothing_about_its_turn_counts(self):
+        """Hermes gives tokens, but this row has none and no time either, and the first message is not known."""
+        host = {'agent': module('agent'), 'agent.message_metadata': module('agent.message_metadata', current_turn_token=lambda: 'this')}
+        with patch.dict(sys.modules, host):
+            self.turn.start('session', False, user=SUBSTANTIAL)
+        self.assertEqual(self.replied('sync', 'session', list(self.rows(('steer', OPT_OUT)))), ['user_opt_out'])
+
+    def test_first_message_that_hermes_joined_with_an_unanswered_one_is_found(self):
+        """The joined row keeps the ID of the earlier message."""
+        before = list(self.rows(('steer', OPT_OUT), uid='before'))
+        for said, expected in (('Please keep it brief.', []), (OPT_OUT, ['user_opt_out'])):
+            with self.subTest(said=said):
+                self.begin(said)
+                joined = self.rows(('steer', said), start='Not answered.\n\n' + SUBSTANTIAL, uid='earlier', _absorbed_message_uids=['this'])
+                self.assertEqual(self.replied('sync', said, before + list(joined)), expected)
 
     def test_first_message_of_a_session_that_never_starts_here_is_let_go(self):
         for number in range(3 * auto.MAX_SESSIONS):
