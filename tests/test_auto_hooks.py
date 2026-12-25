@@ -162,6 +162,18 @@ class CollectionTest(unittest.TestCase):
         self.post(None, candidate())
         self.assertEqual(len(self.turn.outbox.unsaved()), 1, 'It was said about that turn, not about the next one')
 
+    def test_answer_to_the_nudge_that_repeats_what_was_said_during_the_turn_is_no_finding(self):
+        said = 'By the way, the synthetic index keeps its order after a restart, please go on.'
+        for finding, expected in (('The synthetic index keeps its order after a restart.', 'echo_skip'),
+                                  ('The synthetic index keeps its order after a restart', 'privacy_skip'), (FINDING, None)):
+            with self.subTest(finding=finding):
+                self.record.reset_mock()
+                self.turn.start('session', False, user=SUBSTANTIAL)
+                auto.post_turn(Mock(return_value=f'[obs]\nmeasured: {finding}\n[/obs]'), session_id='session', user_message=SUBSTANTIAL,
+                               assistant_response='No marker', side_question_token='lease', conversation_history=list(self.rows(('steer', said))))
+                self.assertEqual([call.args[2] for call in self.record.call_args_list], [expected] * bool(expected))
+        self.assertEqual(len(self.turn.outbox.unsaved()), 1)
+
     def test_opt_out_with_no_queue_does_not_create_a_file(self):
         self.enabled = False
         self.turn.flush(self.create)

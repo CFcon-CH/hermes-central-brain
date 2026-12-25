@@ -133,6 +133,8 @@ def put_aside(home):
 
     path, ended = _brain(home) / old_handoffs.ASIDE, _settled(home)
     kept, listed = _load(path, old_handoffs.load_aside, {}), _load(path.with_name(old_handoffs.NAME), old_handoffs.load, [])
+    for outbox in outboxes(home):  # Names the one that cannot be read.
+        rows(outbox, 'SELECT count(payload) FROM packages')
     open_ = watch.open_findings()
     done = ended | {card['key'] for card in listed} | {package['key'] for package in open_}
     old_handoffs.save_aside(path, [package for key, package in kept.items() if key not in done] + open_)

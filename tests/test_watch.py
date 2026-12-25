@@ -1048,6 +1048,13 @@ class OldHandoffTest(WatchCase):
         aside.unlink()
         self.assertIn('0 finding(s) without a result', self.go_back(handoffs.check), 'What is saved needs no second place')
 
+    def test_way_back_with_an_outbox_that_cannot_be_read_names_it_and_changes_nothing(self):
+        card, aside = self.card(), self.path.with_name(old_handoffs.ASIDE)
+        self.outbox.path.write_bytes(b'no database ' * 100)
+        with self.assertRaisesRegex(handoffs.NotSafe, 'cannot read .*central-brain-outbox.sqlite3'):
+            self.go_back()
+        self.assertEqual((self.board.task(card).status, aside.exists()), ('ready', False))
+
     def test_way_back_with_results_that_cannot_be_read_says_what_to_do(self):
         self.card()
         book = delivery.ledger().path
